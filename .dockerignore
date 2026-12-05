@@ -3,38 +3,41 @@ node_modules
 npm-debug.log
 yarn-error.log
 
-# Development files
-.env
-.env.local
-.env.*.local
+# Git, CI & IDE metadata
 .git
+.github
 .gitignore
-README.md
-
-# IDE
 .vscode
 .idea
 *.swp
 *.swo
 
-# OS files
+# Strictly exclude all env files, secrets, keys, and local state
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.crt
+*.pfx
+*.p12
+
+# OS & Logs
 .DS_Store
 Thumbs.db
-
-# Logs
 logs
 *.log
 
-# Test files
+# Docs, tests & compose files
+README.md
 test
 tests
 coverage
-
-# Build output (if any)
 dist
 build
+docker-compose*.yml
 
-# Rust build artifacts & rust-anything recordings/metadata
+# Rust host build artifacts & rust-anything recordings/metadata
 rust/*/target
 rust/.app-record
 rust/app-cases

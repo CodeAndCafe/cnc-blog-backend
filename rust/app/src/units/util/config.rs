@@ -132,11 +132,120 @@ impl AppConfig {
             authentik,
         }
     }
+
+    /// Load configuration and enforce strict explicit environment variables when `NODE_ENV=production`.
+    /// Prevents hidden local defaults (`localhost`, dev Postgres, fallback secrets) from leaking into production.
+    pub fn from_env_validated() -> Result<Self, String> {
+        let _ = dotenvy::dotenv();
+        Self::validate_production_lookup(env_non_empty)?;
+        Ok(Self::from_env())
+    }
+
+    fn validate_production_lookup<F>(lookup: F) -> Result<(), String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let is_production = lookup("NODE_ENV").as_deref() == Some("production");
+        if !is_production {
+            return Ok(());
+        }
+
+        let mut missing: Vec<&'static str> = Vec::new();
+        match lookup("PORT") {
+            Some(ref port_raw) if port_raw.parse::<u16>().is_ok() => {}
+            _ => missing.push("PORT"),
+        }
+        if lookup("HOST_NAME").is_none() {
+            missing.push("HOST_NAME");
+        }
+        if lookup("DATABASE_URL").is_none() && lookup("POSTGRES_URL").is_none() {
+            missing.push("DATABASE_URL");
+        }
+        if lookup("ACCESS_TOKEN_SECRET").is_none() {
+            missing.push("ACCESS_TOKEN_SECRET");
+        }
+        if lookup("SESSION_SECRET").is_none() {
+            missing.push("SESSION_SECRET");
+        }
+        if lookup("CORS_ORIGIN").is_none() {
+            missing.push("CORS_ORIGIN");
+        }
+        if lookup("APP_URL").is_none() {
+            missing.push("APP_URL");
+        }
+        if lookup("BACKEND_URL").is_none() {
+            missing.push("BACKEND_URL");
+        }
+        if lookup("IMAGES_DIR").is_none() {
+            missing.push("IMAGES_DIR");
+        }
+
+        let has_any_authentik = lookup("AUTHENTIK_ISSUER").is_some()
+            || lookup("AUTHENTIK_CLIENT_ID").is_some()
+            || lookup("AUTHENTIK_CLIENT_SECRET").is_some()
+            || lookup("AUTHENTIK_CALLBACK_URL").is_some();
+        if has_any_authentik {
+            for key in [
+                "AUTHENTIK_ISSUER",
+                "AUTHENTIK_CLIENT_ID",
+                "AUTHENTIK_CLIENT_SECRET",
+                "AUTHENTIK_CALLBACK_URL",
+            ] {
+                if lookup(key).is_none() {
+                    missing.push(key);
+                }
+            }
+        }
+
+        if !missing.is_empty() {
+            return Err(format!(
+                "NODE_ENV=production requires explicit environment variables (no hidden defaults): {}",
+                missing.join(", ")
+            ));
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
+
+    #[test]
+    fn production_validation_rejects_missing_env_vars() {
+        let mut env = HashMap::new();
+        env.insert("NODE_ENV", "production");
+        let err = AppConfig::validate_production_lookup(|k| env.get(k).map(|v| (*v).to_string()))
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("PORT"));
+        assert!(err.contains("DATABASE_URL"));
+        assert!(err.contains("ACCESS_TOKEN_SECRET"));
+        assert!(err.contains("CORS_ORIGIN"));
+        assert!(err.contains("IMAGES_DIR"));
+    }
+
+    #[test]
+    fn production_validation_accepts_complete_explicit_env() {
+        let env = HashMap::from([
+            ("NODE_ENV", "production"),
+            ("PORT", "3001"),
+            ("HOST_NAME", "0.0.0.0"),
+            ("DATABASE_URL", "postgres://postgres:pw@db:5432/postgres"),
+            ("ACCESS_TOKEN_SECRET", "prod-jwt-secret"),
+            ("SESSION_SECRET", "prod-session-secret"),
+            ("CORS_ORIGIN", "https://codeandcafe.com"),
+            ("APP_URL", "https://codeandcafe.com"),
+            ("BACKEND_URL", "https://api.codeandcafe.com"),
+            ("IMAGES_DIR", "/app/data/images"),
+        ]);
+        assert!(
+            AppConfig::validate_production_lookup(|k| env.get(k).map(|v| (*v).to_string())).is_ok()
+        );
+    }
 
     #[test]
     fn debug_impls_redact_secrets_and_database_url() {

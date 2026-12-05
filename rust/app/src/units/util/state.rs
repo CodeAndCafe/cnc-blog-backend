@@ -85,9 +85,10 @@ pub async fn build_state_with_config(config: AppConfig) -> Result<AppState, Stri
     })
 }
 
-/// Initialize tracing, load env config, create CWD-relative `images_dir`, connect PostgreSQL, and build `AppState`.
+/// Initialize tracing, load & validate env config, create `images_dir`, connect PostgreSQL, and build `AppState`.
 pub async fn build_state() -> Result<AppState, String> {
-    build_state_with_config(AppConfig::from_env()).await
+    let config = AppConfig::from_env_validated()?;
+    build_state_with_config(config).await
 }
 
 #[cfg(test)]

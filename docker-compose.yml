@@ -1,0 +1,39 @@
+# =============================================================================
+# CNC Blog Backend — Pre-built GHCR Container Pull Compose (Coolify / Production)
+# All configuration is supplied strictly via Environment Variables (zero hidden defaults).
+# =============================================================================
+
+services:
+  api:
+    image: "${CNC_BACKEND_IMAGE:-ghcr.io/codeandcafe/cnc-blog-backend:main}"
+    pull_policy: always
+    restart: unless-stopped
+    environment:
+      NODE_ENV: "${NODE_ENV:?NODE_ENV is required}"
+      RUST_LOG: "${RUST_LOG:?RUST_LOG is required}"
+      PORT: "${PORT:?PORT is required}"
+      HOST_NAME: "${HOST_NAME:?HOST_NAME is required}"
+      IMAGES_DIR: "${IMAGES_DIR:?IMAGES_DIR is required}"
+      DATABASE_URL: "${DATABASE_URL:?DATABASE_URL is required}"
+      ACCESS_TOKEN_SECRET: "${ACCESS_TOKEN_SECRET:?ACCESS_TOKEN_SECRET is required}"
+      SESSION_SECRET: "${SESSION_SECRET:?SESSION_SECRET is required}"
+      CORS_ORIGIN: "${CORS_ORIGIN:?CORS_ORIGIN is required}"
+      APP_URL: "${APP_URL:?APP_URL is required}"
+      BACKEND_URL: "${BACKEND_URL:?BACKEND_URL is required}"
+      AUTHENTIK_ISSUER: "${AUTHENTIK_ISSUER:-}"
+      AUTHENTIK_CLIENT_ID: "${AUTHENTIK_CLIENT_ID:-}"
+      AUTHENTIK_CLIENT_SECRET: "${AUTHENTIK_CLIENT_SECRET:-}"
+      AUTHENTIK_CALLBACK_URL: "${AUTHENTIK_CALLBACK_URL:-}"
+    expose:
+      - "${PORT:?PORT is required}"
+    volumes:
+      - "cnc_blog_images:${IMAGES_DIR:?IMAGES_DIR is required}"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS \"http://127.0.0.1:${PORT:?PORT is required}/health\" >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+volumes:
+  cnc_blog_images:

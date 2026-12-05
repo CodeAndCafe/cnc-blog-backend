@@ -1,56 +1,74 @@
-# ===========================================
-# CNC Blog Backend — Pure Rust Dockerfile
-# Multi-stage Linux build for Coolify (with Cloudflare Tunnel)
-# Reference: rust/DECISIONS.md (ADR-005, ADR-008, ADR-009)
-# ===========================================
+# syntax=docker/dockerfile:1
 
-# ---------- Stage 1: Builder ----------
-# Bookworm matches the runtime glibc ABI and ships gcc/libc6-dev needed by `ring`.
-# Tracks latest stable Rust 1.x (>= 1.97, supporting Rust edition 2024).
-FROM rust:1-bookworm AS builder
+# =============================================================================
+# CNC Blog Backend — Pure Rust Production Dockerfile (Synced alias of Dockerfile)
+# Built via GitHub Actions CI/CD -> GHCR -> Pulled by Coolify (Sop4Banh pattern)
+# =============================================================================
+
+# ---------- Stage 1: Rust Release Builder ----------
+FROM rust:1.100.1-bookworm AS builder
 
 WORKDIR /build
 
-# Copy only Cargo manifests, optional lockfiles, and source trees
-# so host build artifacts (rust/*/target, *.node, app-cases) never enter image layers.
-COPY rust/util-rs/Cargo.toml rust/util-rs/Cargo.loc[k] ./rust/util-rs/
-COPY rust/util-rs/src ./rust/util-rs/src
+ARG CARGO_BUILD_JOBS=4
+ARG CARGO_RELEASE_LTO=thin
+ARG CARGO_RELEASE_CGU=4
+ENV CARGO_PROFILE_RELEASE_LTO="${CARGO_RELEASE_LTO}" \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_RELEASE_CGU}" \
+    CARGO_PROFILE_RELEASE_DEBUG=0 \
+    CARGO_NET_GIT_FETCH_WITH_CLI=true
 
-COPY rust/app/Cargo.toml rust/app/Cargo.loc[k] ./rust/app/
+# Layer A: Pre-compile third-party crates into a cacheable BuildKit layer
+COPY rust/util-rs/Cargo.toml rust/util-rs/Cargo.lock ./rust/util-rs/
+COPY rust/app/Cargo.toml rust/app/Cargo.lock ./rust/app/
+
+RUN set -eu \
+    && mkdir -p rust/util-rs/src rust/app/src \
+    && printf '%s\n' '#![allow(unused)]' > rust/util-rs/src/lib.rs \
+    && printf '%s\n' 'fn main() {}' > rust/app/src/main.rs \
+    && cargo build --release --locked --manifest-path rust/app/Cargo.toml --bin server --jobs "${CARGO_BUILD_JOBS}" \
+    && cargo clean --release --manifest-path rust/app/Cargo.toml -p util-rs -p server \
+    && rm -rf rust/util-rs/src rust/app/src rust/app/target/release/server*
+
+# Layer B: Compile actual Pure Rust sources
+COPY rust/util-rs/src ./rust/util-rs/src
 COPY rust/app/src ./rust/app/src
 
-# Build the standalone `server` release binary
-RUN cargo build --release --manifest-path rust/app/Cargo.toml --bin server \
+RUN cargo build --release --locked --manifest-path rust/app/Cargo.toml --bin server --jobs "${CARGO_BUILD_JOBS}" \
     && strip /build/rust/app/target/release/server
 
-# ---------- Stage 2: Runtime ----------
+# ---------- Stage 2: Minimal Non-Root Production Runtime ----------
 FROM debian:bookworm-slim AS runtime
 
-# `ca-certificates` is required for `reqwest` 0.13 (`rustls-platform-verifier`)
-# HTTPS calls to Authentik SSO; `curl` powers the Docker HEALTHCHECK.
+ARG CNC_RELEASE_TAG=local
+
+LABEL org.opencontainers.image.title="cnc-blog-backend" \
+      org.opencontainers.image.description="CNC Blog Pure Rust Backend API (Axum + PostgreSQL)" \
+      org.opencontainers.image.source="https://github.com/CodeAndCafe/cnc-blog-backend" \
+      org.opencontainers.image.version="${CNC_RELEASE_TAG}"
+
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get install -y --no-install-recommends ca-certificates tzdata curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 --system cncblog \
+    && useradd --uid 10001 --gid 10001 --system --home-dir /app --no-create-home --shell /usr/sbin/nologin cncblog \
+    && mkdir -p /app/data/images /app/src/images \
+    && chown -R cncblog:cncblog /app \
+    && chmod 0755 /app /app/data /app/data/images /app/src /app/src/images
+
+COPY --from=builder --chown=root:root --chmod=0555 /build/rust/app/target/release/server /usr/local/bin/server
+
+# Only non-secret runtime mechanics; all app/DB/CORS/URL/secret config MUST come from container env vars.
+ENV TZ=UTC \
+    NODE_ENV=production \
+    CNC_RELEASE_TAG="${CNC_RELEASE_TAG}"
 
 WORKDIR /app
+USER cncblog
 
-# Copy compiled Rust server binary
-COPY --from=builder /build/rust/app/target/release/server /usr/local/bin/server
-
-# Create images directory for uploaded files (matches original Node Dockerfile)
-RUN mkdir -p /app/src/images && chmod 755 /app/src/images
-
-# Default runtime configuration (all .env.example vars are honored at runtime)
-ENV PORT=3001 \
-    HOST_NAME=0.0.0.0 \
-    RUST_LOG=info
-
-# Expose port
 EXPOSE 3001
 
-# Health check (mirrors original Node Dockerfile)
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:3001/health >/dev/null || exit 1
+HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --retries=6 \
+    CMD sh -c 'curl -fsS "http://127.0.0.1:${PORT:?PORT must be set}/health" >/dev/null || exit 1'
 
-# Start the application
-CMD ["/usr/local/bin/server"]
+ENTRYPOINT ["/usr/local/bin/server"]

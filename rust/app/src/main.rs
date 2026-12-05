@@ -29,6 +29,14 @@ fn parse_bind_addr() -> SocketAddr {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("cnc-blog-backend {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
     let _ = dotenvy::dotenv();
     units::init_tracing();
 

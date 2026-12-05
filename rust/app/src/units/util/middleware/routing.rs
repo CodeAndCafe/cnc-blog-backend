@@ -150,11 +150,39 @@ pub fn normalize_express_uri(req: &mut Request) {
     }
 }
 
+/// Resolve a single `Access-Control-Allow-Origin` value from a single or comma-separated `CORS_ORIGIN`.
+fn resolve_allowed_origin<'a>(cors_origin: &'a str, request_origin: Option<&str>) -> &'a str {
+    let mut allowed = cors_origin
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty());
+    let Some(first) = allowed.next() else {
+        return cors_origin;
+    };
+    if let Some(req_origin) = request_origin {
+        let req_trimmed = req_origin.trim();
+        if first == req_trimmed {
+            return first;
+        }
+        for candidate in allowed {
+            if candidate == req_trimmed {
+                return candidate;
+            }
+        }
+    }
+    first
+}
+
 /// Express `cors({ origin: CORS_ORIGIN, credentials: true })` `OPTIONS` preflight response (Set B).
 pub fn cors_preflight_response(req: &Request, cors_origin: &str) -> Response {
     let mut res = StatusCode::NO_CONTENT.into_response();
     let headers = res.headers_mut();
-    if let Ok(origin_val) = HeaderValue::from_str(cors_origin) {
+    let req_origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok());
+    let effective_origin = resolve_allowed_origin(cors_origin, req_origin);
+    if let Ok(origin_val) = HeaderValue::from_str(effective_origin) {
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_val);
     }
     headers.insert(
@@ -224,6 +252,11 @@ impl ExpressApp {
         if req.method() == Method::OPTIONS {
             return cors_preflight_response(&req, &self.cors_origin);
         }
+        let req_origin = req
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let orig_path = req.uri().path().to_string();
         let orig_uri = req.uri().clone();
         req.extensions_mut().insert(OriginalPath(orig_path));
@@ -236,7 +269,8 @@ impl ExpressApp {
             .oneshot(req)
             .await
             .unwrap_or_else(|e| match e {});
-        attach_cors_headers(&mut res, &self.cors_origin);
+        let effective_origin = resolve_allowed_origin(&self.cors_origin, req_origin.as_deref());
+        attach_cors_headers(&mut res, effective_origin);
         res
     }
 }
@@ -633,6 +667,23 @@ mod tests {
                 Some("Origin")
             );
         }
+    }
+
+    #[test]
+    fn resolve_allowed_origin_supports_comma_separated_allowlist() {
+        let allowlist = "https://codeandcafe.com, https://www.codeandcafe.com";
+        assert_eq!(
+            resolve_allowed_origin(allowlist, Some("https://www.codeandcafe.com")),
+            "https://www.codeandcafe.com"
+        );
+        assert_eq!(
+            resolve_allowed_origin(allowlist, Some("https://evil.example.com")),
+            "https://codeandcafe.com"
+        );
+        assert_eq!(
+            resolve_allowed_origin(allowlist, None),
+            "https://codeandcafe.com"
+        );
     }
 
     #[tokio::test]
