@@ -27,7 +27,7 @@ services:
     expose:
       - "${PORT:?PORT is required}"
     volumes:
-      - "cnc_blog_images:${IMAGES_DIR:?IMAGES_DIR is required}"
+      - cnc_blog_images:/app/data/images
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS \"http://127.0.0.1:${PORT:?PORT is required}/health\" >/dev/null || exit 1"]
       interval: 10s
