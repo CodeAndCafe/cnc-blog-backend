@@ -9,26 +9,31 @@ fn env_non_empty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
 
-/// Authentik OIDC client configuration (`src/config/passport.js`).
+/// Rauthy OIDC client configuration (`https://sso.codeandcafe.com/auth/v1/.well-known/openid-configuration`).
 #[derive(Clone)]
-pub struct AuthentikConfig {
-    /// Raw untrimmed `AUTHENTIK_ISSUER` (preserving any trailing `/`) for exact `claims.iss` match.
+pub struct RauthyConfig {
+    /// Issuer URL without trailing `/` (e.g. `https://sso.codeandcafe.com/auth/v1`).
+    pub issuer_base: String,
+    /// Canonical issuer URL with trailing `/` (matching Rauthy's `iss` claim).
     pub raw_issuer: String,
     pub authorization_url: String,
     pub token_url: String,
     pub userinfo_url: String,
+    pub logout_url: String,
     pub client_id: String,
     pub client_secret: String,
     pub callback_url: Option<String>,
 }
 
-impl fmt::Debug for AuthentikConfig {
+impl fmt::Debug for RauthyConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AuthentikConfig")
+        f.debug_struct("RauthyConfig")
+            .field("issuer_base", &self.issuer_base)
             .field("raw_issuer", &self.raw_issuer)
             .field("authorization_url", &self.authorization_url)
             .field("token_url", &self.token_url)
             .field("userinfo_url", &self.userinfo_url)
+            .field("logout_url", &self.logout_url)
             .field("client_id", &self.client_id)
             .field("client_secret", &"[REDACTED]")
             .field("callback_url", &self.callback_url)
@@ -49,7 +54,7 @@ pub struct AppConfig {
     pub backend_url: Option<String>,
     pub app_url: String,
     pub images_dir: PathBuf,
-    pub authentik: Option<AuthentikConfig>,
+    pub rauthy: Option<RauthyConfig>,
 }
 
 impl fmt::Debug for AppConfig {
@@ -65,7 +70,7 @@ impl fmt::Debug for AppConfig {
             .field("backend_url", &self.backend_url)
             .field("app_url", &self.app_url)
             .field("images_dir", &self.images_dir)
-            .field("authentik", &self.authentik)
+            .field("rauthy", &self.rauthy)
             .finish()
     }
 }
@@ -97,22 +102,24 @@ impl AppConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("src/images"));
 
-        let authentik = match (
-            env_non_empty("AUTHENTIK_ISSUER"),
-            env_non_empty("AUTHENTIK_CLIENT_ID"),
+        let rauthy = match (
+            env_non_empty("RAUTHY_ISSUER"),
+            env_non_empty("RAUTHY_CLIENT_ID"),
         ) {
-            (Some(raw_issuer), Some(client_id)) => {
-                let issuer_url = raw_issuer
+            (Some(raw_issuer_in), Some(client_id)) => {
+                let issuer_trimmed = raw_issuer_in
                     .trim_matches(is_js_whitespace)
                     .trim_end_matches('/');
-                Some(AuthentikConfig {
-                    authorization_url: format!("{issuer_url}/authorize"),
-                    token_url: format!("{issuer_url}/token"),
-                    userinfo_url: format!("{issuer_url}/userinfo"),
-                    raw_issuer,
+                Some(RauthyConfig {
+                    issuer_base: issuer_trimmed.to_string(),
+                    raw_issuer: format!("{issuer_trimmed}/"),
+                    authorization_url: format!("{issuer_trimmed}/oidc/authorize"),
+                    token_url: format!("{issuer_trimmed}/oidc/token"),
+                    userinfo_url: format!("{issuer_trimmed}/oidc/userinfo"),
+                    logout_url: format!("{issuer_trimmed}/oidc/logout"),
                     client_id,
-                    client_secret: env_non_empty("AUTHENTIK_CLIENT_SECRET").unwrap_or_default(),
-                    callback_url: env_non_empty("AUTHENTIK_CALLBACK_URL"),
+                    client_secret: env_non_empty("RAUTHY_CLIENT_SECRET").unwrap_or_default(),
+                    callback_url: env_non_empty("RAUTHY_CALLBACK_URL"),
                 })
             }
             _ => None,
@@ -129,7 +136,7 @@ impl AppConfig {
             backend_url,
             app_url,
             images_dir,
-            authentik,
+            rauthy,
         }
     }
 
@@ -180,16 +187,16 @@ impl AppConfig {
             missing.push("IMAGES_DIR");
         }
 
-        let has_any_authentik = lookup("AUTHENTIK_ISSUER").is_some()
-            || lookup("AUTHENTIK_CLIENT_ID").is_some()
-            || lookup("AUTHENTIK_CLIENT_SECRET").is_some()
-            || lookup("AUTHENTIK_CALLBACK_URL").is_some();
-        if has_any_authentik {
+        let has_any_rauthy = lookup("RAUTHY_ISSUER").is_some()
+            || lookup("RAUTHY_CLIENT_ID").is_some()
+            || lookup("RAUTHY_CLIENT_SECRET").is_some()
+            || lookup("RAUTHY_CALLBACK_URL").is_some();
+        if has_any_rauthy {
             for key in [
-                "AUTHENTIK_ISSUER",
-                "AUTHENTIK_CLIENT_ID",
-                "AUTHENTIK_CLIENT_SECRET",
-                "AUTHENTIK_CALLBACK_URL",
+                "RAUTHY_ISSUER",
+                "RAUTHY_CLIENT_ID",
+                "RAUTHY_CLIENT_SECRET",
+                "RAUTHY_CALLBACK_URL",
             ] {
                 if lookup(key).is_none() {
                     missing.push(key);
@@ -229,6 +236,29 @@ mod tests {
     }
 
     #[test]
+    fn production_validation_rejects_partial_rauthy_config() {
+        let env = HashMap::from([
+            ("NODE_ENV", "production"),
+            ("PORT", "3001"),
+            ("HOST_NAME", "0.0.0.0"),
+            ("DATABASE_URL", "postgres://postgres:pw@db:5432/postgres"),
+            ("ACCESS_TOKEN_SECRET", "prod-jwt-secret"),
+            ("SESSION_SECRET", "prod-session-secret"),
+            ("CORS_ORIGIN", "https://codeandcafe.com"),
+            ("APP_URL", "https://codeandcafe.com"),
+            ("BACKEND_URL", "https://api.codeandcafe.com"),
+            ("IMAGES_DIR", "/app/data/images"),
+            ("RAUTHY_ISSUER", "https://sso.codeandcafe.com/auth/v1/"),
+        ]);
+        let err = AppConfig::validate_production_lookup(|k| env.get(k).map(|v| (*v).to_string()))
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("RAUTHY_CLIENT_ID"));
+        assert!(err.contains("RAUTHY_CLIENT_SECRET"));
+        assert!(err.contains("RAUTHY_CALLBACK_URL"));
+    }
+
+    #[test]
     fn production_validation_accepts_complete_explicit_env() {
         let env = HashMap::from([
             ("NODE_ENV", "production"),
@@ -241,6 +271,13 @@ mod tests {
             ("APP_URL", "https://codeandcafe.com"),
             ("BACKEND_URL", "https://api.codeandcafe.com"),
             ("IMAGES_DIR", "/app/data/images"),
+            ("RAUTHY_ISSUER", "https://sso.codeandcafe.com/auth/v1/"),
+            ("RAUTHY_CLIENT_ID", "cnc-blog"),
+            ("RAUTHY_CLIENT_SECRET", "rauthy-secret"),
+            (
+                "RAUTHY_CALLBACK_URL",
+                "https://api.codeandcafe.com/auth/rauthy/callback",
+            ),
         ]);
         assert!(
             AppConfig::validate_production_lookup(|k| env.get(k).map(|v| (*v).to_string())).is_ok()
@@ -260,15 +297,16 @@ mod tests {
             backend_url: Some("https://api.example.com".to_string()),
             app_url: "https://blog.example.com".to_string(),
             images_dir: PathBuf::from("src/images"),
-            authentik: Some(AuthentikConfig {
-                raw_issuer: "https://sso.example.com/application/o/blog/".to_string(),
-                authorization_url: "https://sso.example.com/application/o/blog/authorize"
-                    .to_string(),
-                token_url: "https://sso.example.com/application/o/blog/token".to_string(),
-                userinfo_url: "https://sso.example.com/application/o/blog/userinfo".to_string(),
-                client_id: "public-client-id".to_string(),
+            rauthy: Some(RauthyConfig {
+                issuer_base: "https://sso.example.com/auth/v1".to_string(),
+                raw_issuer: "https://sso.example.com/auth/v1/".to_string(),
+                authorization_url: "https://sso.example.com/auth/v1/oidc/authorize".to_string(),
+                token_url: "https://sso.example.com/auth/v1/oidc/token".to_string(),
+                userinfo_url: "https://sso.example.com/auth/v1/oidc/userinfo".to_string(),
+                logout_url: "https://sso.example.com/auth/v1/oidc/logout".to_string(),
+                client_id: "cnc-blog".to_string(),
                 client_secret: "oidc-client-super-secret".to_string(),
-                callback_url: Some("https://api.example.com/auth/authentik/callback".to_string()),
+                callback_url: Some("https://api.example.com/auth/rauthy/callback".to_string()),
             }),
         };
 
@@ -278,6 +316,6 @@ mod tests {
         assert!(!formatted.contains("jwt-top-secret-value"));
         assert!(!formatted.contains("session-top-secret-value"));
         assert!(!formatted.contains("oidc-client-super-secret"));
-        assert!(formatted.contains("public-client-id"));
+        assert!(formatted.contains("cnc-blog"));
     }
 }

@@ -1,4 +1,4 @@
-//! `/api/Users*` and `/auth/*` (Authentik OIDC) HTTP handlers.
+//! `/api/Users*` and `/auth/*` (Rauthy OIDC + PKCE S256) HTTP handlers.
 
 use axum::Router;
 use axum::extract::rejection::QueryRejection;
@@ -15,6 +15,7 @@ use chrono::Utc;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use time::{Duration as TimeDuration, OffsetDateTime};
 use url::Url;
@@ -40,8 +41,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/users", post(register))
         .route("/api/users/login", post(login))
         .route("/api/users/profile", get(profile))
-        .route("/auth/authentik", get(authentik_login))
-        .route("/auth/authentik/callback", get(authentik_callback))
+        .route("/auth/rauthy", get(rauthy_login))
+        .route("/auth/rauthy/callback", get(rauthy_callback))
         .route("/auth/sso-callback", get(sso_callback))
         .route("/auth/logout", get(logout))
 }
@@ -197,7 +198,7 @@ async fn login(
     let Some(password_hash) = user.password.as_deref().filter(|h| !h.is_empty()) else {
         return Err(AppError::StatusMessage(
             StatusCode::UNAUTHORIZED,
-            "This account uses SSO login. Please use Authentik SSO to sign in.".to_string(),
+            "This account uses SSO login. Please use Rauthy SSO to sign in.".to_string(),
         ));
     };
 
@@ -230,10 +231,10 @@ async fn profile(AuthUser(user): AuthUser) -> Response {
     express_json(StatusCode::OK, &user)
 }
 
-fn unconfigured_authentik_err() -> AppError {
+fn unconfigured_rauthy_err() -> AppError {
     AppError::AuthError(
         StatusCode::SERVICE_UNAVAILABLE,
-        "Authentik SSO is not configured on this server".to_string(),
+        "Rauthy SSO is not configured on this server".to_string(),
     )
 }
 
@@ -242,6 +243,19 @@ fn generate_csrf_state() -> String {
     let mut bytes = [0_u8; 24];
     rand::rng().fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Generate 32 CSPRNG bytes -> 43-char RFC 7636 PKCE `code_verifier`.
+fn generate_pkce_verifier() -> String {
+    let mut bytes = [0_u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Compute RFC 7636 `S256` PKCE `code_challenge = BASE64URL(SHA256(verifier))`.
+fn compute_pkce_challenge(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest)
 }
 
 /// Generate a CSPRNG placeholder password for new SSO users. Synchronous so `!Send` `ThreadRng` never crosses `.await`.
@@ -278,23 +292,25 @@ fn redirect_302(location: &str) -> Result<Response, AppError> {
     Ok((StatusCode::FOUND, [(header::LOCATION, val)]).into_response())
 }
 
-/// `GET /auth/authentik` — initiates Authentik OIDC Authorization Code flow.
-async fn authentik_login(
+/// `GET /auth/rauthy` — initiates Rauthy OIDC Authorization Code + PKCE (`S256`) flow.
+async fn rauthy_login(
     State(state): State<AppState>,
     jar: SignedCookieJar,
 ) -> Result<Response, AppError> {
-    let Some(cfg) = state.config.authentik.as_ref() else {
-        return Err(unconfigured_authentik_err());
+    let Some(cfg) = state.config.rauthy.as_ref() else {
+        return Err(unconfigured_rauthy_err());
     };
 
     let csrf_state = generate_csrf_state();
+    let pkce_verifier = generate_pkce_verifier();
+    let pkce_challenge = compute_pkce_challenge(&pkce_verifier);
     let exp = OffsetDateTime::now_utc()
         .unix_timestamp()
         .saturating_add(STATE_TTL_SECS);
-    let cookie_payload = format!("{csrf_state}:{exp}");
+    let cookie_payload = format!("{csrf_state}:{pkce_verifier}:{exp}");
 
     let mut auth_url = Url::parse(&cfg.authorization_url)
-        .map_err(|e| AppError::Internal(format!("Invalid Authentik authorization URL: {e}")))?;
+        .map_err(|e| AppError::Internal(format!("Invalid Rauthy authorization URL: {e}")))?;
     {
         let mut qp = auth_url.query_pairs_mut();
         qp.append_pair("response_type", "code")
@@ -303,7 +319,9 @@ async fn authentik_login(
             qp.append_pair("redirect_uri", cb);
         }
         qp.append_pair("scope", "openid profile email")
-            .append_pair("state", &csrf_state);
+            .append_pair("state", &csrf_state)
+            .append_pair("code_challenge", &pkce_challenge)
+            .append_pair("code_challenge_method", "S256");
     }
 
     let jar = jar.add(build_state_cookie(
@@ -325,6 +343,7 @@ struct CallbackQuery {
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
     id_token: Option<String>,
+    access_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -343,8 +362,19 @@ struct IdTokenClaims {
     exp: Option<f64>,
     iat: Option<f64>,
     name: Option<String>,
+    given_name: Option<String>,
+    family_name: Option<String>,
     preferred_username: Option<String>,
     email: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UserInfoClaims {
+    email: Option<String>,
+    name: Option<String>,
+    given_name: Option<String>,
+    family_name: Option<String>,
+    preferred_username: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -362,23 +392,32 @@ enum IdTokenValidation {
     Failed,
 }
 
-fn verify_csrf_state(jar: &SignedCookieJar, provided_state: Option<&str>, now_unix: i64) -> bool {
-    let Some(provided) = provided_state.filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    let Some(cookie) = jar.get(STATE_COOKIE_NAME) else {
-        return false;
-    };
-    let Some((expected, exp_str)) = cookie.value().split_once(':') else {
-        return false;
-    };
-    let Ok(exp) = exp_str.parse::<i64>() else {
-        return false;
-    };
-    if now_unix > exp {
-        return false;
+/// Validate HMAC-signed `oidc_state` cookie (`{state}:{pkce_verifier}:{exp}`) and return `pkce_verifier`.
+fn verify_csrf_state_and_pkce(
+    jar: &SignedCookieJar,
+    provided_state: Option<&str>,
+    now_unix: i64,
+) -> Option<String> {
+    let provided = provided_state.filter(|s| !s.is_empty())?;
+    let cookie = jar.get(STATE_COOKIE_NAME)?;
+    let mut parts = cookie.value().splitn(3, ':');
+    let expected = parts.next()?;
+    let pkce_verifier = parts.next()?;
+    let exp_str = parts.next()?;
+    if pkce_verifier.is_empty() {
+        return None;
     }
-    expected.len() == provided.len() && bool::from(expected.as_bytes().ct_eq(provided.as_bytes()))
+    let exp = exp_str.parse::<i64>().ok()?;
+    if now_unix > exp {
+        return None;
+    }
+    if expected.len() == provided.len()
+        && bool::from(expected.as_bytes().ct_eq(provided.as_bytes()))
+    {
+        Some(pkce_verifier.to_string())
+    } else {
+        None
+    }
 }
 
 fn parse_token_response(bytes: &[u8]) -> Result<TokenResponse, String> {
@@ -386,16 +425,19 @@ fn parse_token_response(bytes: &[u8]) -> Result<TokenResponse, String> {
         Ok(parsed) => Ok(parsed),
         Err(json_err) => {
             let mut id_token = None;
-            let mut has_access_token = false;
+            let mut access_token = None;
             for (k, v) in url::form_urlencoded::parse(bytes) {
                 if k == "id_token" && !v.is_empty() {
                     id_token = Some(v.into_owned());
                 } else if k == "access_token" && !v.is_empty() {
-                    has_access_token = true;
+                    access_token = Some(v.into_owned());
                 }
             }
-            if id_token.is_some() || has_access_token {
-                Ok(TokenResponse { id_token })
+            if id_token.is_some() || access_token.is_some() {
+                Ok(TokenResponse {
+                    id_token,
+                    access_token,
+                })
             } else {
                 Err(format!("Invalid token response: {json_err}"))
             }
@@ -409,10 +451,10 @@ fn decode_id_token_claims(id_token: &str) -> Result<IdTokenClaims, &'static str>
     serde_json::from_slice(&payload_bytes).map_err(|_| "invalid claims json")
 }
 
-/// Validate ID token claims per `passport-openidconnect@0.1.2/lib/strategy.js:160-195`.
+/// Validate OIDC ID token claims (`iss`, `sub`, `aud`/`azp`, `exp`, `iat`), tolerant of trailing `/` on `iss`.
 fn validate_id_token_claims(
     claims: &IdTokenClaims,
-    raw_issuer: &str,
+    expected_issuer: &str,
     client_id: &str,
     now_secs: f64,
 ) -> IdTokenValidation {
@@ -435,7 +477,7 @@ fn validate_id_token_claims(
         return IdTokenValidation::MissingRequired("ID token missing iat claim");
     };
 
-    if iss != raw_issuer {
+    if iss.trim_end_matches('/') != expected_issuer.trim_end_matches('/') {
         return IdTokenValidation::Failed;
     }
 
@@ -457,50 +499,125 @@ fn validate_id_token_claims(
     }
 }
 
-/// Extract profile strictly from ID token claims (Node `passport-openidconnect@0.1.2` skips `/userinfo`).
+fn sanitize_sso_username(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == '.')
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// Extract user profile from Rauthy OIDC claims (`name`, `given_name` + `family_name`, `preferred_username`, `email`).
 fn extract_sso_profile(claims: &IdTokenClaims, profile_id: String) -> Result<SsoProfile, AppError> {
-    let Some(email) = claims.email.as_deref().filter(|s| !s.is_empty()) else {
+    let Some(email) = claims
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return Err(AppError::Internal(
             "ID token missing email claim".to_string(),
         ));
     };
-    let display_name = claims.name.as_deref().filter(|s| !s.is_empty());
+
+    let display_name = claims
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let given = claims
+                .given_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let family = claims
+                .family_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (given, family) {
+                (Some(g), Some(f)) => Some(format!("{g} {f}")),
+                (Some(g), None) => Some(g.to_string()),
+                (None, Some(f)) => Some(f.to_string()),
+                (None, None) => None,
+            }
+        });
+
     let preferred_username = claims
         .preferred_username
         .as_deref()
-        .filter(|s| !s.is_empty());
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('@') && !s.chars().any(char::is_whitespace));
 
-    let username = display_name
-        .or(preferred_username)
-        .unwrap_or_else(|| email.split('@').next().unwrap_or(email))
-        .to_string();
-    let full_name = display_name
-        .map(str::to_string)
-        .unwrap_or_else(|| username.clone());
+    let email_local = email.split('@').next().unwrap_or(email);
+    let candidate_username = preferred_username
+        .map(sanitize_sso_username)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let cleaned = sanitize_sso_username(email_local);
+            (!cleaned.is_empty()).then_some(cleaned)
+        })
+        .unwrap_or_else(|| "cncuser".to_string());
+
+    let full_name = display_name.unwrap_or_else(|| candidate_username.clone());
 
     Ok(SsoProfile {
         profile_id,
         email: email.to_string(),
-        username,
+        username: candidate_username,
         full_name,
     })
 }
 
-/// `GET /auth/authentik/callback` — completes Authentik OIDC login and redirects with JWT.
-async fn authentik_callback(
+/// Merge any missing profile fields (`email`, `name`, `given_name`, `family_name`, `preferred_username`)
+/// from Rauthy's `/oidc/userinfo` endpoint when not included directly in the ID token.
+fn merge_userinfo_claims(claims: &mut IdTokenClaims, info: UserInfoClaims) {
+    if claims.email.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        claims.email = info.email;
+    }
+    if claims.name.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        claims.name = info.name;
+    }
+    if claims
+        .given_name
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        claims.given_name = info.given_name;
+    }
+    if claims
+        .family_name
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        claims.family_name = info.family_name;
+    }
+    if claims
+        .preferred_username
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        claims.preferred_username = info.preferred_username;
+    }
+}
+
+/// `GET /auth/rauthy/callback` — completes Rauthy OIDC + PKCE login and redirects with JWT.
+async fn rauthy_callback(
     State(state): State<AppState>,
     jar: SignedCookieJar,
     query: Result<Query<CallbackQuery>, QueryRejection>,
 ) -> Result<Response, AppError> {
-    let Some(cfg) = state.config.authentik.as_ref() else {
-        return Err(unconfigured_authentik_err());
+    let Some(cfg) = state.config.rauthy.as_ref() else {
+        return Err(unconfigured_rauthy_err());
     };
     let q = query.map(|Query(inner)| inner).unwrap_or_default();
 
     let failure_redirect = format!("{}/login?error=auth_failed", state.config.app_url);
     let cleared_jar = CookieJar::new().add(clear_state_cookie(state.config.is_production));
 
-    // 1. Provider error parameter (`strategy.js:95-101`).
+    // 1. Provider error parameter.
     if let Some(err_code) = q.error.as_deref().filter(|s| !s.is_empty()) {
         if err_code == "access_denied" {
             return Ok((cleared_jar, redirect_302(&failure_redirect)?).into_response());
@@ -514,23 +631,24 @@ async fn authentik_callback(
         return Ok((cleared_jar, AppError::Internal(msg).into_response()).into_response());
     }
 
-    // 2. Missing `code` re-initiates authorization redirect (`strategy.js:121, 284`).
+    // 2. Missing `code` re-initiates authorization redirect.
     let Some(code) = q.code.filter(|s| !s.is_empty()) else {
-        return authentik_login(State(state), jar).await;
+        return rauthy_login(State(state), jar).await;
     };
 
-    // 3. Verify HMAC-signed CSRF state cookie with expiry & constant-time comparison.
+    // 3. Verify HMAC-signed CSRF state cookie with expiry & constant-time comparison, extracting PKCE verifier.
     let now_unix = OffsetDateTime::now_utc().unix_timestamp();
-    if !verify_csrf_state(&jar, q.state.as_deref(), now_unix) {
+    let Some(pkce_verifier) = verify_csrf_state_and_pkce(&jar, q.state.as_deref(), now_unix) else {
         return Ok((cleared_jar, redirect_302(&failure_redirect)?).into_response());
-    }
+    };
 
-    // 4. Token exchange via `client_secret_post` (no Basic Auth, no redirect following).
+    // 4. Token exchange via `client_secret_post` + RFC 7636 PKCE `code_verifier`.
     let mut form_params: Vec<(&str, &str)> = vec![
         ("grant_type", "authorization_code"),
         ("client_id", &cfg.client_id),
         ("client_secret", &cfg.client_secret),
         ("code", &code),
+        ("code_verifier", &pkce_verifier),
     ];
     if let Some(ref cb) = cfg.callback_url {
         form_params.push(("redirect_uri", cb));
@@ -547,7 +665,7 @@ async fn authentik_callback(
         Ok(r) => {
             let status = r.status();
             let body = r.text().await.unwrap_or_default();
-            tracing::error!(%status, %body, "OIDC token endpoint returned error");
+            tracing::error!(%status, %body, "Rauthy OIDC token endpoint returned error");
             return Ok((
                 cleared_jar,
                 AppError::Internal("Failed to obtain access token".to_string()).into_response(),
@@ -555,7 +673,7 @@ async fn authentik_callback(
                 .into_response());
         }
         Err(err) => {
-            tracing::error!(%err, "OIDC token exchange network error");
+            tracing::error!(%err, "Rauthy OIDC token exchange network error");
             return Ok((
                 cleared_jar,
                 AppError::Internal("Failed to obtain access token".to_string()).into_response(),
@@ -581,7 +699,7 @@ async fn authentik_callback(
         }
     };
 
-    // 5. Decode and verify ID token claims without calling `/userinfo`.
+    // 5. Decode and verify ID token claims.
     let Some(id_token) = token_body.id_token.filter(|s| !s.is_empty()) else {
         return Ok((
             cleared_jar,
@@ -591,7 +709,7 @@ async fn authentik_callback(
             .into_response());
     };
 
-    let claims = match decode_id_token_claims(&id_token) {
+    let mut claims = match decode_id_token_claims(&id_token) {
         Ok(c) => c,
         Err(msg) => {
             return Ok((
@@ -603,7 +721,7 @@ async fn authentik_callback(
     };
 
     let now_secs = OffsetDateTime::now_utc().unix_timestamp_nanos() as f64 / 1e9;
-    let sub = match validate_id_token_claims(&claims, &cfg.raw_issuer, &cfg.client_id, now_secs) {
+    let sub = match validate_id_token_claims(&claims, &cfg.issuer_base, &cfg.client_id, now_secs) {
         IdTokenValidation::Valid { sub } => sub,
         IdTokenValidation::MissingRequired(msg) => {
             return Ok((
@@ -617,7 +735,32 @@ async fn authentik_callback(
         }
     };
 
-    // 6. Map profile and upsert user by email (`src/config/passport.js:34-69`).
+    // 5b. Enrich from `/oidc/userinfo` only if email or display name claims were omitted from the ID token.
+    let needs_userinfo = claims.email.as_deref().is_none_or(|s| s.trim().is_empty())
+        || (claims.name.as_deref().is_none_or(|s| s.trim().is_empty())
+            && claims
+                .given_name
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && claims
+                .family_name
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty()));
+    if needs_userinfo
+        && let Some(access_token) = token_body.access_token.as_deref().filter(|s| !s.is_empty())
+        && let Ok(resp) = state
+            .http_client
+            .get(&cfg.userinfo_url)
+            .bearer_auth(access_token)
+            .send()
+            .await
+        && resp.status().is_success()
+        && let Ok(info) = resp.json::<UserInfoClaims>().await
+    {
+        merge_userinfo_claims(&mut claims, info);
+    }
+
+    // 6. Map profile and upsert user by email.
     let profile = match extract_sso_profile(&claims, sub) {
         Ok(p) => p,
         Err(err) => return Ok((cleared_jar, err.into_response()).into_response()),
@@ -626,13 +769,24 @@ async fn authentik_callback(
     let existing = match UserDoc::find_by_email(&state.db, &profile.email).await {
         Ok(user) => user,
         Err(err) => {
-            tracing::error!(?err, "Authentik SSO user lookup failed");
+            tracing::error!(?err, "Rauthy SSO user lookup failed");
             return Ok((cleared_jar, err.into_response()).into_response());
         }
     };
 
     let jwt_user = match existing {
         None => {
+            let mut final_username = profile.username.clone();
+            if UserDoc::find_by_username(&state.db, &final_username)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                let suffix = &generate_uuid().simple().to_string()[..6];
+                final_username = format!("{final_username}_{suffix}");
+            }
+
             let placeholder_pw = generate_sso_placeholder_password();
             let hashed_password = match hash_password(placeholder_pw).await {
                 Ok(h) => h,
@@ -641,26 +795,26 @@ async fn authentik_callback(
             let now = Utc::now();
             let avatar_url = format!(
                 "https://api.dicebear.com/7.x/avataaars/svg?seed={}",
-                profile.username
+                final_username
             );
             let new_user = UserDoc {
                 id: generate_uuid(),
-                username: profile.username,
+                username: final_username,
                 email: profile.email,
                 password: Some(hashed_password),
                 full_name: profile.full_name,
                 date_of_birth: Some("2000-01-01".to_string()),
                 avatar_image_url: Some(avatar_url),
-                auth_provider: Some("authentik".to_string()),
+                auth_provider: Some("rauthy".to_string()),
                 auth_provider_id: Some(profile.profile_id),
-                is_sso_user: false,
+                is_sso_user: true,
                 created_at: now,
                 updated_at: now,
                 version: 0,
             };
 
             if let Err(err) = new_user.insert(&state.db).await {
-                tracing::error!(?err, "Authentik SSO user insert failed");
+                tracing::error!(?err, "Rauthy SSO user insert failed");
                 return Ok((cleared_jar, err.into_response()).into_response());
             }
 
@@ -671,12 +825,12 @@ async fn authentik_callback(
             }
         }
         Some(existing_user) => {
-            let set_provider = if existing_user
+            let should_link_rauthy = existing_user
                 .auth_provider
                 .as_deref()
-                .is_none_or(str::is_empty)
-            {
-                Some(("authentik", profile.profile_id.as_str()))
+                .is_none_or(|p| p.is_empty() || p == "authentik" || p == "local");
+            let set_provider = if should_link_rauthy {
+                Some(("rauthy", profile.profile_id.as_str()))
             } else {
                 None
             };
@@ -688,7 +842,7 @@ async fn authentik_callback(
             )
             .await
             {
-                tracing::error!(?err, "Authentik SSO user update failed");
+                tracing::error!(?err, "Rauthy SSO user update failed");
                 return Ok((cleared_jar, err.into_response()).into_response());
             }
 
@@ -797,14 +951,14 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::units::util::config::{AppConfig, AuthentikConfig};
+    use crate::units::util::config::{AppConfig, RauthyConfig};
     use crate::units::util::db::create_lazy_pool;
     use crate::units::util::state::{build_oidc_http_client, derive_cookie_key};
 
     const RECORDING_SECRET: &str = "test-recording-secret-key";
     const LEGACY_INT_JWT: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyIjp7InVzZXJuYW1lIjoidGVzdHVzZXIiLCJlbWFpbCI6InRlc3RAZXhhbXBsZS5jb20iLCJpZCI6MX0sImlhdCI6MTcwMDAwMDAwMCwiZXhwIjo0MTAyNDQ0ODAwfQ.MCaa0BZXZCqT0MR8YdjxZ0Qb7tBPNylJFS38RqfTkBg";
 
-    fn test_state(authentik: Option<AuthentikConfig>, is_production: bool) -> Option<AppState> {
+    fn test_state(rauthy: Option<RauthyConfig>, is_production: bool) -> Option<AppState> {
         let database_url = "postgres://cnc_blog:cnc_blog_pw@127.0.0.1:54329/cnc_blog_unit_test";
         let db = create_lazy_pool(database_url).ok()?;
         let http_client = build_oidc_http_client().ok()?;
@@ -821,7 +975,7 @@ mod tests {
             backend_url: None,
             app_url: "http://localhost:3000".to_string(),
             images_dir: PathBuf::from("src/images"),
-            authentik,
+            rauthy,
         });
         Some(AppState {
             config,
@@ -834,17 +988,17 @@ mod tests {
         })
     }
 
-    fn sample_authentik_config() -> AuthentikConfig {
-        AuthentikConfig {
-            raw_issuer: "https://authentik.example.com/application/o/local-cnc/".to_string(),
-            authorization_url: "https://authentik.example.com/application/o/local-cnc/authorize"
-                .to_string(),
-            token_url: "https://authentik.example.com/application/o/local-cnc/token".to_string(),
-            userinfo_url: "https://authentik.example.com/application/o/local-cnc/userinfo"
-                .to_string(),
-            client_id: "cnc-client-id".to_string(),
+    fn sample_rauthy_config() -> RauthyConfig {
+        RauthyConfig {
+            issuer_base: "https://sso.example.com/auth/v1".to_string(),
+            raw_issuer: "https://sso.example.com/auth/v1/".to_string(),
+            authorization_url: "https://sso.example.com/auth/v1/oidc/authorize".to_string(),
+            token_url: "https://sso.example.com/auth/v1/oidc/token".to_string(),
+            userinfo_url: "https://sso.example.com/auth/v1/oidc/userinfo".to_string(),
+            logout_url: "https://sso.example.com/auth/v1/oidc/logout".to_string(),
+            client_id: "cnc-blog".to_string(),
             client_secret: "cnc-client-secret".to_string(),
-            callback_url: Some("http://localhost:3001/auth/authentik/callback".to_string()),
+            callback_url: Some("http://localhost:3001/auth/rauthy/callback".to_string()),
         }
     }
 
@@ -888,10 +1042,10 @@ mod tests {
     }
 
     #[test]
-    fn id_token_decode_and_validation_enforces_raw_issuer_aud_azp_and_zero_skew() {
-        let raw_iss = "https://authentik.example.com/application/o/local-cnc/";
-        let stripped_iss = "https://authentik.example.com/application/o/local-cnc";
-        let client_id = "cnc-client-id";
+    fn id_token_decode_and_validation_enforces_issuer_aud_azp_and_rauthy_names() {
+        let raw_iss = "https://sso.example.com/auth/v1/";
+        let stripped_iss = "https://sso.example.com/auth/v1";
+        let client_id = "cnc-blog";
 
         let raw_payload = json!({
             "iss": raw_iss,
@@ -899,23 +1053,35 @@ mod tests {
             "aud": client_id,
             "exp": 2000.0,
             "iat": 1000.0,
-            "name": "Alice",
-            "email": "alice@example.com"
+            "given_name": "Hiếu",
+            "family_name": "Lương Minh",
+            "email": "minhhieudn98@gmail.com"
         });
         let payload_b64 = URL_SAFE_NO_PAD.encode(raw_payload.to_string().as_bytes());
-        let jwt = format!("eyJhbGciOiJSUzI1NiJ9.{payload_b64}.sig");
+        let jwt = format!("eyJhbGciOiJFZERTQSJ9.{payload_b64}.sig");
         let claims = decode_id_token_claims(&jwt).ok();
         assert!(claims.is_some());
         if let Some(claims) = claims {
+            assert_eq!(
+                validate_id_token_claims(&claims, stripped_iss, client_id, 1999.5),
+                IdTokenValidation::Valid {
+                    sub: "sub-123".to_string()
+                }
+            );
             assert_eq!(
                 validate_id_token_claims(&claims, raw_iss, client_id, 1999.5),
                 IdTokenValidation::Valid {
                     sub: "sub-123".to_string()
                 }
             );
-            // Stripped issuer without trailing slash must fail!
+            // Mismatched issuer must fail
             assert_eq!(
-                validate_id_token_claims(&claims, stripped_iss, client_id, 1999.5),
+                validate_id_token_claims(
+                    &claims,
+                    "https://other.example.com/auth/v1",
+                    client_id,
+                    1999.5
+                ),
                 IdTokenValidation::Failed
             );
             // Zero clock skew: exp == now must fail!
@@ -929,9 +1095,9 @@ mod tests {
                 profile,
                 Some(SsoProfile {
                     profile_id: "sub-123".to_string(),
-                    email: "alice@example.com".to_string(),
-                    username: "Alice".to_string(),
-                    full_name: "Alice".to_string(),
+                    email: "minhhieudn98@gmail.com".to_string(),
+                    username: "minhhieudn98".to_string(),
+                    full_name: "Hiếu Lương Minh".to_string(),
                 })
             );
         }
@@ -948,6 +1114,8 @@ mod tests {
             exp: Some(2000.0),
             iat: Some(1000.0),
             name: None,
+            given_name: None,
+            family_name: None,
             preferred_username: Some("alice_pref".to_string()),
             email: Some("alice@example.com".to_string()),
         };
@@ -996,7 +1164,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_sso_profile_fallbacks_match_passport_js() {
+    fn extract_sso_profile_fallbacks_handle_missing_names() {
         let claims = IdTokenClaims {
             iss: None,
             sub: None,
@@ -1005,6 +1173,8 @@ mod tests {
             exp: None,
             iat: None,
             name: None,
+            given_name: None,
+            family_name: None,
             preferred_username: None,
             email: Some("dev@example.com".to_string()),
         };
@@ -1199,7 +1369,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authentik_unconfigured_503_and_sso_callback_match_cases_008_to_011() {
+    async fn rauthy_unconfigured_503_and_sso_callback_match_contract() {
         let state = test_state(None, false);
         assert!(state.is_some());
         let Some(state) = state else {
@@ -1207,8 +1377,7 @@ mod tests {
         };
         let app = routes().with_state(state);
 
-        // Cases 008 & 009
-        for uri in ["/auth/authentik", "/auth/authentik/callback"] {
+        for uri in ["/auth/rauthy", "/auth/rauthy/callback"] {
             if let Ok(req) = Request::builder()
                 .method(Method::GET)
                 .uri(uri)
@@ -1218,7 +1387,7 @@ mod tests {
                 assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
                 assert_eq!(
                     read_body_str(res).await,
-                    r#"{"error":"Authentik SSO is not configured on this server"}"#
+                    r#"{"error":"Rauthy SSO is not configured on this server"}"#
                 );
             }
         }
@@ -1267,18 +1436,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authentik_configured_login_and_callback_error_and_state_checks() {
-        let state = test_state(Some(sample_authentik_config()), false);
+    async fn rauthy_configured_login_emits_pkce_s256_and_handles_callback_errors() {
+        let state = test_state(Some(sample_rauthy_config()), false);
         assert!(state.is_some());
         let Some(state) = state else {
             return;
         };
         let app = routes().with_state(state);
 
-        // Initiate login -> 302 Found + Location + signed oidc_state cookie
+        // Initiate login -> 302 Found + Location with PKCE S256 + signed oidc_state cookie
         if let Ok(req) = Request::builder()
             .method(Method::GET)
-            .uri("/auth/authentik")
+            .uri("/auth/rauthy")
             .body(Body::empty())
             && let Ok(res) = app.clone().oneshot(req).await
         {
@@ -1289,12 +1458,14 @@ mod tests {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
             assert!(
-                loc.starts_with("https://authentik.example.com/application/o/local-cnc/authorize?"),
+                loc.starts_with("https://sso.example.com/auth/v1/oidc/authorize?"),
                 "unexpected Location: {loc}"
             );
             assert!(loc.contains("response_type=code"));
-            assert!(loc.contains("client_id=cnc-client-id"));
+            assert!(loc.contains("client_id=cnc-blog"));
             assert!(loc.contains("state="));
+            assert!(loc.contains("code_challenge="));
+            assert!(loc.contains("code_challenge_method=S256"));
 
             let set_cookie = res
                 .headers()
@@ -1310,7 +1481,7 @@ mod tests {
         // Callback without code -> re-initiates 302 authorize redirect
         if let Ok(req) = Request::builder()
             .method(Method::GET)
-            .uri("/auth/authentik/callback")
+            .uri("/auth/rauthy/callback")
             .body(Body::empty())
             && let Ok(res) = app.clone().oneshot(req).await
         {
@@ -1320,15 +1491,13 @@ mod tests {
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            assert!(
-                loc.starts_with("https://authentik.example.com/application/o/local-cnc/authorize?")
-            );
+            assert!(loc.starts_with("https://sso.example.com/auth/v1/oidc/authorize?"));
         }
 
         // Callback with access_denied -> 302 to failure redirect + clear cookie
         if let Ok(req) = Request::builder()
             .method(Method::GET)
-            .uri("/auth/authentik/callback?error=access_denied")
+            .uri("/auth/rauthy/callback?error=access_denied")
             .body(Body::empty())
             && let Ok(res) = app.clone().oneshot(req).await
         {
@@ -1351,7 +1520,7 @@ mod tests {
         // Callback with non-access_denied error -> 500 JSON + clear cookie
         if let Ok(req) = Request::builder()
             .method(Method::GET)
-            .uri("/auth/authentik/callback?error=server_error&error_description=IdP+down")
+            .uri("/auth/rauthy/callback?error=server_error&error_description=IdP+down")
             .body(Body::empty())
             && let Ok(res) = app.clone().oneshot(req).await
         {
@@ -1368,7 +1537,7 @@ mod tests {
         // Callback with bad/missing state cookie -> 302 to failure redirect
         if let Ok(req) = Request::builder()
             .method(Method::GET)
-            .uri("/auth/authentik/callback?code=abc&state=wrong")
+            .uri("/auth/rauthy/callback?code=abc&state=wrong")
             .body(Body::empty())
             && let Ok(res) = app.oneshot(req).await
         {
@@ -1383,7 +1552,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authentik_callback_exchanges_code_via_client_secret_post_without_calling_userinfo() {
+    async fn rauthy_callback_exchanges_code_with_pkce_verifier_via_client_secret_post() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         use axum::http::HeaderMap;
@@ -1391,52 +1560,39 @@ mod tests {
 
         let got_form = Arc::new(tokio::sync::Mutex::new(String::new()));
         let got_auth_header = Arc::new(AtomicBool::new(false));
-        let userinfo_called = Arc::new(AtomicBool::new(false));
 
         let form_capture = Arc::clone(&got_form);
         let auth_capture = Arc::clone(&got_auth_header);
-        let userinfo_capture = Arc::clone(&userinfo_called);
 
-        let mock_idp = Router::new()
-            .route(
-                "/application/o/local-cnc/token",
-                post(move |headers: HeaderMap, body: String| {
-                    let form_capture = Arc::clone(&form_capture);
-                    let auth_capture = Arc::clone(&auth_capture);
-                    async move {
-                        if headers.contains_key(header::AUTHORIZATION) {
-                            auth_capture.store(true, Ordering::SeqCst);
-                        }
-                        *form_capture.lock().await = body;
-                        // Return an ID token with mismatched `iss` (missing trailing `/`) so
-                        // callback rejects with 302 failureRedirect without hitting PostgreSQL.
-                        let payload = json!({
-                            "iss": "http://wrong-issuer",
-                            "sub": "sub-1",
-                            "aud": "cnc-client-id",
-                            "exp": 4_102_444_800.0,
-                            "iat": 1_700_000_000.0,
-                            "email": "user@example.com"
-                        });
-                        let b64 = URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
-                        let id_token = format!("eyJhbGciOiJSUzI1NiJ9.{b64}.sig");
-                        express_json(
-                            StatusCode::OK,
-                            &json!({ "access_token": "at", "id_token": id_token }),
-                        )
+        let mock_idp = Router::new().route(
+            "/auth/v1/oidc/token",
+            post(move |headers: HeaderMap, body: String| {
+                let form_capture = Arc::clone(&form_capture);
+                let auth_capture = Arc::clone(&auth_capture);
+                async move {
+                    if headers.contains_key(header::AUTHORIZATION) {
+                        auth_capture.store(true, Ordering::SeqCst);
                     }
-                }),
-            )
-            .route(
-                "/application/o/local-cnc/userinfo",
-                get(move || {
-                    let userinfo_capture = Arc::clone(&userinfo_capture);
-                    async move {
-                        userinfo_capture.store(true, Ordering::SeqCst);
-                        StatusCode::OK
-                    }
-                }),
-            );
+                    *form_capture.lock().await = body;
+                    // Return an ID token with mismatched `iss` so callback rejects cleanly
+                    // without requiring a live PostgreSQL instance in unit tests.
+                    let payload = json!({
+                        "iss": "http://wrong-issuer",
+                        "sub": "sub-1",
+                        "aud": "cnc-blog",
+                        "exp": 4_102_444_800.0,
+                        "iat": 1_700_000_000.0,
+                        "email": "user@example.com"
+                    });
+                    let b64 = URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
+                    let id_token = format!("eyJhbGciOiJFZERTQSJ9.{b64}.sig");
+                    express_json(
+                        StatusCode::OK,
+                        &json!({ "access_token": "at", "id_token": id_token }),
+                    )
+                }
+            }),
+        );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.ok();
         assert!(listener.is_some());
@@ -1452,15 +1608,17 @@ mod tests {
             let _ = axum::serve(listener, mock_idp).await;
         });
 
-        let base = format!("http://{addr}/application/o/local-cnc");
-        let cfg = AuthentikConfig {
+        let base = format!("http://{addr}/auth/v1");
+        let cfg = RauthyConfig {
+            issuer_base: base.clone(),
             raw_issuer: format!("{base}/"),
-            authorization_url: format!("{base}/authorize"),
-            token_url: format!("{base}/token"),
-            userinfo_url: format!("{base}/userinfo"),
-            client_id: "cnc-client-id".to_string(),
+            authorization_url: format!("{base}/oidc/authorize"),
+            token_url: format!("{base}/oidc/token"),
+            userinfo_url: format!("{base}/oidc/userinfo"),
+            logout_url: format!("{base}/oidc/logout"),
+            client_id: "cnc-blog".to_string(),
             client_secret: "cnc-client-secret".to_string(),
-            callback_url: Some("http://localhost:3001/auth/authentik/callback".to_string()),
+            callback_url: Some("http://localhost:3001/auth/rauthy/callback".to_string()),
         };
 
         let state = test_state(Some(cfg), false);
@@ -1471,10 +1629,10 @@ mod tests {
         };
         let app = routes().with_state(state);
 
-        // Step 1: initiate login to get signed state cookie + state param
+        // Step 1: initiate login to get signed state+pkce cookie, state param, and code_challenge
         let init_req = Request::builder()
             .method(Method::GET)
-            .uri("/auth/authentik")
+            .uri("/auth/rauthy")
             .body(Body::empty())
             .ok();
         assert!(init_req.is_some());
@@ -1501,10 +1659,16 @@ mod tests {
                 .and_then(|u| u.query_pairs().find(|(k, _)| k == "state"))
                 .map(|(_, v)| v.into_owned())
                 .unwrap_or_default();
+            let challenge_param = parsed_loc
+                .as_ref()
+                .and_then(|u| u.query_pairs().find(|(k, _)| k == "code_challenge"))
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default();
             assert!(!state_param.is_empty());
+            assert!(!challenge_param.is_empty());
 
             // Step 2: invoke callback with matching signed cookie & state
-            let cb_uri = format!("/auth/authentik/callback?code=authcode123&state={state_param}");
+            let cb_uri = format!("/auth/rauthy/callback?code=authcode123&state={state_param}");
             if let Ok(cb_req) = Request::builder()
                 .method(Method::GET)
                 .uri(&cb_uri)
@@ -1525,19 +1689,25 @@ mod tests {
                     body.contains("grant_type=authorization_code"),
                     "body={body}"
                 );
-                assert!(body.contains("client_id=cnc-client-id"), "body={body}");
+                assert!(body.contains("client_id=cnc-blog"), "body={body}");
                 assert!(
                     body.contains("client_secret=cnc-client-secret"),
                     "body={body}"
                 );
                 assert!(body.contains("code=authcode123"), "body={body}");
+                let verifier = url::form_urlencoded::parse(body.as_bytes())
+                    .find(|(k, _)| k == "code_verifier")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                assert!(!verifier.is_empty(), "PKCE code_verifier must be sent");
+                assert_eq!(
+                    compute_pkce_challenge(&verifier),
+                    challenge_param,
+                    "PKCE S256 challenge must match verifier sent to token endpoint"
+                );
                 assert!(
                     !got_auth_header.load(Ordering::SeqCst),
                     "must use client_secret_post, not Basic Auth"
-                );
-                assert!(
-                    !userinfo_called.load(Ordering::SeqCst),
-                    "must NOT call /userinfo"
                 );
             }
         }

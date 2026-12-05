@@ -240,7 +240,7 @@ mod live_pg_tests {
             backend_url: None,
             app_url: "http://localhost:3000".to_string(),
             images_dir: images_dir.clone(),
-            authentik: None,
+            rauthy: None,
         };
 
         let state = match state::build_state_with_config(cfg).await {

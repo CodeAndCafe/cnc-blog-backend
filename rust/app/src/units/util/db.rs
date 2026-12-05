@@ -352,7 +352,7 @@ mod tests {
             backend_url: None,
             app_url: "http://localhost:3000".to_string(),
             images_dir: PathBuf::from("src/images"),
-            authentik: None,
+            rauthy: None,
         }
     }
 

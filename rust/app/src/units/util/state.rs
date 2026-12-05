@@ -36,7 +36,7 @@ pub fn derive_cookie_key(session_secret: &str) -> Key {
     Key::derive_from(&digest)
 }
 
-/// Build the Authentik OIDC HTTP client with redirects disabled and a 15-second timeout.
+/// Build the Rauthy OIDC HTTP client with redirects disabled and a 15-second timeout.
 pub fn build_oidc_http_client() -> Result<oidc_http::Client, String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     oidc_http::Client::builder()
@@ -120,7 +120,7 @@ mod tests {
             backend_url: None,
             app_url: "http://localhost:3000".to_string(),
             images_dir: std::env::temp_dir().join("cnc_blog_test_failfast_images"),
-            authentik: None,
+            rauthy: None,
         };
         let err = build_state_with_config(cfg).await.err();
         assert!(
