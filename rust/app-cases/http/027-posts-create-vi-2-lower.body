@@ -1,0 +1,1 @@
+{"message":"Post created successfully","post":{"user_id":1,"title":"Bài Viết Đọc Ghi MongoDB","content":"<p>Làm việc với MongoDB</p>","description":"MongoDB và Rust","image":"https://example.com/mongo.png","categories":["MongoDB","Rust"],[..],"deleted":false,"createdAt":"[..]","updatedAt":"[..]","slug":"bai-viet-doc-ghi-mongodb","post_id":2,"__v":0}}

@@ -1,0 +1,89 @@
+[[waive]]
+adr = "ADR-010"
+date = "2026-12-02"
+reason = "Dead/unreachable original code explicitly dropped per ADR-002 (GET /api/Blogs/:slug is permanently shadowed by GET /:id; mongoose.js helpers are unused Handlebars leftovers)."
+items = ["export:src/util/mongoose.js#mongooseToObject", "export:src/util/mongoose.js#multiplemongooseToObject", "route:src/routes/blogs.js#GET /:slug"]
+
+[[waive]]
+adr = "ADR-011"
+date = "2026-12-02"
+reason = "Original errorHandle.js hangs sockets on 400 and leaks Node V8 stack traces on 500, so HTTP 500 cases were omitted per ADR-004; ERROR_STATUS is imported only by errorHandle.js and ported with unit tests in rust/app."
+items = ["export:src/app/middleware/errorHandle.js#default", "export:src/constant/error.js#ERROR_STATUS"]
+
+[[waive]]
+adr = "ADR-012"
+date = "2026-12-02"
+reason = "Authentik OIDC is intentionally unconfigured in single-env HTTP replay (503 guard verified by cases 008-009) to avoid external IdP calls; configured OIDC URL/redirect/callback behavior is verified by Rust unit tests in rust/app."
+items = ["env:APP_URL", "env:AUTHENTIK_CALLBACK_URL", "env:AUTHENTIK_CLIENT_ID", "env:AUTHENTIK_CLIENT_SECRET", "env:AUTHENTIK_ISSUER"]
+
+[[waive]]
+adr = "ADR-013"
+date = "2026-12-02"
+reason = "HTTP replay runs under one non-prod process env (matching local .env defaults, exercising Host fallback in case 043 and non-Secure cookies in case 012); non-default values are verified by Rust unit tests in rust/app."
+items = ["env:BACKEND_URL", "env:HOST_NAME", "env:NODE_ENV"]
+
+[[waive]]
+adr = "ADR-014"
+date = "2026-12-02"
+reason = "Fatal process exit on unreachable MongoDB at boot cannot run inside HTTP server replay (--ready GET /health); fail-fast startup error handling is verified by Rust unit tests."
+items = ["error:src/config/db/index.js#connect:process.exit(1)"]
+
+[[attest]]
+adr = "ADR-015"
+date = "2026-12-02"
+family = "export"
+reason = "Complete manual audit of all 28 JS files under src/ (api-audit.md) confirmed this HTTP server has no CLI commands/flags, reads exactly these 13 env vars, exposes exactly these 23 reachable routes plus /images static mount and /api/About (all recorded in 57 HTTP cases), and all exports/error paths are accounted for."
+state = "partial"
+obligations = 30
+unlisted = 1
+fingerprint = "caf0a52ba511849c"
+
+[[attest]]
+adr = "ADR-015"
+date = "2026-12-02"
+family = "command"
+reason = "Complete manual audit of all 28 JS files under src/ (api-audit.md) confirmed this HTTP server has no CLI commands/flags, reads exactly these 13 env vars, exposes exactly these 23 reachable routes plus /images static mount and /api/About (all recorded in 57 HTTP cases), and all exports/error paths are accounted for."
+state = "unknown"
+obligations = 0
+unlisted = 13
+fingerprint = "2ec76cc8697e77d7"
+
+[[attest]]
+adr = "ADR-015"
+date = "2026-12-02"
+family = "flag"
+reason = "Complete manual audit of all 28 JS files under src/ (api-audit.md) confirmed this HTTP server has no CLI commands/flags, reads exactly these 13 env vars, exposes exactly these 23 reachable routes plus /images static mount and /api/About (all recorded in 57 HTTP cases), and all exports/error paths are accounted for."
+state = "unknown"
+obligations = 0
+unlisted = 13
+fingerprint = "2ec76cc8697e77d7"
+
+[[attest]]
+adr = "ADR-015"
+date = "2026-12-02"
+family = "route"
+reason = "Complete manual audit of all 28 JS files under src/ (api-audit.md) confirmed this HTTP server has no CLI commands/flags, reads exactly these 13 env vars, exposes exactly these 23 reachable routes plus /images static mount and /api/About (all recorded in 57 HTTP cases), and all exports/error paths are accounted for."
+state = "partial"
+obligations = 23
+unlisted = 24
+fingerprint = "2984db48316854ed"
+
+[[attest]]
+adr = "ADR-015"
+date = "2026-12-02"
+family = "env"
+reason = "Complete manual audit of all 28 JS files under src/ (api-audit.md) confirmed this HTTP server has no CLI commands/flags, reads exactly these 13 env vars, exposes exactly these 23 reachable routes plus /images static mount and /api/About (all recorded in 57 HTTP cases), and all exports/error paths are accounted for."
+state = "partial"
+obligations = 13
+unlisted = 14
+fingerprint = "ee7c76bffab13575"
+
+[[attest]]
+adr = "ADR-015"
+date = "2026-12-02"
+family = "error-path"
+reason = "Complete manual audit of all 28 JS files under src/ (api-audit.md) confirmed this HTTP server has no CLI commands/flags, reads exactly these 13 env vars, exposes exactly these 23 reachable routes plus /images static mount and /api/About (all recorded in 57 HTTP cases), and all exports/error paths are accounted for."
+state = "partial"
+obligations = 1
+unlisted = 1
+fingerprint = "2c2a037cae94703f"

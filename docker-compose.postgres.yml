@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    container_name: cnc-blog-postgres
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:54329:5432"
+    environment:
+      POSTGRES_USER: cnc_blog
+      POSTGRES_PASSWORD: cnc_blog_pw
+      POSTGRES_DB: cnc_blog
+    volumes:
+      # PostgreSQL 18 sets PGDATA=/var/lib/postgresql/18/docker and declares VOLUME /var/lib/postgresql.
+      - cnc_blog_pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cnc_blog -d cnc_blog"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  cnc_blog_pgdata:

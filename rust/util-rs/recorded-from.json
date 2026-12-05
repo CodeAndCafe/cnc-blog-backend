@@ -1,0 +1,33 @@
+{
+  "unit": "src/util/",
+  "files": 3,
+  "fingerprint": "edb6a23c6cadb86e",
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false
+  },
+  "cases": 230,
+  "cases_hash": "a2db67ef91d18c7b",
+  "coverage": {
+    "lines": 36,
+    "reached": 36,
+    "files": [
+      {
+        "file": "src/util/format.js",
+        "lines": 13,
+        "reached": 13,
+        "missed": ""
+      },
+      {
+        "file": "src/util/validate.js",
+        "lines": 23,
+        "reached": 23,
+        "missed": ""
+      }
+    ]
+  },
+  "generated": 230,
+  "dropped": 0,
+  "inapplicable": 0
+}

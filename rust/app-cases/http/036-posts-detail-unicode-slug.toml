@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/Posts/Caf%C3%A9%20%26%20Rust%20%F0%9F%9A%80%20%E2%80%94%20100%25%20Fast!"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"

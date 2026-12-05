@@ -33,3 +33,10 @@ coverage
 # Build output (if any)
 dist
 build
+
+# Rust build artifacts & rust-anything recordings/metadata
+rust/*/target
+rust/.app-record
+rust/app-cases
+rust/util-rs/.rust-anything
+rust/util-rs/*.node

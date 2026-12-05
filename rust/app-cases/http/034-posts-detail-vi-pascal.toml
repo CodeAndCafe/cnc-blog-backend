@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/Posts/H%E1%BB%8Dc%20L%E1%BA%ADp%20Tr%C3%ACnh%20Rust%20C%C6%A1%20B%E1%BA%A3n"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"

@@ -1,0 +1,19 @@
+[request]
+method = "POST"
+path = "/api/Posts"
+body = '{"title":"Học Lập Trình Rust Cơ Bản","content":"<p>Nội dung bài viết Rust</p>","description":"Hướng dẫn Rust cho người mới","image":"https://example.com/rust.png","categories":["Rust","Backend"]}'
+
+[request.headers]
+authorization = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyIjp7InVzZXJuYW1lIjoidGVzdHVzZXIiLCJlbWFpbCI6InRlc3RAZXhhbXBsZS5jb20iLCJpZCI6MX0sImlhdCI6MTcwMDAwMDAwMCwiZXhwIjo0MTAyNDQ0ODAwfQ.MCaa0BZXZCqT0MR8YdjxZ0Qb7tBPNylJFS38RqfTkBg"
+content-type = "application/json"
+
+[response]
+status = 201
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"

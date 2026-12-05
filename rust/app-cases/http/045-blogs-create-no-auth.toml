@@ -1,0 +1,18 @@
+[request]
+method = "POST"
+path = "/api/Blogs"
+body = '{"name":"X","description":"Y","level":"1"}'
+
+[request.headers]
+content-type = "application/json"
+
+[response]
+status = 401
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"

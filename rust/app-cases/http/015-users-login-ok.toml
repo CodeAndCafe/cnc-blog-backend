@@ -1,0 +1,18 @@
+[request]
+method = "POST"
+path = "/api/Users/Login"
+body = '{"username":"testuser","password":"Password123!"}'
+
+[request.headers]
+content-type = "application/json"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"

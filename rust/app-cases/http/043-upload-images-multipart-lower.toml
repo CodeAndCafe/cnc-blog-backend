@@ -1,0 +1,18 @@
+[request]
+method = "POST"
+path = "/api/upload/images"
+body_base64 = "LS0tLS0tY25jQmxvZ1Rlc3RCb3VuZGFyeTdNQTRZV3hrVHJadTBnVw0KQ29udGVudC1EaXNwb3NpdGlvbjogZm9ybS1kYXRhOyBuYW1lPSJmaWxlIjsgZmlsZW5hbWU9InNhbXBsZS50eHQiDQpDb250ZW50LVR5cGU6IHRleHQvcGxhaW4NCg0KY25jLWJsb2ctdXBsb2FkLXNhbXBsZS1jb250ZW50DQotLS0tLS1jbmNCbG9nVGVzdEJvdW5kYXJ5N01BNFlXeGtUclp1MGdXLS0NCg=="
+
+[request.headers]
+content-type = "multipart/form-data; boundary=----cncBlogTestBoundary7MA4YWxkTrZu0gW"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"

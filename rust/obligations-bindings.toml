@@ -1,0 +1,248 @@
+# User-approved bindings at Checkpoint 2 (48 entries).
+# Each entry maps an obligation genuinely exercised by passing recorded HTTP cases.
+
+# --- Routes (22 reachable ledger routes) ---
+
+[[bind]]
+obligation = "route:src/server.js#GET /health"
+cases = ["http:001-health"]
+reason = "GET /health is directly exercised (200 ok + uptime); static detector reported route-match ambiguity."
+
+[[bind]]
+obligation = "route:src/routes/auth.js#GET /authentik"
+cases = ["http:008-auth-authentik-503"]
+reason = "Mounted under /auth; exercises GET /auth/authentik unconfigured 503 guard."
+
+[[bind]]
+obligation = "route:src/routes/auth.js#GET /authentik/callback"
+cases = ["http:009-auth-authentik-callback-503"]
+reason = "Mounted under /auth; exercises GET /auth/authentik/callback unconfigured 503 guard."
+
+[[bind]]
+obligation = "route:src/routes/auth.js#GET /sso-callback"
+cases = ["http:010-auth-sso-callback-400", "http:011-auth-sso-callback-200"]
+reason = "Mounted under /auth; exercises GET /auth/sso-callback 400 and 200 paths."
+
+[[bind]]
+obligation = "route:src/routes/auth.js#GET /logout"
+cases = ["http:012-auth-logout"]
+reason = "Mounted under /auth; exercises GET /auth/logout 200 JSON and Set-Cookie header."
+
+[[bind]]
+obligation = "route:src/routes/users.js#POST /"
+cases = ["http:013-users-register-ok", "http:018-users-register-missing-lower", "http:019-users-register-duplicate"]
+reason = "Mounted under /api/Users; exercises register 201, missing fields 400 (lowercase), and duplicate username 400."
+
+[[bind]]
+obligation = "route:src/routes/users.js#POST /Login"
+cases = ["http:014-users-login-missing", "http:015-users-login-ok", "http:016-users-login-wrong-password-lower", "http:017-users-login-sso-only"]
+reason = "Mounted under /api/Users; exercises login 400, 200 JWT, 401 wrong password (lowercase), and 401 SSO-only user."
+
+[[bind]]
+obligation = "route:src/routes/users.js#GET /Profile"
+cases = ["http:020-users-profile-no-auth", "http:021-users-profile-bad-token", "http:022-users-profile-ok", "http:023-users-profile-lower"]
+reason = "Mounted under /api/Users; exercises missing token 401, bad JWT 401, and valid Bearer JWT 200 (PascalCase & lowercase)."
+
+[[bind]]
+obligation = "route:src/routes/posts.js#POST /"
+cases = ["http:024-posts-create-no-auth", "http:025-posts-create-missing-fields", "http:026-posts-create-vi-1", "http:027-posts-create-vi-2-lower", "http:028-posts-create-unicode-trap"]
+reason = "Mounted under /api/Posts; exercises 401 unauth, 400 missing fields, and 201 creates with Vietnamese and Unicode titles."
+
+[[bind]]
+obligation = "route:src/routes/posts.js#GET /"
+cases = ["http:029-posts-list-all", "http:030-posts-list-mixed-case-trailing", "http:031-posts-list-paginated-lower", "http:032-posts-list-paginated-page2", "http:033-posts-list-paginated-oob"]
+reason = "Mounted under /api/Posts; exercises unpaginated, mixed-case trailing-slash, and paginated list queries."
+
+[[bind]]
+obligation = "route:src/routes/posts.js#GET /:slug"
+cases = ["http:034-posts-detail-vi-pascal", "http:035-posts-detail-vi-lower", "http:036-posts-detail-unicode-slug", "http:037-posts-detail-404"]
+reason = "Mounted under /api/Posts; exercises Vietnamese/Unicode formatSlug detail lookups and 404."
+
+[[bind]]
+obligation = "route:src/routes/category.js#GET /:slug"
+cases = ["http:038-categories-search-pascal", "http:039-categories-search-lower", "http:040-categories-search-unicode", "http:041-categories-search-empty"]
+reason = "Mounted under /api/Categories; exercises case-insensitive, Unicode, and empty distinct category queries."
+
+[[bind]]
+obligation = "route:src/routes/upload.js#POST /Images"
+cases = ["http:042-upload-images-no-file", "http:043-upload-images-multipart-lower"]
+reason = "Mounted under /api/Upload; exercises missing file 400 and multipart upload 200."
+
+[[bind]]
+obligation = "route:src/routes/blogs.js#GET /"
+cases = ["http:044-blogs-list"]
+reason = "Mounted under /api/Blogs; exercises non-deleted blog list 200."
+
+[[bind]]
+obligation = "route:src/routes/blogs.js#POST /"
+cases = ["http:045-blogs-create-no-auth", "http:046-blogs-create-missing", "http:047-blogs-create-ok"]
+reason = "Mounted under /api/Blogs; exercises unauth 401, missing fields 400, and create 201."
+
+[[bind]]
+obligation = "route:src/routes/blogs.js#GET /:id"
+cases = ["http:048-blogs-get-owner-ok", "http:049-blogs-get-other-owner-403", "http:050-blogs-get-not-found-404"]
+reason = "Mounted under /api/Blogs; exercises owner 200, non-owner 403, and not-found 404."
+
+[[bind]]
+obligation = "route:src/routes/blogs.js#PUT /:id"
+cases = ["http:051-blogs-update-ok"]
+reason = "Mounted under /api/Blogs; exercises PUT update 200 and UpdateWriteOpResult JSON."
+
+[[bind]]
+obligation = "route:src/routes/blogs.js#DELETE /:id"
+cases = ["http:052-blogs-soft-delete-ok"]
+reason = "Mounted under /api/Blogs; exercises mongoose-delete soft delete 200."
+
+[[bind]]
+obligation = "route:src/routes/blogs.js#PATCH /:id/restore"
+cases = ["http:055-blogs-restore-ok"]
+reason = "Mounted under /api/Blogs; exercises mongoose-delete restore 200."
+
+[[bind]]
+obligation = "route:src/routes/blogs.js#DELETE /:id/force"
+cases = ["http:056-blogs-force-delete-ok"]
+reason = "Mounted under /api/Blogs; exercises hard delete 200 and DeleteResult JSON."
+
+[[bind]]
+obligation = "route:src/routes/me.js#GET /stored/blogs"
+cases = ["http:053-me-stored-blogs"]
+reason = "Mounted under /api/Me; exercises active blogs plus deletedCount 200."
+
+[[bind]]
+obligation = "route:src/routes/me.js#GET /trash/blogs"
+cases = ["http:054-me-trash-blogs"]
+reason = "Mounted under /api/Me; exercises soft-deleted trash blogs 200."
+
+# --- Exports (22 live JS-shaped modules ported in rust/app) ---
+
+[[bind]]
+obligation = "export:src/app/controllers/AboutController.js#default"
+cases = ["http:002-about-pascal", "http:003-about-lower"]
+reason = "Express controller ported in rust/app; exercised by /api/About and /api/about."
+
+[[bind]]
+obligation = "export:src/app/controllers/BlogController.js#default"
+cases = ["http:044-blogs-list", "http:047-blogs-create-ok", "http:048-blogs-get-owner-ok", "http:049-blogs-get-other-owner-403", "http:050-blogs-get-not-found-404", "http:051-blogs-update-ok", "http:052-blogs-soft-delete-ok", "http:055-blogs-restore-ok", "http:056-blogs-force-delete-ok"]
+reason = "Express controller ported in rust/app; all 7 reachable methods exercised by /api/Blogs HTTP cases."
+
+[[bind]]
+obligation = "export:src/app/controllers/CategoryController.js#default"
+cases = ["http:038-categories-search-pascal", "http:039-categories-search-lower", "http:040-categories-search-unicode", "http:041-categories-search-empty"]
+reason = "Express controller ported in rust/app; exercised by /api/Categories/:slug HTTP cases."
+
+[[bind]]
+obligation = "export:src/app/controllers/MeController.js#default"
+cases = ["http:053-me-stored-blogs", "http:054-me-trash-blogs"]
+reason = "Express controller ported in rust/app; both storedBlogs and trashBlogs exercised by /api/Me/* cases."
+
+[[bind]]
+obligation = "export:src/app/controllers/PostsController.js#default"
+cases = ["http:025-posts-create-missing-fields", "http:026-posts-create-vi-1", "http:029-posts-list-all", "http:031-posts-list-paginated-lower", "http:034-posts-detail-vi-pascal", "http:037-posts-detail-404"]
+reason = "Express controller ported in rust/app; Posts, PostDetail, and Create exercised by /api/Posts HTTP cases."
+
+[[bind]]
+obligation = "export:src/app/controllers/UploadController.js#default"
+cases = ["http:042-upload-images-no-file", "http:043-upload-images-multipart-lower"]
+reason = "Express controller ported in rust/app; exercised by /api/Upload/Images 400 and 200 cases."
+
+[[bind]]
+obligation = "export:src/app/controllers/UserController.js#default"
+cases = ["http:013-users-register-ok", "http:015-users-login-ok", "http:016-users-login-wrong-password-lower", "http:017-users-login-sso-only", "http:022-users-profile-ok"]
+reason = "Express controller ported in rust/app; register, login, and profile exercised by /api/Users HTTP cases."
+
+[[bind]]
+obligation = "export:src/app/middleware/validateTokenHandler.js#default"
+cases = ["http:020-users-profile-no-auth", "http:021-users-profile-bad-token", "http:022-users-profile-ok", "http:024-posts-create-no-auth", "http:045-blogs-create-no-auth"]
+reason = "JWT auth middleware ported as AuthUser extractor; exercised across missing, invalid, and valid Bearer JWT cases."
+
+[[bind]]
+obligation = "export:src/app/models/Blog.js#default"
+cases = ["http:044-blogs-list", "http:047-blogs-create-ok", "http:048-blogs-get-owner-ok", "http:051-blogs-update-ok", "http:052-blogs-soft-delete-ok", "http:053-me-stored-blogs", "http:054-me-trash-blogs", "http:055-blogs-restore-ok", "http:056-blogs-force-delete-ok"]
+reason = "Mongoose Blog model + sequence/slug/soft-delete plugins ported in rust/app; exercised by /api/Blogs and /api/Me cases."
+
+[[bind]]
+obligation = "export:src/app/models/Post.js#default"
+cases = ["http:026-posts-create-vi-1", "http:029-posts-list-all", "http:034-posts-detail-vi-pascal", "http:038-categories-search-pascal"]
+reason = "Mongoose Post model + sequence/slug/soft-delete plugins ported in rust/app; exercised by /api/Posts and /api/Categories cases."
+
+[[bind]]
+obligation = "export:src/app/models/User.js#default"
+cases = ["http:013-users-register-ok", "http:015-users-login-ok", "http:017-users-login-sso-only", "http:019-users-register-duplicate"]
+reason = "Mongoose User model + sequence plugin ported in rust/app; exercised by /api/Users register and login cases."
+
+[[bind]]
+obligation = "export:src/config/db/index.js#connect"
+cases = ["http:013-users-register-ok", "http:029-posts-list-all", "http:044-blogs-list"]
+reason = "MongoDB startup connection ported in rust/app db.rs; required for all DB-backed HTTP replay cases."
+
+[[bind]]
+obligation = "export:src/config/passport.js#configurePassport"
+cases = ["http:008-auth-authentik-503", "http:009-auth-authentik-callback-503"]
+reason = "Authentik OIDC configuration ported in rust/app; unconfigured startup guard exercised in HTTP replay (configured OIDC verified by Rust unit tests)."
+
+[[bind]]
+obligation = "export:src/routes/about.js#default"
+cases = ["http:002-about-pascal", "http:003-about-lower"]
+reason = "Express router ported in rust/app; exercised by /api/About and /api/about."
+
+[[bind]]
+obligation = "export:src/routes/auth.js#default"
+cases = ["http:008-auth-authentik-503", "http:009-auth-authentik-callback-503", "http:010-auth-sso-callback-400", "http:011-auth-sso-callback-200", "http:012-auth-logout"]
+reason = "Express router ported in rust/app; all 4 /auth endpoints exercised by HTTP cases."
+
+[[bind]]
+obligation = "export:src/routes/blogs.js#default"
+cases = ["http:044-blogs-list", "http:047-blogs-create-ok", "http:048-blogs-get-owner-ok", "http:051-blogs-update-ok", "http:052-blogs-soft-delete-ok", "http:055-blogs-restore-ok", "http:056-blogs-force-delete-ok"]
+reason = "Express router ported in rust/app; all 7 reachable /api/Blogs endpoints exercised."
+
+[[bind]]
+obligation = "export:src/routes/category.js#default"
+cases = ["http:038-categories-search-pascal", "http:039-categories-search-lower", "http:040-categories-search-unicode", "http:041-categories-search-empty"]
+reason = "Express router ported in rust/app; exercised by /api/Categories/:slug HTTP cases."
+
+[[bind]]
+obligation = "export:src/routes/index.js#default"
+cases = ["http:002-about-pascal", "http:013-users-register-ok", "http:029-posts-list-all", "http:038-categories-search-pascal", "http:042-upload-images-no-file", "http:044-blogs-list", "http:053-me-stored-blogs"]
+reason = "Top-level /api/* route mount ported in rust/app; all 7 mounted sub-routers exercised."
+
+[[bind]]
+obligation = "export:src/routes/me.js#default"
+cases = ["http:053-me-stored-blogs", "http:054-me-trash-blogs"]
+reason = "Express router ported in rust/app; both /api/Me endpoints exercised."
+
+[[bind]]
+obligation = "export:src/routes/posts.js#default"
+cases = ["http:026-posts-create-vi-1", "http:029-posts-list-all", "http:034-posts-detail-vi-pascal", "http:037-posts-detail-404"]
+reason = "Express router ported in rust/app; all 3 /api/Posts endpoints exercised."
+
+[[bind]]
+obligation = "export:src/routes/upload.js#default"
+cases = ["http:042-upload-images-no-file", "http:043-upload-images-multipart-lower"]
+reason = "Express router + Multer upload config ported in rust/app; exercised by /api/Upload/Images cases."
+
+[[bind]]
+obligation = "export:src/routes/users.js#default"
+cases = ["http:013-users-register-ok", "http:015-users-login-ok", "http:022-users-profile-ok"]
+reason = "Express router ported in rust/app; all 3 /api/Users endpoints exercised."
+
+# --- Env Vars actively set & exercised in HTTP replay (4) ---
+
+[[bind]]
+obligation = "env:MONGO_URI"
+cases = ["http:013-users-register-ok", "http:029-posts-list-all", "http:044-blogs-list"]
+reason = "Explicitly set to isolated Docker MongoDB URI during recording and replay; exercised by all DB-backed HTTP cases."
+
+[[bind]]
+obligation = "env:ACCESS_TOKEN_SECRET"
+cases = ["http:015-users-login-ok", "http:021-users-profile-bad-token", "http:022-users-profile-ok"]
+reason = "Explicitly set during recording and replay; signs HS256 JWT on login and verifies Bearer JWT on protected routes."
+
+[[bind]]
+obligation = "env:CORS_ORIGIN"
+cases = ["http:001-health", "http:004-cors-preflight"]
+reason = "Explicitly set to http://localhost:3000 during recording and replay; asserted in Access-Control-Allow-Origin headers."
+
+[[bind]]
+obligation = "env:SESSION_SECRET"
+cases = ["http:012-auth-logout"]
+reason = "Explicitly set during recording and replay; configures session/cookie signing and exercised by GET /auth/logout Set-Cookie."

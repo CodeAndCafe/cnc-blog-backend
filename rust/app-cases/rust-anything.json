@@ -1,0 +1,89 @@
+{
+  "schema": "rust-anything/app-cases@1",
+  "name": "server",
+  "run": [
+    "node",
+    "src/server.js"
+  ],
+  "normalize": [
+    "timestamps"
+  ],
+  "normalizers": {
+    "connect_sid": "connect\\.sid=[^;]+",
+    "cookie_expires": "Expires=[^;]+",
+    "jwt": "\"token\":\"eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\"",
+    "objectid": "\"_id\":\"[0-9a-f]{24}\"",
+    "upload_url": "\"filePath\":\"http://127\\.0\\.0\\.1:[0-9]+/images/[0-9]+-",
+    "uptime": "\"uptime\":[0-9]+(\\.[0-9]+)?"
+  },
+  "timeout_secs": 15,
+  "http": {
+    "fresh": [
+      "nodemon.json"
+    ],
+    "pace_ms": 25,
+    "ready_request": "GET /health"
+  },
+  "effects": {
+    "db_reset": "node C:/Users/HieuLM/.gemini/antigravity/brain/5810697b-1621-4951-a581-2a38199ab9ae/scratch/db-reset.mjs"
+  },
+  "recorded": [
+    "001-health",
+    "002-about-pascal",
+    "003-about-lower",
+    "004-cors-preflight",
+    "005-static-image-hit",
+    "006-static-image-head",
+    "007-static-image-miss",
+    "008-auth-authentik-503",
+    "009-auth-authentik-callback-503",
+    "010-auth-sso-callback-400",
+    "011-auth-sso-callback-200",
+    "012-auth-logout",
+    "013-users-register-ok",
+    "014-users-login-missing",
+    "015-users-login-ok",
+    "016-users-login-wrong-password-lower",
+    "017-users-login-sso-only",
+    "018-users-register-missing-lower",
+    "019-users-register-duplicate",
+    "020-users-profile-no-auth",
+    "021-users-profile-bad-token",
+    "022-users-profile-ok",
+    "023-users-profile-lower",
+    "024-posts-create-no-auth",
+    "025-posts-create-missing-fields",
+    "026-posts-create-vi-1",
+    "027-posts-create-vi-2-lower",
+    "028-posts-create-unicode-trap",
+    "029-posts-list-all",
+    "030-posts-list-mixed-case-trailing",
+    "031-posts-list-paginated-lower",
+    "032-posts-list-paginated-page2",
+    "033-posts-list-paginated-oob",
+    "034-posts-detail-vi-pascal",
+    "035-posts-detail-vi-lower",
+    "036-posts-detail-unicode-slug",
+    "037-posts-detail-404",
+    "038-categories-search-pascal",
+    "039-categories-search-lower",
+    "040-categories-search-unicode",
+    "041-categories-search-empty",
+    "042-upload-images-no-file",
+    "043-upload-images-multipart-lower",
+    "044-blogs-list",
+    "045-blogs-create-no-auth",
+    "046-blogs-create-missing",
+    "047-blogs-create-ok",
+    "048-blogs-get-owner-ok",
+    "049-blogs-get-other-owner-403",
+    "050-blogs-get-not-found-404",
+    "051-blogs-update-ok",
+    "052-blogs-soft-delete-ok",
+    "053-me-stored-blogs",
+    "054-me-trash-blogs",
+    "055-blogs-restore-ok",
+    "056-blogs-force-delete-ok",
+    "057-unknown-route-404"
+  ]
+}

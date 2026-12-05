@@ -1,0 +1,17 @@
+[request]
+method = "GET"
+path = "/images/test-fixture.txt"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+accept-ranges = "bytes"
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+cache-control = "public, max-age=0"
+content-type = "text/plain; charset=utf-8"
+etag = "[..]"
+last-modified = "[..]"
+vary = "Origin"

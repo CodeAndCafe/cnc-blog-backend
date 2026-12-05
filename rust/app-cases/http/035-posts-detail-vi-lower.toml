@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/posts/B%C3%A0i%20Vi%E1%BA%BFt%20%C4%90%E1%BB%8Dc%20Ghi%20MongoDB"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"

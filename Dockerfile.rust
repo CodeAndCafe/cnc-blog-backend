@@ -1,0 +1,56 @@
+# ===========================================
+# CNC Blog Backend — Pure Rust Dockerfile
+# Multi-stage Linux build for Coolify (with Cloudflare Tunnel)
+# Reference: rust/DECISIONS.md (ADR-005, ADR-008, ADR-009)
+# ===========================================
+
+# ---------- Stage 1: Builder ----------
+# Bookworm matches the runtime glibc ABI and ships gcc/libc6-dev needed by `ring`.
+# Tracks latest stable Rust 1.x (>= 1.97, supporting Rust edition 2024).
+FROM rust:1-bookworm AS builder
+
+WORKDIR /build
+
+# Copy only Cargo manifests, optional lockfiles, and source trees
+# so host build artifacts (rust/*/target, *.node, app-cases) never enter image layers.
+COPY rust/util-rs/Cargo.toml rust/util-rs/Cargo.loc[k] ./rust/util-rs/
+COPY rust/util-rs/src ./rust/util-rs/src
+
+COPY rust/app/Cargo.toml rust/app/Cargo.loc[k] ./rust/app/
+COPY rust/app/src ./rust/app/src
+
+# Build the standalone `server` release binary
+RUN cargo build --release --manifest-path rust/app/Cargo.toml --bin server \
+    && strip /build/rust/app/target/release/server
+
+# ---------- Stage 2: Runtime ----------
+FROM debian:bookworm-slim AS runtime
+
+# `ca-certificates` is required for `reqwest` 0.13 (`rustls-platform-verifier`)
+# HTTPS calls to Authentik SSO; `curl` powers the Docker HEALTHCHECK.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Copy compiled Rust server binary
+COPY --from=builder /build/rust/app/target/release/server /usr/local/bin/server
+
+# Create images directory for uploaded files (matches original Node Dockerfile)
+RUN mkdir -p /app/src/images && chmod 755 /app/src/images
+
+# Default runtime configuration (all .env.example vars are honored at runtime)
+ENV PORT=3001 \
+    HOST_NAME=0.0.0.0 \
+    RUST_LOG=info
+
+# Expose port
+EXPOSE 3001
+
+# Health check (mirrors original Node Dockerfile)
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:3001/health >/dev/null || exit 1
+
+# Start the application
+CMD ["/usr/local/bin/server"]

@@ -1,0 +1,230 @@
+{"fn":"formatSlug","args":[{}],"error":"str.normalize is not a function","error_type":"TypeError","post":true}
+{"fn":"formatSlug","args":[{"a":{"b":"c"}}],"error":"str.normalize is not a function","error_type":"TypeError","post":true}
+{"fn":"formatSlug","args":[[]],"error":"str.normalize is not a function","error_type":"TypeError","post":true}
+{"fn":"formatSlug","args":[null],"error":"Cannot read properties of null (reading 'normalize')","error_type":"TypeError","post":true}
+{"fn":"formatSlug","args":[0],"error":"str.normalize is not a function","error_type":"TypeError","post":true}
+{"fn":"formatSlug","args":[{"a":"b"}],"error":"str.normalize is not a function","error_type":"TypeError","post":true}
+{"fn":"formatSlug","args":[true],"error":"str.normalize is not a function","error_type":"TypeError","post":true}
+{"fn":"formatSlug","args":["x"],"ok":"x","post":true}
+{"fn":"formatSlug","args":[["a",1]],"error":"str.normalize is not a function","error_type":"TypeError","post":true}
+{"fn":"formatSlug","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"error":"str.normalize is not a function","error_type":"TypeError","post":true}
+{"fn":"formatSlug","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"error":"str.normalize is not a function","error_type":"TypeError","post":true}
+{"fn":"formatSlug","args":[[3,1,2]],"error":"str.normalize is not a function","error_type":"TypeError","post":true}
+{"fn":"validateEmail","args":["x"],"ok":false,"post":true}
+{"fn":"validateEmail","args":[true],"ok":false,"post":true}
+{"fn":"validateEmail","args":[{"a":{"b":"c"}}],"ok":false,"post":true}
+{"fn":"validateEmail","args":[{"a":"b"}],"ok":false,"post":true}
+{"fn":"validateEmail","args":[{}],"ok":false,"post":true}
+{"fn":"validateEmail","args":[[]],"ok":false,"post":true}
+{"fn":"validateEmail","args":[["a",1]],"ok":false,"post":true}
+{"fn":"validateEmail","args":[0],"ok":false,"post":true}
+{"fn":"validateEmail","args":[null],"ok":false,"post":true}
+{"fn":"validateEmail","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":false,"post":true}
+{"fn":"validateEmail","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":false,"post":true}
+{"fn":"validateEmail","args":[[3,1,2]],"ok":false,"post":true}
+{"fn":"validatePassword","args":[null],"ok":false,"post":true}
+{"fn":"validatePassword","args":[0],"ok":false,"post":true}
+{"fn":"validatePassword","args":[["a",1]],"ok":false,"post":true}
+{"fn":"validatePassword","args":[true],"ok":false,"post":true}
+{"fn":"validatePassword","args":[[]],"ok":false,"post":true}
+{"fn":"validatePassword","args":[{"a":"b"}],"ok":false,"post":true}
+{"fn":"validatePassword","args":[{"a":{"b":"c"}}],"ok":false,"post":true}
+{"fn":"validatePassword","args":["x"],"ok":false,"post":true}
+{"fn":"validatePassword","args":[{}],"ok":false,"post":true}
+{"fn":"validatePassword","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":false,"post":true}
+{"fn":"validatePassword","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":false,"post":true}
+{"fn":"validatePassword","args":[[3,1,2]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[null,true],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{"a":{"b":"c"}},[]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":["x",["a",1]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[["a",1],{"a":"b"}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{},0],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[true,{"a":{"b":"c"}}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[null,null],"ok":true,"post":true}
+{"fn":"validateConfirmPassword","args":[0,0],"ok":true,"post":true}
+{"fn":"validateConfirmPassword","args":[["a",1],"x"],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{"a":{"b":"c"}},{"a":{"b":"c"}}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[0,"x"],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[[],{}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{},null],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[null,[]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{},"x"],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[true,"x"],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":["x",0],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[[],0],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[["a",1],{"a":{"b":"c"}}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{},true],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":["x",null],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{"a":{"b":"c"}},["a",1]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[null,{}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[null,{"a":{"b":"c"}}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[0,{"a":{"b":"c"}}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[0,{}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{},[]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[true,{"a":"b"}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{"a":{"b":"c"}},"x"],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{"a":{"b":"c"}},{}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[true,0],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":["x",true],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{"a":"b"},null],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[0,true],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[true,true],"ok":true,"post":true}
+{"fn":"validateConfirmPassword","args":[true,[]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[0,["a",1]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{"a":"b"},["a",1]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{"a":"b"},true],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[null,["a",1]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{"a":{"b":"c"}},null],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[[],"x"],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":["x",{"a":{"b":"c"}}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{},{"a":{"b":"c"}}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[true,{}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":["x",{}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[[],true],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[0,null],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":["x","x"],"ok":true,"post":true}
+{"fn":"validateConfirmPassword","args":[{"a":"b"},[]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[["a",1],{}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[["a",1],[]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{"a":{"b":"c"}},true],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[[],null],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{"a":{"b":"c"}},{"a":"b"}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":["x",{"a":"b"}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[["a",1],0],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[[],["a",1]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{},{"a":"b"}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[["a",1],["a",1]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{"a":"b"},{"a":"b"}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":["x",[]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{},{}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[[],{"a":"b"}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{"a":"b"},0],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{"a":"b"},"x"],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[null,{"a":"b"}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[[],[]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{"a":"b"},{"a":{"b":"c"}}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[true,["a",1]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[0,{"a":"b"}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[null,0],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[["a",1],true],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{"a":"b"},{}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[0,[]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[[],{"a":{"b":"c"}}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{"a":{"b":"c"}},0],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{},["a",1]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[null,"x"],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[["a",1],null],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[true,null],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":["X","x"],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":["x","X"],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6},true],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7},true],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[[3,1,2],true],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[null,{"2":4,"10":3,"zebra":1,"apple":2,"é":5,"Apple":6}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[null,{"n":9007199254740992,"f":1e+21,"t":0.1,"neg":-7}],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[null,[3,1,2]],"ok":false,"post":true}
+{"fn":"formatSlug","args":["Xin chào thế giới"],"ok":"xin-chao-the-gioi","post":true}
+{"fn":"formatSlug","args":["Đường đến thành phố Hồ Chí Minh"],"ok":"duong-den-thanh-pho-ho-chi-minh","post":true}
+{"fn":"formatSlug","args":["đặng đỗ ĐẶNG ĐỖ ế ộ ử ữ ợ ệ ằ ắ ẳ ẵ ặ"],"ok":"dang-do-dang-do-e-o-u-u-o-e-a-a-a-a-a","post":true}
+{"fn":"formatSlug","args":["Hướng dẫn lập trình CNC cơ bản — Bài 1: Giới thiệu!"],"ok":"huong-dan-lap-trinh-cnc-co-ban-bai-1-gioi-thieu","post":true}
+{"fn":"formatSlug","args":["Tiếng Việt: àáảãạ ăằắẳẵặ âầấẩẫậ èéẻẽẹ êềếểễệ ìíỉĩị òóỏõọ ôồốổỗộ ơờớởỡợ ùúủũụ ưừứửữự ỳýỷỹỵ đĐ"],"ok":"tieng-viet-aaaaa-aaaaaa-aaaaaa-eeeee-eeeeee-iiiii-ooooo-oooooo-oooooo-uuuuu-uuuuuu-yyyyy-dd","post":true}
+{"fn":"formatSlug","args":["ệ ộ ử"],"ok":"e-o-u","post":true}
+{"fn":"formatSlug","args":[" ̀ hello"],"ok":"hello","post":true}
+{"fn":"formatSlug","args":["⃐ hello"],"ok":"-hello","post":true}
+{"fn":"formatSlug","args":["🎉 hello 🎉"],"ok":"-hello-","post":true}
+{"fn":"formatSlug","args":["Hello 🌍 World 🚀 2026"],"ok":"hello-world-2026","post":true}
+{"fn":"formatSlug","args":["🔥🔥🔥"],"ok":"","post":true}
+{"fn":"formatSlug","args":["İstanbul ırmak İZMİR"],"ok":"istanbul-rmak-izmir","post":true}
+{"fn":"formatSlug","args":["Kelvin Ångstrom ﬁle"],"ok":"kelvin-angstrom-le","post":true}
+{"fn":"formatSlug","args":["Ð vs Đ vs đ"],"ok":"-vs-d-vs-d","post":true}
+{"fn":"formatSlug","args":["﻿hello﻿world﻿"],"ok":"hello-world","post":true}
+{"fn":"formatSlug","args":["helloworld"],"ok":"helloworld","post":true}
+{"fn":"formatSlug","args":["hello world　test end"],"ok":"hello-world-test-end","post":true}
+{"fn":"formatSlug","args":["line1 line2 line3"],"ok":"line1-line2-line3","post":true}
+{"fn":"formatSlug","args":["a\u000bb\fc\td\ne\rf"],"ok":"a-b-c-d-e-f","post":true}
+{"fn":"formatSlug","args":["abc ١٢٣ １２３ 456"],"ok":"abc-456","post":true}
+{"fn":"formatSlug","args":[""],"ok":"","post":true}
+{"fn":"formatSlug","args":["   \t\n  "],"ok":"","post":true}
+{"fn":"formatSlug","args":["!   !"],"ok":"-","post":true}
+{"fn":"formatSlug","args":["a ! b"],"ok":"a-b","post":true}
+{"fn":"formatSlug","args":["---hello---world---"],"ok":"-hello-world-","post":true}
+{"fn":"formatSlug","args":["hello   ---   world"],"ok":"hello-world","post":true}
+{"fn":"formatSlug","args":["  -- Foo & Bar: Baz (2026)! --  "],"ok":"-foo-bar-baz-2026-","post":true}
+{"fn":"formatSlug","args":["foo_bar.baz/qux?x=1&y=2#hash"],"ok":"foobarbazquxx1y2hash","post":true}
+{"fn":"formatSlug","args":[null],"error":"Cannot read properties of null (reading 'normalize')","error_type":"TypeError","post":true}
+{"fn":"formatSlug","args":[123],"error":"str.normalize is not a function","error_type":"TypeError","post":true}
+{"fn":"formatSlug","args":[{}],"error":"str.normalize is not a function","error_type":"TypeError","post":true}
+{"fn":"validateEmail","args":["user@example.com"],"ok":true,"post":true}
+{"fn":"validateEmail","args":["first.last+tag@sub.domain.co.jp"],"ok":true,"post":true}
+{"fn":"validateEmail","args":["a@b.c"],"ok":true,"post":true}
+{"fn":"validateEmail","args":["người@việt.vn"],"ok":true,"post":true}
+{"fn":"validateEmail","args":["a.b@c.d.e"],"ok":true,"post":true}
+{"fn":"validateEmail","args":["a@.b.c"],"ok":true,"post":true}
+{"fn":"validateEmail","args":["a@b.c."],"ok":true,"post":true}
+{"fn":"validateEmail","args":["a@..."],"ok":true,"post":true}
+{"fn":"validateEmail","args":["a@b."],"ok":false,"post":true}
+{"fn":"validateEmail","args":["a@.b"],"ok":false,"post":true}
+{"fn":"validateEmail","args":["ab@c.com"],"ok":true,"post":true}
+{"fn":"validateEmail","args":[""],"ok":false,"post":true}
+{"fn":"validateEmail","args":["plainaddress"],"ok":false,"post":true}
+{"fn":"validateEmail","args":["@example.com"],"ok":false,"post":true}
+{"fn":"validateEmail","args":["user@"],"ok":false,"post":true}
+{"fn":"validateEmail","args":["user@domain"],"ok":false,"post":true}
+{"fn":"validateEmail","args":["a@@b.com"],"ok":false,"post":true}
+{"fn":"validateEmail","args":["a@b@c.com"],"ok":false,"post":true}
+{"fn":"validateEmail","args":["user name@example.com"],"ok":false,"post":true}
+{"fn":"validateEmail","args":["user\tname@example.com"],"ok":false,"post":true}
+{"fn":"validateEmail","args":["a b@c.com"],"ok":false,"post":true}
+{"fn":"validateEmail","args":["a﻿b@c.com"],"ok":false,"post":true}
+{"fn":"validateEmail","args":["a@b.com\n"],"ok":false,"post":true}
+{"fn":"validateEmail","args":["a@b.com "],"ok":false,"post":true}
+{"fn":"validateEmail","args":["a@b　c.com"],"ok":false,"post":true}
+{"fn":"validateEmail","args":[null],"ok":false,"post":true}
+{"fn":"validateEmail","args":[123],"ok":false,"post":true}
+{"fn":"validateEmail","args":[true],"ok":false,"post":true}
+{"fn":"validateEmail","args":[[]],"ok":false,"post":true}
+{"fn":"validatePassword","args":["abcdefg1"],"ok":true,"post":true}
+{"fn":"validatePassword","args":["ABCDEFG1"],"ok":true,"post":true}
+{"fn":"validatePassword","args":["abcdefgA"],"ok":true,"post":true}
+{"fn":"validatePassword","args":["abcdefg!"],"ok":true,"post":true}
+{"fn":"validatePassword","args":["ABCDEFG@"],"ok":true,"post":true}
+{"fn":"validatePassword","args":["1234567!"],"ok":true,"post":true}
+{"fn":"validatePassword","args":["Pass1234![]¥\"#$%&'()"],"ok":true,"post":true}
+{"fn":"validatePassword","args":["1234567890-^@;:,.\\_/"],"ok":true,"post":true}
+{"fn":"validatePassword","args":["abcdefgh=~|`{+*}<>?1"],"ok":true,"post":true}
+{"fn":"validatePassword","args":["aaaaaaaaaaaaaaaaaaa¥"],"ok":true,"post":true}
+{"fn":"validatePassword","args":[""],"ok":false,"post":true}
+{"fn":"validatePassword","args":["Ab1!"],"ok":false,"post":true}
+{"fn":"validatePassword","args":["Abcdef1"],"ok":false,"post":true}
+{"fn":"validatePassword","args":["abcdefgh"],"ok":false,"post":true}
+{"fn":"validatePassword","args":["ABCDEFGH"],"ok":false,"post":true}
+{"fn":"validatePassword","args":["12345678"],"ok":false,"post":true}
+{"fn":"validatePassword","args":["!@#$%^&*"],"ok":false,"post":true}
+{"fn":"validatePassword","args":["aaaaaaaaaaaaaaaaaaaa¥"],"ok":false,"post":true}
+{"fn":"validatePassword","args":["Abcdef123456789012345"],"ok":false,"post":true}
+{"fn":"validatePassword","args":["Abcd 1234"],"ok":false,"post":true}
+{"fn":"validatePassword","args":["abcdefg١"],"ok":false,"post":true}
+{"fn":"validatePassword","args":["abcdefg１"],"ok":false,"post":true}
+{"fn":"validatePassword","args":["MậtKhẩu1!"],"ok":false,"post":true}
+{"fn":"validatePassword","args":["Abcdef1🎉"],"ok":false,"post":true}
+{"fn":"validatePassword","args":["Abcdef1\n"],"ok":false,"post":true}
+{"fn":"validatePassword","args":["Abcdef1 "],"ok":false,"post":true}
+{"fn":"validatePassword","args":["abcdefg€"],"ok":false,"post":true}
+{"fn":"validatePassword","args":[null],"ok":false,"post":true}
+{"fn":"validatePassword","args":[12345678],"ok":false,"post":true}
+{"fn":"validatePassword","args":[true],"ok":false,"post":true}
+{"fn":"validatePassword","args":[[]],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":["Secret123!","Secret123!"],"ok":true,"post":true}
+{"fn":"validateConfirmPassword","args":["",""],"ok":true,"post":true}
+{"fn":"validateConfirmPassword","args":["Tiếng Việt đĐ 🎉","Tiếng Việt đĐ 🎉"],"ok":true,"post":true}
+{"fn":"validateConfirmPassword","args":[123,123],"ok":true,"post":true}
+{"fn":"validateConfirmPassword","args":[null,null],"ok":true,"post":true}
+{"fn":"validateConfirmPassword","args":[true,true],"ok":true,"post":true}
+{"fn":"validateConfirmPassword","args":["Secret123!","Secret123?"],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":["Secret123!","secret123!"],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":["Secret123!",""],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":["123",123],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[null,false],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":[0,false],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":["a","a "],"ok":false,"post":true}
+{"fn":"validateConfirmPassword","args":["é","é"],"ok":false,"post":true}
