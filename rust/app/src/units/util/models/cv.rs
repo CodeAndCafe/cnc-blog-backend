@@ -43,8 +43,8 @@ pub const RESERVED_USERNAMES: &[&str] = &[
     "sitemap.xml",
 ];
 
-const VALID_LAYOUTS: &[&str] = &["editorial", "split", "bento", "minimal"];
-const VALID_COVER_STYLES: &[&str] = &["editorial", "aurora", "grid", "minimal"];
+const VALID_LAYOUTS: &[&str] = &["editorial", "split", "bento", "minimal", "apple"];
+const VALID_COVER_STYLES: &[&str] = &["editorial", "aurora", "grid", "minimal", "apple_mesh"];
 const VALID_SPANS: &[&str] = &["full", "half"];
 const VALID_STYLE_VARIANTS: &[&str] = &["default", "card", "bordered", "accent", "minimal"];
 const VALID_BLOCK_TYPES: &[&str] = &[
@@ -58,6 +58,11 @@ const VALID_BLOCK_TYPES: &[&str] = &[
     "callout",
     "links",
     "custom_cards",
+    "apple_bento",
+    "impact_spotlight",
+    "tech_stack",
+    "quote_manifesto",
+    "credentials_bar",
 ];
 
 fn default_true() -> bool {
@@ -817,12 +822,13 @@ fn sanitize_json_value(val: Value, depth: usize) -> Value {
                 .collect(),
         ),
         Value::Object(map) => {
-            let mut clean = Map::with_capacity(map.len());
+            let mut clean = Map::with_capacity(map.len().min(64));
             for (k, v) in map.into_iter().take(64) {
                 let clean_key = truncate_chars(&k, 64);
-                let is_url_key = clean_key.to_ascii_lowercase().ends_with("url")
-                    || clean_key.eq_ignore_ascii_case("link")
-                    || clean_key.eq_ignore_ascii_case("href");
+                let lower_key = clean_key.to_ascii_lowercase();
+                let is_url_key = lower_key.ends_with("url")
+                    || lower_key == "link"
+                    || lower_key.ends_with("href");
                 let clean_val = if is_url_key {
                     match v {
                         Value::String(s) => Value::String(sanitize_url(&s)),
@@ -1000,12 +1006,12 @@ mod tests {
         let ts = DateTime::from_timestamp_millis(1_764_694_766_000).unwrap_or(DateTime::UNIX_EPOCH);
         UserDoc {
             id: Uuid::from_u128(42),
-            username: "hieulm".to_string(),
-            email: "hieulm@cncblog.dev".to_string(),
+            username: "alex.rivera".to_string(),
+            email: "alex.rivera@example.com".to_string(),
             password: None,
-            full_name: "Hiếu Lương Minh".to_string(),
-            date_of_birth: Some("1998-05-15".to_string()),
-            avatar_image_url: Some("https://api.dicebear.com/7.x/avataaars/svg?seed=hieulm".into()),
+            full_name: "Alex Rivera".to_string(),
+            date_of_birth: None,
+            avatar_image_url: Some("https://example.com/avatars/alex.png".into()),
             auth_provider: Some("local".to_string()),
             auth_provider_id: None,
             is_sso_user: false,
@@ -1021,7 +1027,7 @@ mod tests {
         assert!(is_reserved_username("CV-STUDIO"));
         assert!(is_reserved_username("Me"));
         assert!(is_reserved_username("   "));
-        assert!(!is_reserved_username("hieulm"));
+        assert!(!is_reserved_username("alex.rivera"));
         assert!(!is_reserved_username("jane.doe"));
     }
 
@@ -1168,7 +1174,7 @@ mod tests {
         // Multi-byte UTF-8 (Vietnamese + Turkish İ + emoji) with <style>, <svg>, <math>, <form>,
         // <meta>, <link>, <base>, obfuscated schemes, closing-tag whitespace, and inline on*= handlers.
         let payload = concat!(
-            "<p title=\"Hiếu İ 🚀\" class=\"lead\" onerror=\"alert(1)\">Xin chào İ! Focus on=something</p>",
+            "<p title=\"Tiếng Việt İ 🚀\" class=\"lead\" onerror=\"alert(1)\">Xin chào İ! Focus on=something</p>",
             "<style>body { display: none; }</STYLE >",
             "<svg onload=\"evil()\"><circle r=\"5\"/></svg>",
             "<math><mtext>formula</mtext></math>",
@@ -1186,7 +1192,7 @@ mod tests {
         let lower = clean.to_ascii_lowercase();
 
         assert!(clean.contains("Xin chào İ! Focus on=something"));
-        assert!(clean.contains("title=\"Hiếu İ 🚀\""));
+        assert!(clean.contains("title=\"Tiếng Việt İ 🚀\""));
         assert!(clean.contains("alt=\"Ảnh\""));
         assert!(clean.contains("data-action=\"/submit\""));
         for forbidden in [
@@ -1211,5 +1217,304 @@ mod tests {
                 "expected '{forbidden}' stripped from: {clean}"
             );
         }
+    }
+
+    #[test]
+    fn apple_layout_and_apple_mesh_cover_style_are_preserved() {
+        let user = sample_user();
+        let mut cv = default_cv_for_user(&user);
+        cv.theme.layout = "  APPLE  ".to_string();
+        cv.theme.cover_style = " Apple_Mesh ".to_string();
+        cv.theme.accent_color = "#0071E3".to_string();
+
+        let cleaned = sanitize_and_validate_cv(cv, &user).ok();
+        assert!(cleaned.is_some());
+        if let Some(clean) = cleaned {
+            assert_eq!(clean.theme.layout, "apple");
+            assert_eq!(clean.theme.cover_style, "apple_mesh");
+            assert_eq!(clean.theme.accent_color, "#0071e3");
+
+            let serialized = serde_json::to_value(&clean).ok();
+            assert!(serialized.is_some());
+            if let Some(val) = serialized {
+                assert_eq!(val["theme"]["layout"], json!("apple"));
+                assert_eq!(val["theme"]["coverStyle"], json!("apple_mesh"));
+            }
+        }
+
+        // Backward compatibility: all legacy layouts and cover styles remain valid.
+        for layout in ["editorial", "split", "bento", "minimal", "apple"] {
+            let mut legacy = default_cv_for_user(&user);
+            legacy.theme.layout = layout.to_string();
+            let result = sanitize_and_validate_cv(legacy, &user).ok();
+            assert_eq!(
+                result.map(|c| c.theme.layout),
+                Some(layout.to_string()),
+                "layout '{layout}' should be preserved"
+            );
+        }
+        for cover in ["editorial", "aurora", "grid", "minimal", "apple_mesh"] {
+            let mut legacy = default_cv_for_user(&user);
+            legacy.theme.cover_style = cover.to_string();
+            let result = sanitize_and_validate_cv(legacy, &user).ok();
+            assert_eq!(
+                result.map(|c| c.theme.cover_style),
+                Some(cover.to_string()),
+                "coverStyle '{cover}' should be preserved"
+            );
+        }
+    }
+
+    #[test]
+    fn apple_modular_blocks_are_accepted_and_sanitized() {
+        let user = sample_user();
+        let mut cv = default_cv_for_user(&user);
+        cv.theme.layout = "apple".to_string();
+        cv.theme.cover_style = "apple_mesh".to_string();
+        cv.blocks = vec![
+            CvBlock {
+                id: "b-apple-bento".to_string(),
+                block_type: "apple_bento".to_string(),
+                title: "Keynote Highlights".to_string(),
+                subtitle: "Core strengths at a glance".to_string(),
+                visible: true,
+                span: "full".to_string(),
+                style_variant: "card".to_string(),
+                data: json!({
+                    "items": [
+                        {
+                            "id": "ab-1",
+                            "eyebrow": "Architecture",
+                            "title": "Low-Latency Systems",
+                            "metric": "99.98%",
+                            "description": "Sub-10ms APIs<script>alert('bento')</script> with zero downtime",
+                            "size": "wide",
+                            "tone": "accent",
+                            "icon": "cpu",
+                            "badge": "Core",
+                            "url": "https://example.com/systems",
+                            "link": "javascript:alert(1)",
+                            "href": "/architecture"
+                        }
+                    ]
+                }),
+            },
+            CvBlock {
+                id: "b-impact-spotlight".to_string(),
+                block_type: "impact_spotlight".to_string(),
+                title: "Flagship Case Studies".to_string(),
+                subtitle: "Challenge to measurable outcome".to_string(),
+                visible: true,
+                span: "full".to_string(),
+                style_variant: "card".to_string(),
+                data: json!({
+                    "items": [
+                        {
+                            "id": "is-1",
+                            "eyebrow": "Platform Migration",
+                            "title": "Realtime Edge Pipeline",
+                            "subtitle": "Global ingestion fabric",
+                            "role": "Staff Engineer",
+                            "period": "2024 - Present",
+                            "challenge": "Legacy bottlenecks<script>evil()</script> at peak load",
+                            "architecture": "Rust + PostgreSQL streaming workers",
+                            "outcome": "Reduced p95 latency by 72% across regions",
+                            "metrics": [
+                                { "value": "72%", "label": "Lower p95" },
+                                { "value": "4x", "label": "Throughput" }
+                            ],
+                            "techStack": ["Rust", "TypeScript", "PostgreSQL"],
+                            "liveUrl": "https://demo.example.com/pipeline",
+                            "repoUrl": "javascript:alert('repo')",
+                            "imageUrl": "https://cdn.example.com/case-study.png"
+                        },
+                        {
+                            "id": "is-2",
+                            "eyebrow": "Security",
+                            "title": "Zero-Trust Gateway",
+                            "subtitle": "Token verification layer",
+                            "role": "Lead Engineer",
+                            "period": "2023 - 2024",
+                            "challenge": "Strict edge validation",
+                            "architecture": "Stateless signed token filter",
+                            "outcome": "Zero unauthorized requests",
+                            "metrics": [
+                                { "value": "0", "label": "Incidents" }
+                            ],
+                            "techStack": ["Rust", "TLS"],
+                            "liveUrl": "data:text/html,<script>alert(1)</script>",
+                            "repoUrl": "https://github.com/example-org/gateway",
+                            "imageUrl": "/images/gateway.png"
+                        }
+                    ]
+                }),
+            },
+            CvBlock {
+                id: "b-tech-stack".to_string(),
+                block_type: "tech_stack".to_string(),
+                title: "Tech Specs Ecosystem".to_string(),
+                subtitle: "Daily engineering toolkit".to_string(),
+                visible: true,
+                span: "full".to_string(),
+                style_variant: "bordered".to_string(),
+                data: json!({
+                    "columns": 3,
+                    "groups": [
+                        {
+                            "id": "ts-1",
+                            "category": "Systems & Backend",
+                            "summary": "High-throughput services<img src=x onerror=alert(1)>",
+                            "items": [
+                                { "name": "Rust", "tier": "core", "note": "Production APIs" },
+                                { "name": "PostgreSQL", "tier": "proficient", "note": "javascript:void(0) JSONB indexing" }
+                            ]
+                        }
+                    ]
+                }),
+            },
+            CvBlock {
+                id: "b-quote-manifesto".to_string(),
+                block_type: "quote_manifesto".to_string(),
+                title: "Engineering Philosophy".to_string(),
+                subtitle: String::new(),
+                visible: true,
+                span: "full".to_string(),
+                style_variant: "minimal".to_string(),
+                data: json!({
+                    "eyebrow": "Principle",
+                    "quote": "Simplicity is the ultimate sophistication.<script>steal()</script>",
+                    "author": "Alex Rivera",
+                    "role": "Principal Engineer",
+                    "align": "center"
+                }),
+            },
+            CvBlock {
+                id: "b-credentials-bar".to_string(),
+                block_type: "credentials_bar".to_string(),
+                title: "Education, Languages & Awards".to_string(),
+                subtitle: "Verified credentials".to_string(),
+                visible: true,
+                span: "full".to_string(),
+                style_variant: "card".to_string(),
+                data: json!({
+                    "items": [
+                        {
+                            "id": "cb-1",
+                            "kind": "education",
+                            "title": "B.S. Computer Science",
+                            "organization": "Example Institute of Technology",
+                            "period": "2016 - 2020",
+                            "detail": "Distributed systems honors<svg/onload=alert(1)>",
+                            "url": "https://certs.example.com/degree/42"
+                        },
+                        {
+                            "id": "cb-2",
+                            "kind": "language",
+                            "title": "English",
+                            "organization": "Professional Working",
+                            "period": "Fluent",
+                            "detail": "Technical writing & architecture reviews",
+                            "proficiency": 5,
+                            "href": "javascript:alert('cred')"
+                        }
+                    ]
+                }),
+            },
+        ];
+
+        let cleaned = sanitize_and_validate_cv(cv, &user).ok();
+        assert!(cleaned.is_some());
+        let Some(clean) = cleaned else {
+            return;
+        };
+
+        let expected_types = [
+            "apple_bento",
+            "impact_spotlight",
+            "tech_stack",
+            "quote_manifesto",
+            "credentials_bar",
+        ];
+        assert_eq!(clean.blocks.len(), expected_types.len());
+        for (block, expected_type) in clean.blocks.iter().zip(expected_types) {
+            assert_eq!(
+                block.block_type, expected_type,
+                "block type '{expected_type}' must be preserved, not rewritten to rich_canvas"
+            );
+        }
+
+        // 1. apple_bento: text preserved & sanitized, safe URLs kept, javascript: cleared
+        let bento_item = &clean.blocks[0].data["items"][0];
+        let bento_desc = bento_item["description"].as_str().unwrap_or_default();
+        assert!(bento_desc.contains("Sub-10ms APIs"));
+        assert!(bento_desc.contains("with zero downtime"));
+        assert!(!bento_desc.to_ascii_lowercase().contains("<script"));
+        assert_eq!(
+            bento_item["url"].as_str(),
+            Some("https://example.com/systems")
+        );
+        assert_eq!(bento_item["link"].as_str(), Some(""));
+        assert_eq!(bento_item["href"].as_str(), Some("/architecture"));
+
+        // 2. impact_spotlight: nested metrics/techStack preserved, safe URLs kept, unsafe cleared
+        let spot_1 = &clean.blocks[1].data["items"][0];
+        let challenge = spot_1["challenge"].as_str().unwrap_or_default();
+        assert!(challenge.contains("Legacy bottlenecks"));
+        assert!(!challenge.to_ascii_lowercase().contains("<script"));
+        assert_eq!(spot_1["metrics"][0]["value"].as_str(), Some("72%"));
+        assert_eq!(spot_1["metrics"][1]["label"].as_str(), Some("Throughput"));
+        assert_eq!(
+            spot_1["techStack"],
+            json!(["Rust", "TypeScript", "PostgreSQL"])
+        );
+        assert_eq!(
+            spot_1["liveUrl"].as_str(),
+            Some("https://demo.example.com/pipeline")
+        );
+        assert_eq!(spot_1["repoUrl"].as_str(), Some(""));
+        assert_eq!(
+            spot_1["imageUrl"].as_str(),
+            Some("https://cdn.example.com/case-study.png")
+        );
+
+        let spot_2 = &clean.blocks[1].data["items"][1];
+        assert_eq!(spot_2["liveUrl"].as_str(), Some(""));
+        assert_eq!(
+            spot_2["repoUrl"].as_str(),
+            Some("https://github.com/example-org/gateway")
+        );
+        assert_eq!(spot_2["imageUrl"].as_str(), Some("/images/gateway.png"));
+
+        // 3. tech_stack: columns numeric preserved, nested groups/items sanitized
+        assert_eq!(clean.blocks[2].data["columns"], json!(3));
+        let ts_group = &clean.blocks[2].data["groups"][0];
+        let ts_summary = ts_group["summary"].as_str().unwrap_or_default();
+        assert!(ts_summary.contains("High-throughput services"));
+        assert!(!ts_summary.to_ascii_lowercase().contains("onerror="));
+        assert_eq!(ts_group["items"][0]["name"].as_str(), Some("Rust"));
+        assert_eq!(ts_group["items"][0]["tier"].as_str(), Some("core"));
+        let ts_note = ts_group["items"][1]["note"].as_str().unwrap_or_default();
+        assert!(ts_note.contains("JSONB indexing"));
+        assert!(!ts_note.to_ascii_lowercase().contains("javascript:"));
+
+        // 4. quote_manifesto: quote text preserved & <script> stripped
+        let quote = clean.blocks[3].data["quote"].as_str().unwrap_or_default();
+        assert_eq!(quote, "Simplicity is the ultimate sophistication.");
+        assert_eq!(clean.blocks[3].data["align"].as_str(), Some("center"));
+
+        // 5. credentials_bar: nested items, numeric proficiency, safe url preserved, unsafe stripped
+        let cred_1 = &clean.blocks[4].data["items"][0];
+        let cred_detail = cred_1["detail"].as_str().unwrap_or_default();
+        assert!(cred_detail.contains("Distributed systems honors"));
+        assert!(!cred_detail.to_ascii_lowercase().contains("<svg"));
+        assert!(!cred_detail.to_ascii_lowercase().contains("onload="));
+        assert_eq!(
+            cred_1["url"].as_str(),
+            Some("https://certs.example.com/degree/42")
+        );
+
+        let cred_2 = &clean.blocks[4].data["items"][1];
+        assert_eq!(cred_2["proficiency"], json!(5));
+        assert_eq!(cred_2["href"].as_str(), Some(""));
     }
 }
