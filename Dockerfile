@@ -10,13 +10,14 @@ FROM rust:1.100.1-bookworm AS builder
 
 WORKDIR /build
 
-ARG CARGO_BUILD_JOBS=4
-ARG CARGO_RELEASE_LTO=thin
-ARG CARGO_RELEASE_CGU=4
+ARG CARGO_BUILD_JOBS=2
+ARG CARGO_RELEASE_LTO=false
+ARG CARGO_RELEASE_CGU=16
 ENV CARGO_PROFILE_RELEASE_LTO="${CARGO_RELEASE_LTO}" \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_RELEASE_CGU}" \
     CARGO_PROFILE_RELEASE_DEBUG=0 \
-    CARGO_NET_GIT_FETCH_WITH_CLI=true
+    CARGO_NET_GIT_FETCH_WITH_CLI=true \
+    RUSTFLAGS="-C link-arg=-Wl,--no-keep-memory"
 
 # Layer A: Pre-compile third-party crates into a cacheable BuildKit layer
 COPY rust/util-rs/Cargo.toml rust/util-rs/Cargo.lock ./rust/util-rs/
