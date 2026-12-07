@@ -1,8 +1,8 @@
-//! `/api/me/cv` (authenticated owner CRUD) and `/api/cv/{username}` (public CV lookup) handlers.
+//! `/api/me/cv` (authenticated owner CRUD), `/api/cv` (public CV index), and `/api/cv/{username}` (public CV lookup) handlers.
 
 use axum::Router;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use axum::routing::get;
 use serde::{Deserialize, Serialize};
@@ -12,8 +12,8 @@ use uuid::Uuid;
 use super::super::error::{AppError, AppJson, express_json};
 use super::super::middleware::auth::{AuthUser, extract_bearer_token, verify_jwt};
 use super::super::models::cv::{
-    CvEnvelopeResponse, CvProfile, PublicUserSummary, is_reserved_username, load_cv_for_user,
-    sanitize_and_validate_cv, upsert_cv_for_user_client,
+    CvEnvelopeResponse, CvProfile, PublicCvIndexEntry, PublicUserSummary, is_reserved_username,
+    list_published_cv_index, load_cv_for_user, sanitize_and_validate_cv, upsert_cv_for_user_client,
 };
 use super::super::models::format_js_iso;
 use super::super::models::post::PostDoc;
@@ -22,11 +22,18 @@ use super::super::state::AppState;
 
 const MAX_CV_POSTS: i64 = 12;
 
-/// Register `/api/me/cv` and `/api/cv/{username}` routes.
+/// Register `/api/me/cv`, `/api/cv`, and `/api/cv/{username}` routes.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/me/cv", get(get_my_cv).put(upsert_my_cv))
+        .route("/api/cv", get(list_public_cvs))
         .route("/api/cv/{username}", get(get_public_cv))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PublicCvIndexResponse {
+    cvs: Vec<PublicCvIndexEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,6 +144,21 @@ async fn upsert_my_cv(
     Ok(express_json(StatusCode::OK, &resp))
 }
 
+fn build_public_cv_index_response(cvs: Vec<PublicCvIndexEntry>) -> Response {
+    let mut res = express_json(StatusCode::OK, &PublicCvIndexResponse { cvs });
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=60"),
+    );
+    res
+}
+
+/// `GET /api/cv` — unauthenticated, read-only index of published public CV usernames for sitemap discovery.
+async fn list_public_cvs(State(state): State<AppState>) -> Result<Response, AppError> {
+    let cvs = list_published_cv_index(&state.db).await?;
+    Ok(build_public_cv_index_response(cvs))
+}
+
 /// `GET /api/cv/{username}` — public CV endpoint powering `<domain>/<username>`.
 async fn get_public_cv(
     State(state): State<AppState>,
@@ -190,4 +212,174 @@ async fn get_public_cv(
         updated_at,
     };
     Ok(express_json(StatusCode::OK, &resp))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Method, Request};
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::units::util::config::AppConfig;
+    use crate::units::util::db::create_lazy_pool;
+    use crate::units::util::realtime::RealtimeHub;
+    use crate::units::util::state::{build_oidc_http_client, derive_cookie_key};
+
+    fn lazy_test_state() -> Option<AppState> {
+        let cfg = AppConfig {
+            port: 3001,
+            host_name: "127.0.0.1".to_string(),
+            database_url: "postgres://postgres:postgres@127.0.0.1:1/test?connect_timeout=1"
+                .to_string(),
+            access_token_secret: "cv-handler-test-secret".to_string(),
+            session_secret: "cv-handler-test-session".to_string(),
+            is_production: false,
+            cors_origin: "http://localhost:3000".to_string(),
+            backend_url: None,
+            app_url: "http://localhost:3000".to_string(),
+            images_dir: PathBuf::from("src/images"),
+            rauthy: None,
+        };
+        let db = create_lazy_pool(&cfg.database_url).ok()?;
+        let http_client = build_oidc_http_client().ok()?;
+        let cookie_key = derive_cookie_key(&cfg.session_secret);
+        Some(AppState {
+            config: Arc::new(cfg),
+            db,
+            http_client,
+            cookie_key,
+            start_time: Instant::now(),
+            images_dir: PathBuf::from("src/images"),
+            realtime: RealtimeHub::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn public_cv_index_response_sets_cache_control_and_camel_case_json() {
+        let res = build_public_cv_index_response(vec![PublicCvIndexEntry {
+            username: "alex.rivera".to_string(),
+            updated_at: "2025-12-02T16:59:26.000Z".to_string(),
+        }]);
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json; charset=utf-8")
+        );
+        assert_eq!(
+            res.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=60")
+        );
+        assert!(res.headers().get(header::ETAG).is_some());
+
+        let bytes = to_bytes(res.into_body(), 4096)
+            .await
+            .ok()
+            .unwrap_or_default();
+        let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
+        assert_eq!(
+            parsed,
+            Some(json!({
+                "cvs": [
+                    {
+                        "username": "alex.rivera",
+                        "updatedAt": "2025-12-02T16:59:26.000Z"
+                    }
+                ]
+            }))
+        );
+
+        let empty_res = build_public_cv_index_response(Vec::new());
+        assert_eq!(empty_res.status(), StatusCode::OK);
+        assert_eq!(
+            empty_res
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=60")
+        );
+        let empty_bytes = to_bytes(empty_res.into_body(), 4096)
+            .await
+            .ok()
+            .unwrap_or_default();
+        assert_eq!(empty_bytes.as_ref(), br#"{"cvs":[]}"#);
+    }
+
+    #[tokio::test]
+    async fn cv_routes_coexist_and_protect_owner_and_reserved_slugs() {
+        let Some(state) = lazy_test_state() else {
+            panic!("failed to build lazy AppState for cv router test");
+        };
+        let router = routes().with_state(state);
+
+        // `/api/cv` is strictly read-only (`GET` only).
+        for method in [Method::POST, Method::PUT, Method::DELETE] {
+            let req = Request::builder()
+                .method(method)
+                .uri("/api/cv")
+                .body(Body::empty())
+                .ok();
+            assert!(req.is_some());
+            if let Some(req) = req {
+                let res = router.clone().oneshot(req).await.ok();
+                assert_eq!(
+                    res.map(|r| r.status()),
+                    Some(StatusCode::METHOD_NOT_ALLOWED)
+                );
+            }
+        }
+
+        // `/api/me/cv` remains strictly authenticated for both GET and PUT.
+        for method in [Method::GET, Method::PUT] {
+            let req = Request::builder()
+                .method(method)
+                .uri("/api/me/cv")
+                .body(Body::empty())
+                .ok();
+            assert!(req.is_some());
+            if let Some(req) = req {
+                let res = router.clone().oneshot(req).await.ok();
+                assert_eq!(res.map(|r| r.status()), Some(StatusCode::UNAUTHORIZED));
+            }
+        }
+
+        // `/api/cv/{username}` rejects all reserved system/metadata paths with 404 before DB lookup.
+        for reserved in [
+            "manifest.webmanifest",
+            "manifest.json",
+            "icon.png",
+            "apple-icon.png",
+            "OPENGRAPH-IMAGE",
+            "twitter-image",
+            "messenger",
+            "runtime-env.js",
+            "brand",
+            "ICONS",
+            "me",
+        ] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/cv/{reserved}"))
+                .body(Body::empty())
+                .ok();
+            assert!(req.is_some());
+            if let Some(req) = req {
+                let res = router.clone().oneshot(req).await.ok();
+                assert_eq!(
+                    res.map(|r| r.status()),
+                    Some(StatusCode::NOT_FOUND),
+                    "expected 404 for reserved CV slug {reserved:?}"
+                );
+            }
+        }
+    }
 }

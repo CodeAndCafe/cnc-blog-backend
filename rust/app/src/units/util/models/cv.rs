@@ -1,6 +1,8 @@
 //! PostgreSQL `cvs` table model, schema validation, XSS defense-in-depth sanitization,
 //! and parameterized JSONB persistence helpers for the "Make Your Account Your CV" (`/<username>`) feature.
 
+use std::collections::HashSet;
+
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use deadpool_postgres::GenericClient;
@@ -20,6 +22,9 @@ pub const MAX_CV_BLOCKS: usize = 50;
 /// Maximum number of social links allowed per user CV.
 pub const MAX_SOCIAL_LINKS: usize = 20;
 
+/// Maximum number of public CV index entries returned (XML sitemap specification limit).
+pub const MAX_PUBLIC_CV_INDEX_ENTRIES: usize = 50_000;
+
 /// Route slugs reserved by the frontend and backend that cannot resolve as public CV usernames.
 pub const RESERVED_USERNAMES: &[&str] = &[
     "login",
@@ -30,10 +35,13 @@ pub const RESERVED_USERNAMES: &[&str] = &[
     "blogs",
     "cv-studio",
     "interviews",
+    "messenger",
     "profile",
     "settings",
     "api",
     "auth",
+    "brand",
+    "icons",
     "images",
     "health",
     "me",
@@ -41,6 +49,13 @@ pub const RESERVED_USERNAMES: &[&str] = &[
     "favicon.ico",
     "robots.txt",
     "sitemap.xml",
+    "manifest.webmanifest",
+    "manifest.json",
+    "icon.png",
+    "apple-icon.png",
+    "opengraph-image",
+    "twitter-image",
+    "runtime-env.js",
 ];
 
 const VALID_LAYOUTS: &[&str] = &["editorial", "split", "bento", "minimal", "apple"];
@@ -232,6 +247,14 @@ impl PublicUserSummary {
             created_at: format_js_iso(user.created_at),
         }
     }
+}
+
+/// Lightweight public CV discovery entry returned by `GET /api/cv` for sitemap generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicCvIndexEntry {
+    pub username: String,
+    pub updated_at: String,
 }
 
 /// API envelope returned by `GET /api/me/cv` and `GET /api/cv/{username}`.
@@ -920,6 +943,82 @@ pub fn sanitize_and_validate_cv(
     Ok(input)
 }
 
+/// Filter and map raw `(username, is_published, updated_at)` candidates into public sitemap-safe
+/// [`PublicCvIndexEntry`] items, excluding unpublished CVs, blank/whitespace usernames, reserved
+/// route segments (ASCII case-insensitive), and duplicate trimmed usernames, capped at `max_entries`.
+pub fn filter_public_cv_index_entries<I>(
+    candidates: I,
+    max_entries: usize,
+) -> Vec<PublicCvIndexEntry>
+where
+    I: IntoIterator<Item = (String, bool, DateTime<Utc>)>,
+{
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (raw_username, is_published, updated_at) in candidates {
+        if out.len() >= max_entries {
+            break;
+        }
+        if !is_published {
+            continue;
+        }
+        let trimmed = raw_username.trim();
+        if trimmed.is_empty() || is_reserved_username(trimmed) {
+            continue;
+        }
+        let username = trimmed.to_string();
+        if !seen.insert(username.clone()) {
+            continue;
+        }
+        out.push(PublicCvIndexEntry {
+            username,
+            updated_at: format_js_iso(updated_at),
+        });
+    }
+    out
+}
+
+/// List active users whose CV is published (`COALESCE(c.is_published, TRUE) = TRUE`),
+/// excluding blank and reserved usernames, ordered by `COALESCE(c.updated_at, u.updated_at, u.created_at) DESC`
+/// and capped at [`MAX_PUBLIC_CV_INDEX_ENTRIES`] (`50_000`).
+///
+/// Selects only `username` and `updated_at` — never emails, phones, or private fields.
+pub async fn list_published_cv_index(pool: &PgPool) -> Result<Vec<PublicCvIndexEntry>, AppError> {
+    let client = pool.get().await?;
+    let reserved: Vec<String> = RESERVED_USERNAMES
+        .iter()
+        .map(|slug| slug.to_ascii_lowercase())
+        .collect();
+    let limit = i64::try_from(MAX_PUBLIC_CV_INDEX_ENTRIES).unwrap_or(50_000);
+    let rows = client
+        .query(
+            "SELECT BTRIM(u.username) AS username, \
+                    COALESCE(c.updated_at, u.updated_at, u.created_at) AS updated_at \
+             FROM users u \
+             LEFT JOIN cvs c ON c.user_id = u.id \
+             WHERE BTRIM(u.username) <> '' \
+               AND COALESCE(c.is_published, TRUE) = TRUE \
+               AND LOWER(BTRIM(u.username)) <> ALL($1) \
+             ORDER BY COALESCE(c.updated_at, u.updated_at, u.created_at) DESC, \
+                      LOWER(BTRIM(u.username)) ASC \
+             LIMIT $2",
+            &[&reserved, &limit],
+        )
+        .await?;
+
+    let mut candidates = Vec::with_capacity(rows.len());
+    for row in rows {
+        let username: String = row.try_get("username")?;
+        let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
+        candidates.push((username, true, updated_at));
+    }
+
+    Ok(filter_public_cv_index_entries(
+        candidates,
+        MAX_PUBLIC_CV_INDEX_ENTRIES,
+    ))
+}
+
 /// Load a user's customized CV from PostgreSQL `cvs`, falling back to `default_cv_for_user`.
 /// Returns `(cv_profile, is_customized, updated_at_iso)`.
 pub async fn load_cv_for_user(
@@ -1027,8 +1126,104 @@ mod tests {
         assert!(is_reserved_username("CV-STUDIO"));
         assert!(is_reserved_username("Me"));
         assert!(is_reserved_username("   "));
+        for slug in [
+            "manifest.webmanifest",
+            "MANIFEST.WEBMANIFEST",
+            "manifest.json",
+            "Manifest.Json",
+            "icon.png",
+            "ICON.PNG",
+            "apple-icon.png",
+            "Apple-Icon.Png",
+            "opengraph-image",
+            "OPENGRAPH-IMAGE",
+            "twitter-image",
+            "Twitter-Image",
+            "messenger",
+            "  MESSENGER  ",
+            "runtime-env.js",
+            "RUNTIME-ENV.JS",
+            "brand",
+            "BRAND",
+            "icons",
+            "Icons",
+        ] {
+            assert!(
+                is_reserved_username(slug),
+                "expected reserved slug {slug:?} to be rejected"
+            );
+        }
         assert!(!is_reserved_username("alex.rivera"));
         assert!(!is_reserved_username("jane.doe"));
+        assert!(!is_reserved_username("maya.chen"));
+    }
+
+    #[test]
+    fn public_cv_index_entry_serializes_with_camel_case_keys() {
+        let entry = PublicCvIndexEntry {
+            username: "alex.rivera".to_string(),
+            updated_at: "2025-12-02T16:59:26.000Z".to_string(),
+        };
+        let encoded = serde_json::to_value(&entry).ok();
+        assert_eq!(
+            encoded,
+            Some(json!({
+                "username": "alex.rivera",
+                "updatedAt": "2025-12-02T16:59:26.000Z"
+            }))
+        );
+    }
+
+    #[test]
+    fn filter_public_cv_index_entries_excludes_unpublished_reserved_blank_duplicates_and_caps() {
+        assert_eq!(MAX_PUBLIC_CV_INDEX_ENTRIES, 50_000);
+        let ts1 =
+            DateTime::from_timestamp_millis(1_764_694_766_000).unwrap_or(DateTime::UNIX_EPOCH);
+        let ts2 =
+            DateTime::from_timestamp_millis(1_764_694_800_123).unwrap_or(DateTime::UNIX_EPOCH);
+        let ts3 =
+            DateTime::from_timestamp_millis(1_764_694_900_000).unwrap_or(DateTime::UNIX_EPOCH);
+
+        let candidates = vec![
+            ("alex.rivera".to_string(), true, ts3),
+            ("private.user".to_string(), false, ts3),
+            ("   ".to_string(), true, ts3),
+            ("".to_string(), true, ts3),
+            ("manifest.webmanifest".to_string(), true, ts3),
+            ("OPENGRAPH-IMAGE".to_string(), true, ts3),
+            ("Messenger".to_string(), true, ts3),
+            ("  runtime-env.js  ".to_string(), true, ts3),
+            ("apple-icon.png".to_string(), true, ts3),
+            ("brand".to_string(), true, ts3),
+            ("ICONS".to_string(), true, ts3),
+            ("  alex.rivera  ".to_string(), true, ts1),
+            ("  maya.chen  ".to_string(), true, ts2),
+            ("sam.taylor".to_string(), true, ts1),
+        ];
+
+        let filtered = filter_public_cv_index_entries(candidates.clone(), 10);
+        assert_eq!(
+            filtered,
+            vec![
+                PublicCvIndexEntry {
+                    username: "alex.rivera".to_string(),
+                    updated_at: "2025-12-02T17:01:40.000Z".to_string(),
+                },
+                PublicCvIndexEntry {
+                    username: "maya.chen".to_string(),
+                    updated_at: "2025-12-02T17:00:00.123Z".to_string(),
+                },
+                PublicCvIndexEntry {
+                    username: "sam.taylor".to_string(),
+                    updated_at: "2025-12-02T16:59:26.000Z".to_string(),
+                },
+            ]
+        );
+
+        let capped = filter_public_cv_index_entries(candidates, 2);
+        assert_eq!(capped.len(), 2);
+        assert_eq!(capped[0].username, "alex.rivera");
+        assert_eq!(capped[1].username, "maya.chen");
     }
 
     #[test]
