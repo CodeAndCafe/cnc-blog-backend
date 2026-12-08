@@ -659,15 +659,24 @@ mod live_pg_tests {
 
             let (st, list_iv) =
                 send_json(&app, Method::GET, "/api/interviews", Some(&token), None).await?;
-            if st != StatusCode::OK
-                || list_iv
-                    .get("interviews")
-                    .and_then(Value::as_array)
-                    .map_or(0, Vec::len)
-                    < 3
-            {
+            let initial_interviews = list_iv.get("interviews").and_then(Value::as_array);
+            if st != StatusCode::OK || initial_interviews.is_none() {
                 return Err(format!(
-                    "GET /api/interviews failed or missing seeded items: status={st}, body={list_iv}"
+                    "GET /api/interviews failed: status={st}, body={list_iv}"
+                ));
+            }
+            if initial_interviews.unwrap().iter().any(|item| {
+                matches!(
+                    item.get("id").and_then(Value::as_str),
+                    Some(
+                        "a1b2c3d4-0001-4000-8000-000000000101"
+                            | "a1b2c3d4-0002-4000-8000-000000000102"
+                            | "a1b2c3d4-0003-4000-8000-000000000103"
+                    )
+                )
+            }) {
+                return Err(format!(
+                    "GET /api/interviews still contains removed sample seed items: body={list_iv}"
                 ));
             }
 

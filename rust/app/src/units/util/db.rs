@@ -241,59 +241,13 @@ BEGIN
     END IF;
 END $$;
 
-INSERT INTO interviews (
-    id, user_id, author_username, author_full_name, author_avatar_url,
-    is_anonymous, company, role, level, location, interview_date, difficulty, outcome,
-    rounds_summary, questions, content, tips, salary_range, tags, slug
-) VALUES
-(
-    'a1b2c3d4-0001-4000-8000-000000000101'::uuid, NULL, 'cnc_mentor', 'Cộng đồng CNC Tech', '',
-    FALSE, 'VNG Cloud / Systems Team', 'Senior Rust Backend Engineer', 'Senior',
-    'TP.HCM / Hybrid', '2026-10', 'Hard', 'Offer',
-    'Vòng 1: HR Screen (30p) → Vòng 2: Live Coding Rust & Async (60p) → Vòng 3: System Design phân tán (60p) → Vòng 4: Engineering Manager & Culture Fit',
-    '[
-        {"question":"Phân biệt tokio::spawn với spawn_blocking và cách tránh starvation trên async runtime?","answerHint":"Nhấn mạnh work-stealing executor, tác vụ CPU-bound như bcrypt/nén dữ liệu phải đưa sang blocking thread pool, tránh giữ std::sync::Mutex qua .await."},
-        {"question":"Thiết kế Rate Limiter phân tán cho 50k RPS với độ trễ p99 < 5ms?","answerHint":"Trình bày Token Bucket / Sliding Window Counter dùng Redis Lua script nguyên tử, fallback local limiter khi Redis chậm và chiến lược hot-key sharding."},
-        {"question":"Giải thích cách PostgreSQL xử lý MVCC, VACUUM và tối ưu index cho truy vấn case-insensitive?","answerHint":"Nhắc đến tuple visibility, autovacuum bloat, expression index LOWER(col) và lý do tránh OR trên cột chưa đánh index."}
-    ]'::jsonb,
-    '<p>Quy trình phỏng vấn diễn ra rất chuyên nghiệp và tập trung sâu vào <strong>kinh nghiệm thực chiến production</strong> thay vì chỉ giải thuật toán thuần tuý.</p><p>Ở vòng Live Coding, interviewer đưa ra một HTTP service nhỏ bằng <strong>Axum + Tokio</strong> đang bị memory leak và deadlock nhẹ, yêu cầu mình đọc log, tái hiện lỗi bằng unit test rồi refactor sạch sẽ.</p><p>Vòng System Design đào sâu vào trade-off giữa consistency và latency, cách xử lý graceful shutdown khi deploy rolling update và observability với OpenTelemetry.</p>',
-    'Nắm thật chắc ownership/lifetime trong async Rust, hiểu rõ connection pool PostgreSQL (deadpool/sqlx) và luôn chủ động nêu các edge-case lỗi mạng/timeout trước khi interviewer hỏi.',
-    '55M – 75M VND / tháng',
-    ARRAY['Rust', 'Axum', 'PostgreSQL', 'System Design', 'Backend'],
-    'vng-cloud-systems-team-senior-rust-backend-engineer-1'
-),
-(
-    'a1b2c3d4-0002-4000-8000-000000000102'::uuid, NULL, '', 'Thành viên ẩn danh', '',
-    TRUE, 'NAB Innovation Centre Vietnam', 'Senior Full-Stack Engineer (Next.js & TypeScript)', 'Senior',
-    'Hà Nội / Hybrid', '2026-11', 'Medium', 'Offer',
-    'Vòng 1: English & Background Check (30p) → Vòng 2: Take-home Mini App + Code Review (75p) → Vòng 3: Architecture & Behavioral (60p)',
-    '[
-        {"question":"Phân biệt Server Components, Client Components và cơ chế caching / revalidation trong Next.js App Router?","answerHint":"Nêu rõ ranh giới bundle JS, hydration, fetch cache tags và cách tránh waterfall request."},
-        {"question":"Làm thế nào phòng chống XSS và CSRF khi render nội dung người dùng tự soạn thảo?","answerHint":"Sanitize cả phía client lẫn server theo allowlist, CSP header, SameSite cookie và kiểm tra URL scheme."},
-        {"question":"Kể về một sự cố production lớn nhất bạn từng xử lý và bài học rút ra?","answerHint":"Trả lời theo cấu trúc STAR: tình huống, nguyên nhân gốc rễ, cách giảm thiểu tức thời và giải pháp phòng ngừa lâu dài."}
-    ]'::jsonb,
-    '<p>Buổi phỏng vấn thiên nhiều về <strong>clean code, khả năng giao tiếp bằng tiếng Anh</strong> và tư duy sản phẩm.</p><p>Phần ấn tượng nhất là vòng review bài take-home: hai kỹ sư senior cùng pair-programming trực tiếp với mình để mở rộng thêm 2 tính năng mới và kiểm tra cách mình viết test, tách component và xử lý trạng thái lỗi/loading.</p>',
-    'Viết README rõ ràng cho bài take-home, giải thích các quyết định kiến trúc và chuẩn bị sẵn 2-3 câu chuyện thực tế về tối ưu hiệu năng frontend (Core Web Vitals).',
-    '45M – 65M VND / tháng',
-    ARRAY['Next.js', 'TypeScript', 'React', 'Security', 'Full-Stack'],
-    'nab-innovation-centre-vietnam-senior-full-stack-engineer-2'
-),
-(
-    'a1b2c3d4-0003-4000-8000-000000000103'::uuid, NULL, 'cnc_mentor', 'Cộng đồng CNC Tech', '',
-    FALSE, 'Shopee / Sea Labs', 'Backend & Platform Engineer', 'Mid-Level',
-    'Hà Nội', '2026-09', 'Hard', 'Passed',
-    'Vòng 1: Online Assessment (2 bài DSA) → Vòng 2: Technical Deep Dive & SQL Tuning (60p) → Vòng 3: System Design & Bar Raiser (60p)',
-    '[
-        {"question":"Tối ưu câu truy vấn PostgreSQL chậm trên bảng 50 triệu dòng có lọc theo trạng thái và sắp xếp theo thời gian?","answerHint":"Dùng EXPLAIN (ANALYZE, BUFFERS), partial composite index WHERE deleted = FALSE, keyset pagination thay vì OFFSET lớn."},
-        {"question":"Bài toán LRU Cache hỗ trợ TTL và truy cập đồng thời cao (thread-safe)?","answerHint":"HashMap + Doubly Linked List kết hợp sharded locks hoặc RwLock để giảm lock contention."}
-    ]'::jsonb,
-    '<p>Vòng đầu kiểm tra thuật toán mức Medium–Hard (Graph & Dynamic Programming), hai vòng sau hỏi rất kỹ về <strong>cơ chế bên dưới của Database, OS và Networking</strong>.</p><p>Interviewer rất thích khi mình vẽ sơ đồ luồng request từ load balancer đến database index và tự phân tích điểm nghẽn (bottleneck) ở từng tầng.</p>',
-    'Luyện kỹ EXPLAIN ANALYZE trên PostgreSQL, chuẩn bị kiến thức chắc về TCP/HTTP, indexing, transaction isolation levels (Read Committed vs Serializable).',
-    '38M – 52M VND / tháng',
-    ARRAY['PostgreSQL', 'DSA', 'System Design', 'Performance'],
-    'shopee-sea-labs-backend-platform-engineer-3'
-)
-ON CONFLICT (id) DO NOTHING;
+DELETE FROM interviews
+WHERE user_id IS NULL
+  AND id IN (
+      'a1b2c3d4-0001-4000-8000-000000000101'::uuid,
+      'a1b2c3d4-0002-4000-8000-000000000102'::uuid,
+      'a1b2c3d4-0003-4000-8000-000000000103'::uuid
+  );
 "#;
 
 /// Synchronously parse `database_url` and build a lazy `deadpool_postgres::Pool` without opening any socket.
