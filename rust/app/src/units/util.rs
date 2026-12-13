@@ -23,14 +23,13 @@ use self::state::AppState;
 /// Express `express.json()` / `express.urlencoded()` default limit: `100kb` = `102,400` bytes.
 const JSON_BODY_LIMIT_BYTES: usize = 100 * 1024;
 
-/// Dedicated body limit for customizable multi-block CV payloads (`2 MB`).
-const CV_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+/// Dedicated body limit for customizable multi-block CV, interview, and rich-HTML post payloads (`2 MB`).
+const RICH_CONTENT_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Compose all handler modules + Express middleware scoping into an Axum `Router`.
 pub fn build_app_router(state: AppState) -> Router {
     let json_api_routes = Router::new()
         .merge(handlers::users_auth::routes())
-        .merge(handlers::posts_categories::routes())
         .merge(handlers::blogs_me::routes())
         .merge(handlers::comments::json_routes())
         .merge(handlers::notifications::json_routes())
@@ -50,9 +49,10 @@ pub fn build_app_router(state: AppState) -> Router {
         .merge(handlers::notifications::sse_routes())
         .merge(handlers::chat::sse_routes());
 
-    let cv_routes = handlers::cv::routes()
+    let rich_content_routes = handlers::cv::routes()
         .merge(handlers::interviews::routes())
-        .layer(DefaultBodyLimit::max(CV_BODY_LIMIT_BYTES))
+        .merge(handlers::posts_categories::routes())
+        .layer(DefaultBodyLimit::max(RICH_CONTENT_BODY_LIMIT_BYTES))
         .layer(
             RequestDecompressionLayer::new()
                 .gzip(true)
@@ -66,7 +66,7 @@ pub fn build_app_router(state: AppState) -> Router {
     let logged_router = Router::new()
         .merge(json_api_routes)
         .merge(sse_routes)
-        .merge(cv_routes)
+        .merge(rich_content_routes)
         .merge(upload_routes)
         .layer(axum::middleware::from_fn(morgan_combined_middleware));
 
@@ -1746,6 +1746,391 @@ mod live_pg_tests {
         assert!(
             outcome.is_ok(),
             "live PostgreSQL HTTP round-trip failed: {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live PostgreSQL"]
+    async fn live_postgres_post_edit_round_trip() {
+        let database_url = std::env::var("DATABASE_URL")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_LIVE_DATABASE_URL.to_string());
+        let run_tag = generate_uuid().simple().to_string();
+        let suffix = run_tag.get(..8).unwrap_or(&run_tag);
+        let images_dir = std::env::temp_dir().join(format!("cnc_blog_post_edit_{suffix}"));
+
+        let cfg = AppConfig {
+            port: 3001,
+            host_name: "127.0.0.1".to_string(),
+            database_url,
+            access_token_secret: TEST_JWT_SECRET.to_string(),
+            session_secret: "live-pg-post-edit-session".to_string(),
+            is_production: false,
+            cors_origin: "http://localhost:3000".to_string(),
+            backend_url: None,
+            app_url: "http://localhost:3000".to_string(),
+            images_dir: images_dir.clone(),
+            rauthy: None,
+        };
+
+        let state = match state::build_state_with_config(cfg).await {
+            Ok(s) => s,
+            Err(err) => panic!("failed to initialize live PostgreSQL AppState: {err}"),
+        };
+        let pool = state.db.clone();
+        let app = ExpressApp::new(build_app_router(state), "http://localhost:3000".to_string());
+
+        let author_username = format!("edit_author_{suffix}");
+        let author_email = format!("edit_author_{suffix}@example.test");
+        let other_username = format!("edit_other_{suffix}");
+        let other_email = format!("edit_other_{suffix}@example.test");
+        let password = "EditPostTest123!";
+        let mut post_ids: Vec<Uuid> = Vec::new();
+
+        let outcome: Result<(), String> = async {
+            // Register & log in Author and Other user
+            for (uname, email, fname) in [
+                (&author_username, &author_email, "Original Author"),
+                (&other_username, &other_email, "Other Reader"),
+            ] {
+                let (st, reg) = send_json(
+                    &app,
+                    Method::POST,
+                    "/api/Users",
+                    None,
+                    Some(json!({
+                        "username": uname,
+                        "email": email,
+                        "password": password,
+                        "confirmPassword": password,
+                        "fullName": fname,
+                        "dateOfBirth": "1999-01-01",
+                        "avatarImageUrl": "https://example.com/avatar.png"
+                    })),
+                )
+                .await?;
+                if st != StatusCode::CREATED {
+                    return Err(format!("register {uname} failed: {st} {reg}"));
+                }
+            }
+
+            let (st, author_login) = send_json(
+                &app,
+                Method::POST,
+                "/api/Users/Login",
+                None,
+                Some(json!({ "username": author_username, "password": password })),
+            )
+            .await?;
+            if st != StatusCode::OK {
+                return Err(format!("author login failed: {st} {author_login}"));
+            }
+            let author_token = author_login
+                .get("token")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("missing author token: {author_login}"))?;
+            let author_id = author_login
+                .get("userId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("missing author userId: {author_login}"))?;
+
+            let (st, other_login) = send_json(
+                &app,
+                Method::POST,
+                "/api/Users/Login",
+                None,
+                Some(json!({ "username": other_username, "password": password })),
+            )
+            .await?;
+            if st != StatusCode::OK {
+                return Err(format!("other login failed: {st} {other_login}"));
+            }
+            let other_token = other_login
+                .get("token")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("missing other token: {other_login}"))?;
+
+            // Create an article as Author
+            let (st, created) = send_json(
+                &app,
+                Method::POST,
+                "/api/Posts",
+                Some(&author_token),
+                Some(json!({
+                    "title": format!("Old Post To Edit {suffix}"),
+                    "content": "<p>Initial body</p>",
+                    "description": "Initial summary",
+                    "image": "https://example.com/initial-cover.png",
+                    "categories": ["Rust", "Backend"]
+                })),
+            )
+            .await?;
+            if st != StatusCode::CREATED {
+                return Err(format!("create post failed: {st} {created}"));
+            }
+            let post_id_str = created
+                .pointer("/post/id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("missing post.id: {created}"))?;
+            let post_uuid = Uuid::parse_str(&post_id_str)
+                .map_err(|e| format!("invalid post UUID: {e}"))?;
+            post_ids.push(post_uuid);
+            let orig_slug = created
+                .pointer("/post/slug")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("missing post.slug: {created}"))?;
+
+            // Viewer-aware isOwner / canEdit checks on GET /api/Posts/{slug} and GET /api/Posts/{uuid}
+            let (st, anon_detail) = send_json(
+                &app,
+                Method::GET,
+                &format!("/api/Posts/{orig_slug}"),
+                None,
+                None,
+            )
+            .await?;
+            if st != StatusCode::OK
+                || anon_detail.get("isOwner") != Some(&json!(false))
+                || anon_detail.get("canEdit") != Some(&json!(false))
+            {
+                return Err(format!("anon detail mismatch: {st} {anon_detail}"));
+            }
+
+            let (st, owner_detail) = send_json(
+                &app,
+                Method::GET,
+                &format!("/api/Posts/{post_id_str}"),
+                Some(&author_token),
+                None,
+            )
+            .await?;
+            if st != StatusCode::OK
+                || owner_detail.get("id").and_then(Value::as_str) != Some(post_id_str.as_str())
+                || owner_detail.get("isOwner") != Some(&json!(true))
+                || owner_detail.get("canEdit") != Some(&json!(true))
+            {
+                return Err(format!("owner UUID detail mismatch: {st} {owner_detail}"));
+            }
+
+            let (st, other_detail) = send_json(
+                &app,
+                Method::GET,
+                &format!("/api/Posts/{orig_slug}"),
+                Some(&other_token),
+                None,
+            )
+            .await?;
+            if st != StatusCode::OK
+                || other_detail.get("isOwner") != Some(&json!(false))
+                || other_detail.get("canEdit") != Some(&json!(false))
+            {
+                return Err(format!("other detail mismatch: {st} {other_detail}"));
+            }
+
+            // GET /api/Me/Posts returns only caller's posts
+            let (st, my_posts) =
+                send_json(&app, Method::GET, "/api/Me/Posts", Some(&author_token), None).await?;
+            let found_mine = my_posts
+                .get("posts")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter().any(|p| {
+                        p.get("id").and_then(Value::as_str) == Some(post_id_str.as_str())
+                            && p.get("canEdit") == Some(&json!(true))
+                    })
+                });
+            if st != StatusCode::OK || !found_mine {
+                return Err(format!("GET /api/Me/Posts missing author post: {st} {my_posts}"));
+            }
+
+            // Unauthenticated PUT -> 401
+            let (st_unauth, _) = send_json(
+                &app,
+                Method::PUT,
+                &format!("/api/Posts/{orig_slug}"),
+                None,
+                Some(json!({
+                    "title": "No Auth",
+                    "description": "No Auth",
+                    "content": "<p>No Auth</p>"
+                })),
+            )
+            .await?;
+            if st_unauth != StatusCode::UNAUTHORIZED {
+                return Err(format!("expected 401 on unauth PUT, got {st_unauth}"));
+            }
+
+            // Non-owner PUT -> 403
+            let (st_forbid, _) = send_json(
+                &app,
+                Method::PUT,
+                &format!("/api/Posts/{orig_slug}"),
+                Some(&other_token),
+                Some(json!({
+                    "title": "Hijacked Title",
+                    "description": "Hijacked Desc",
+                    "content": "<p>Hijacked</p>"
+                })),
+            )
+            .await?;
+            if st_forbid != StatusCode::FORBIDDEN {
+                return Err(format!("expected 403 on non-owner PUT, got {st_forbid}"));
+            }
+
+            // Owner PUT by slug: updates fields, strips XSS, keeps slug & user_id immutable
+            let (st_put, put_res) = send_json(
+                &app,
+                Method::PUT,
+                &format!("/api/Posts/{orig_slug}"),
+                Some(&author_token),
+                Some(json!({
+                    "title": format!("Edited Old Post {suffix}"),
+                    "description": "Edited summary",
+                    "content": "<h2>Updated</h2><p>Clean body</p><script>alert(1)</script>",
+                    "image": "https://example.com/updated-cover.png",
+                    "categories": ["Rust", "Axum", "rust"],
+                    "slug": "attempted-slug-change",
+                    "user_id": Uuid::new_v4().to_string()
+                })),
+            )
+            .await?;
+            if st_put != StatusCode::OK
+                || put_res.get("message").and_then(Value::as_str)
+                    != Some("Post updated successfully")
+                || put_res.pointer("/post/slug").and_then(Value::as_str)
+                    != Some(orig_slug.as_str())
+                || put_res.pointer("/post/user_id").and_then(Value::as_str)
+                    != Some(author_id.as_str())
+                || put_res.pointer("/post/title").and_then(Value::as_str)
+                    != Some(format!("Edited Old Post {suffix}").as_str())
+                || put_res.pointer("/post/categories") != Some(&json!(["Rust", "Axum"]))
+                || put_res.pointer("/post/isOwner") != Some(&json!(true))
+                || put_res.pointer("/post/canEdit") != Some(&json!(true))
+                || put_res
+                    .pointer("/post/content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .contains("<script")
+            {
+                return Err(format!("owner PUT failed: {st_put} {put_res}"));
+            }
+
+            // Owner PATCH by UUID: partial update preserves existing content/description/image
+            let (st_patch, patch_res) = send_json(
+                &app,
+                Method::PATCH,
+                &format!("/api/Posts/{post_id_str}"),
+                Some(&author_token),
+                Some(json!({
+                    "title": format!("Patched Title {suffix}")
+                })),
+            )
+            .await?;
+            if st_patch != StatusCode::OK
+                || patch_res.pointer("/post/title").and_then(Value::as_str)
+                    != Some(format!("Patched Title {suffix}").as_str())
+                || patch_res.pointer("/post/description").and_then(Value::as_str)
+                    != Some("Edited summary")
+                || patch_res.pointer("/post/image").and_then(Value::as_str)
+                    != Some("https://example.com/updated-cover.png")
+                || patch_res.pointer("/post/slug").and_then(Value::as_str)
+                    != Some(orig_slug.as_str())
+            {
+                return Err(format!("owner PATCH failed: {st_patch} {patch_res}"));
+            }
+
+            // NULL-owner orphaned post must reject edit with 403 and report isOwner/canEdit=false
+            let orphan_id = generate_uuid();
+            let orphan_slug = format!("orphan-legacy-post-{suffix}");
+            post_ids.push(orphan_id);
+            {
+                let client = pool.get().await.map_err(|e| e.to_string())?;
+                client
+                    .execute(
+                        "INSERT INTO posts (id, user_id, title, content, description, image, categories, slug) \
+                         VALUES ($1, NULL, 'Orphan', '<p>Orphan</p>', 'Orphan', '', '{}', $2)",
+                        &[&orphan_id, &orphan_slug],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            let (st_orphan_get, orphan_get) = send_json(
+                &app,
+                Method::GET,
+                &format!("/api/Posts/{orphan_slug}"),
+                Some(&author_token),
+                None,
+            )
+            .await?;
+            if st_orphan_get != StatusCode::OK
+                || orphan_get.get("isOwner") != Some(&json!(false))
+                || orphan_get.get("canEdit") != Some(&json!(false))
+            {
+                return Err(format!("orphan GET mismatch: {st_orphan_get} {orphan_get}"));
+            }
+            let (st_orphan_put, _) = send_json(
+                &app,
+                Method::PUT,
+                &format!("/api/Posts/{orphan_slug}"),
+                Some(&author_token),
+                Some(json!({
+                    "title": "Steal Orphan",
+                    "description": "Nope",
+                    "content": "<p>Nope</p>"
+                })),
+            )
+            .await?;
+            if st_orphan_put != StatusCode::FORBIDDEN {
+                return Err(format!(
+                    "expected 403 on NULL-owner post PUT, got {st_orphan_put}"
+                ));
+            }
+
+            // Missing post -> 404
+            let (st_404, _) = send_json(
+                &app,
+                Method::PUT,
+                &format!("/api/Posts/does-not-exist-{suffix}"),
+                Some(&author_token),
+                Some(json!({
+                    "title": "Missing",
+                    "description": "Missing",
+                    "content": "<p>Missing</p>"
+                })),
+            )
+            .await?;
+            if st_404 != StatusCode::NOT_FOUND {
+                return Err(format!("expected 404 on missing post PUT, got {st_404}"));
+            }
+
+            Ok(())
+        }
+        .await;
+
+        let cleanup_res = cleanup_synthetic_data(
+            &pool,
+            &[author_username.as_str(), other_username.as_str()],
+            &post_ids,
+            &[],
+            &[],
+            &[],
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&images_dir);
+
+        assert!(
+            cleanup_res.is_ok(),
+            "failed cleaning up synthetic post-edit PG rows: {cleanup_res:?}"
+        );
+        assert!(
+            outcome.is_ok(),
+            "live PostgreSQL post-edit round-trip failed: {outcome:?}"
         );
     }
 }

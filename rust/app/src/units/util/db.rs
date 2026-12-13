@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS users (
 
 CREATE INDEX IF NOT EXISTS idx_users_username ON users (username);
 CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username));
+CREATE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email));
 CREATE INDEX IF NOT EXISTS idx_users_sso ON users (auth_provider, auth_provider_id) WHERE auth_provider_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS posts (
@@ -280,10 +281,12 @@ pub async fn connect_db(config: &AppConfig) -> Result<PgPool, String> {
     Ok(pool)
 }
 
-/// Ensure all PostgreSQL tables and indexes exist (idempotent).
+/// Ensure all PostgreSQL tables and indexes exist (idempotent and safe under concurrent startups).
 pub async fn ensure_schema(client: &Object) -> Result<(), String> {
+    let locked_sql =
+        format!("BEGIN;\nSELECT pg_advisory_xact_lock(738291045);\n{SCHEMA_SQL}\nCOMMIT;");
     client
-        .batch_execute(SCHEMA_SQL)
+        .batch_execute(&locked_sql)
         .await
         .map_err(|e| format!("failed to initialize PostgreSQL schema: {e}"))
 }

@@ -32,6 +32,8 @@ pub const RESERVED_USERNAMES: &[&str] = &[
     "forgot-password",
     "about",
     "new-post",
+    "edit-post",
+    "posts",
     "blogs",
     "cv-studio",
     "interviews",

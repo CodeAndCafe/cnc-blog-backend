@@ -5,29 +5,41 @@ use std::ops::Range;
 
 use axum::Router;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::Response;
 use axum::routing::get;
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::Value;
-use util_rs::port::{format_slug_str, is_js_whitespace};
+use util_rs::port::is_js_whitespace;
 use uuid::Uuid;
 
 use super::super::db::PgPool;
 use super::super::error::{AppError, AppJson, express_json};
-use super::super::middleware::auth::AuthUser;
-use super::super::models::post::{PostCreateJson, PostDoc};
+use super::super::middleware::auth::{AuthUser, extract_bearer_token, verify_jwt};
+use super::super::models::cv::sanitize_text_or_html;
+use super::super::models::post::{PostCreateJson, PostDoc, PostUpdateInput};
 use super::super::models::slug::generate_post_slug;
 use super::super::models::user::{UserDoc, sanitize_image_url};
 use super::super::models::{generate_uuid, js_f64_to_json};
 use super::super::state::AppState;
 
-/// Register `/api/posts`, `/api/posts/{slug}`, and `/api/categories/{slug}`.
+const MAX_POST_TITLE_CHARS: usize = 300;
+const MAX_POST_DESCRIPTION_CHARS: usize = 1_000;
+const MAX_POST_CONTENT_CHARS: usize = 500_000;
+const MAX_POST_CATEGORIES: usize = 20;
+const MAX_CATEGORY_CHARS: usize = 60;
+const MAX_DATA_URI_IMAGE_BYTES: usize = 1_500_000;
+
+/// Register `/api/posts`, `/api/posts/{slug}`, `/api/me/posts`, and `/api/categories/{slug}`.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/posts", get(list_posts).post(create_post))
-        .route("/api/posts/{slug}", get(post_detail))
+        .route(
+            "/api/posts/{slug}",
+            get(post_detail).put(update_post).patch(update_post),
+        )
+        .route("/api/me/posts", get(list_my_posts))
         .route("/api/categories/{slug}", get(list_categories))
 }
 
@@ -49,6 +61,12 @@ struct PaginatedPostsResponse {
 struct CreatePostResponse {
     message: &'static str,
     post: PostCreateJson,
+}
+
+#[derive(Debug, Serialize)]
+struct UpdatePostResponse {
+    message: &'static str,
+    post: Value,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,17 +94,31 @@ impl PostAuthorProfileJson {
     }
 }
 
+fn optional_viewer_id(headers: &HeaderMap, secret: &str) -> Option<Uuid> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| extract_bearer_token(Some(raw)))
+        .and_then(|tok| verify_jwt(tok, secret).ok())
+        .map(|u| u.id)
+}
+
 fn attach_author_profile_to_json(
     post: &PostDoc,
     authors: &HashMap<Uuid, PostAuthorProfileJson>,
+    viewer_id: Option<Uuid>,
 ) -> Value {
     let mut val = post.to_read_json();
-    if let Some(uid) = post.user_id
-        && let Some(profile) = authors.get(&uid)
-        && let Ok(profile_val) = serde_json::to_value(profile)
-        && let Value::Object(ref mut map) = val
-    {
-        map.insert("authorProfile".to_string(), profile_val);
+    let is_owner = viewer_id.is_some() && post.user_id == viewer_id;
+    if let Value::Object(ref mut map) = val {
+        if let Some(uid) = post.user_id
+            && let Some(profile) = authors.get(&uid)
+            && let Ok(profile_val) = serde_json::to_value(profile)
+        {
+            map.insert("authorProfile".to_string(), profile_val);
+        }
+        map.insert("isOwner".to_string(), Value::Bool(is_owner));
+        map.insert("canEdit".to_string(), Value::Bool(is_owner));
     }
     val
 }
@@ -94,6 +126,7 @@ fn attach_author_profile_to_json(
 async fn enrich_posts_with_authors(
     pool: &PgPool,
     docs: &[PostDoc],
+    viewer_id: Option<Uuid>,
 ) -> Result<Vec<Value>, AppError> {
     let mut seen: HashSet<Uuid> = HashSet::new();
     let author_ids: Vec<Uuid> = docs
@@ -110,7 +143,7 @@ async fn enrich_posts_with_authors(
 
     Ok(docs
         .iter()
-        .map(|doc| attach_author_profile_to_json(doc, &authors))
+        .map(|doc| attach_author_profile_to_json(doc, &authors, viewer_id))
         .collect())
 }
 
@@ -384,17 +417,251 @@ fn parse_create_post_input(body: &Value) -> Result<CreatePostInput, AppError> {
     })
 }
 
+fn cast_update_string(val: &Value, field: &str) -> Result<String, AppError> {
+    match val {
+        Value::String(s) => Ok(s.clone()),
+        Value::Bool(b) => Ok(b.to_string()),
+        Value::Number(n) => Ok(n.to_string()),
+        _ => Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            format!("Invalid value for {field}"),
+        )),
+    }
+}
+
+fn is_blank_rich_html(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let compact: String = trimmed
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    matches!(
+        compact.as_str(),
+        "<p></p>" | "<p><br></p>" | "<p><br/></p>" | "<br>" | "<br/>" | "<p>&nbsp;</p>"
+    )
+}
+
+fn has_dangerous_image_scheme(raw: &str) -> bool {
+    let compact: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_control())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    compact.starts_with("javascript:")
+        || compact.starts_with("vbscript:")
+        || compact.starts_with("data:text/html")
+        || compact.starts_with("data:image/svg+xml")
+}
+
+fn is_safe_raster_data_uri(raw: &str) -> bool {
+    if raw.len() > MAX_DATA_URI_IMAGE_BYTES || raw.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let Some(prefix_len) = [
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/jpg;base64,",
+        "data:image/gif;base64,",
+        "data:image/webp;base64,",
+        "data:image/avif;base64,",
+        "data:image/bmp;base64,",
+    ]
+    .iter()
+    .find(|prefix| lower.starts_with(**prefix))
+    .map(|prefix| prefix.len()) else {
+        return false;
+    };
+    let payload = &raw[prefix_len..];
+    !payload.trim().is_empty()
+        && payload
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b' ' | b'\t'))
+}
+
+fn validate_post_image(raw: &str, existing_image: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().any(char::is_control) || has_dangerous_image_scheme(trimmed) {
+        return Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            "Invalid cover image URL".to_string(),
+        ));
+    }
+    let sanitized = sanitize_image_url(trimmed);
+    if !sanitized.is_empty() {
+        return Ok(sanitized);
+    }
+    if is_safe_raster_data_uri(trimmed) {
+        return Ok(trimmed.to_string());
+    }
+    // Preserve an unchanged legacy non-standard image string (e.g. relative filename) when editing text.
+    if !existing_image.trim().is_empty() && trimmed == existing_image.trim() {
+        return Ok(trimmed.to_string());
+    }
+    Err(AppError::StatusMessage(
+        StatusCode::BAD_REQUEST,
+        "Invalid cover image URL".to_string(),
+    ))
+}
+
+fn parse_update_categories(val: &Value) -> Result<Vec<String>, AppError> {
+    let raw_items: Vec<String> = match val {
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(cast_update_string(item, "categories")?);
+            }
+            out
+        }
+        Value::String(_) | Value::Bool(_) | Value::Number(_) => {
+            vec![cast_update_string(val, "categories")?]
+        }
+        _ => {
+            return Err(AppError::StatusMessage(
+                StatusCode::BAD_REQUEST,
+                "Invalid categories format".to_string(),
+            ));
+        }
+    };
+
+    let mut cleaned: Vec<String> = Vec::with_capacity(raw_items.len().min(MAX_POST_CATEGORIES));
+    for raw in raw_items {
+        let tag: String = raw.trim().chars().take(MAX_CATEGORY_CHARS).collect();
+        if !tag.is_empty() && !cleaned.iter().any(|c| c.eq_ignore_ascii_case(&tag)) {
+            cleaned.push(tag);
+            if cleaned.len() >= MAX_POST_CATEGORIES {
+                break;
+            }
+        }
+    }
+    Ok(cleaned)
+}
+
+/// Validate and normalize `PUT`/`PATCH /api/posts/{id_or_slug}` body against `existing`.
+/// Immutable fields (`id`, `_id`, `post_id`, `user_id`, `slug`, `createdAt`, `deleted`, `__v`) are ignored.
+fn parse_update_post_input(
+    body: &Value,
+    existing: &PostDoc,
+    is_patch: bool,
+) -> Result<PostUpdateInput, AppError> {
+    let Some(map) = body.as_object() else {
+        return Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            "Request body must be a JSON object".to_string(),
+        ));
+    };
+
+    let title = match map.get("title").filter(|v| !v.is_null()) {
+        Some(val) => {
+            let trimmed: String = cast_update_string(val, "title")?
+                .trim()
+                .chars()
+                .take(MAX_POST_TITLE_CHARS)
+                .collect();
+            if trimmed.is_empty() {
+                return Err(AppError::StatusMessage(
+                    StatusCode::BAD_REQUEST,
+                    "Title is required!".to_string(),
+                ));
+            }
+            trimmed
+        }
+        None if is_patch => existing.title.clone(),
+        None => {
+            return Err(AppError::StatusMessage(
+                StatusCode::BAD_REQUEST,
+                "Title, description, and content are required!".to_string(),
+            ));
+        }
+    };
+
+    let description = match map.get("description").filter(|v| !v.is_null()) {
+        Some(val) => {
+            let trimmed: String = cast_update_string(val, "description")?
+                .trim()
+                .chars()
+                .take(MAX_POST_DESCRIPTION_CHARS)
+                .collect();
+            if trimmed.is_empty() {
+                return Err(AppError::StatusMessage(
+                    StatusCode::BAD_REQUEST,
+                    "Description is required!".to_string(),
+                ));
+            }
+            trimmed
+        }
+        None if is_patch => existing.description.clone(),
+        None => {
+            return Err(AppError::StatusMessage(
+                StatusCode::BAD_REQUEST,
+                "Title, description, and content are required!".to_string(),
+            ));
+        }
+    };
+
+    let content = match map.get("content").filter(|v| !v.is_null()) {
+        Some(val) => {
+            let raw = cast_update_string(val, "content")?;
+            let sanitized = sanitize_text_or_html(&raw, MAX_POST_CONTENT_CHARS);
+            if is_blank_rich_html(&sanitized) {
+                return Err(AppError::StatusMessage(
+                    StatusCode::BAD_REQUEST,
+                    "Content is required!".to_string(),
+                ));
+            }
+            sanitized
+        }
+        None if is_patch => existing.content.clone(),
+        None => {
+            return Err(AppError::StatusMessage(
+                StatusCode::BAD_REQUEST,
+                "Title, description, and content are required!".to_string(),
+            ));
+        }
+    };
+
+    let image = match map.get("image").filter(|v| !v.is_null()) {
+        Some(val) => {
+            let raw = cast_update_string(val, "image")?;
+            validate_post_image(&raw, &existing.image)?
+        }
+        None => existing.image.clone(),
+    };
+
+    let categories = match map.get("categories").filter(|v| !v.is_null()) {
+        Some(val) => parse_update_categories(val)?,
+        None => existing.categories.clone(),
+    };
+
+    Ok(PostUpdateInput {
+        title,
+        content,
+        description,
+        image,
+        categories,
+    })
+}
+
 /// `GET /api/Posts` (`PostsController.js:7-34`).
 async fn list_posts(
     State(state): State<AppState>,
+    headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
 ) -> Result<Response, AppError> {
     let (page_number, page_size) = parse_pagination_query(raw_query.as_deref());
+    let viewer_id = optional_viewer_id(&headers, &state.config.access_token_secret);
 
     let docs = PostDoc::list_active(&state.db).await?;
 
     if let Some(page) = compute_pagination(docs.len(), &page_number, &page_size) {
-        let posts = enrich_posts_with_authors(&state.db, &docs[page.range]).await?;
+        let posts = enrich_posts_with_authors(&state.db, &docs[page.range], viewer_id).await?;
         let resp = PaginatedPostsResponse {
             posts,
             total_posts: page.total_posts,
@@ -403,19 +670,19 @@ async fn list_posts(
         };
         Ok(express_json(StatusCode::OK, &resp))
     } else {
-        let posts = enrich_posts_with_authors(&state.db, &docs).await?;
+        let posts = enrich_posts_with_authors(&state.db, &docs, viewer_id).await?;
         let resp = PostsListResponse { posts };
         Ok(express_json(StatusCode::OK, &resp))
     }
 }
 
-/// `GET /api/Posts/:slug` (`PostsController.js:37-49`).
+/// `GET /api/Posts/:slug` (`PostsController.js:37-49`), resolving by UUID `id`, exact `slug`, or normalized `slug`.
 async fn post_detail(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(slug): Path<String>,
 ) -> Result<Response, AppError> {
-    let formatted_slug = format_slug_str(&slug);
-    let post_doc = PostDoc::find_active_by_slug(&state.db, &formatted_slug).await?;
+    let post_doc = PostDoc::find_active_by_id_or_slug(&state.db, &slug).await?;
 
     let Some(post) = post_doc else {
         return Err(AppError::StatusMessage(
@@ -424,9 +691,65 @@ async fn post_detail(
         ));
     };
 
-    let enriched = enrich_posts_with_authors(&state.db, &[post]).await?;
+    let viewer_id = optional_viewer_id(&headers, &state.config.access_token_secret);
+    let enriched = enrich_posts_with_authors(&state.db, &[post], viewer_id).await?;
     let json = enriched.into_iter().next().unwrap_or(Value::Null);
     Ok(express_json(StatusCode::OK, &json))
+}
+
+/// `GET /api/me/posts` (authenticated): list all active posts authored by the logged-in user.
+async fn list_my_posts(
+    State(state): State<AppState>,
+    AuthUser(auth_user): AuthUser,
+) -> Result<Response, AppError> {
+    let docs = PostDoc::list_all_active_by_user(&state.db, auth_user.id).await?;
+    let posts = enrich_posts_with_authors(&state.db, &docs, Some(auth_user.id)).await?;
+    Ok(express_json(StatusCode::OK, &PostsListResponse { posts }))
+}
+
+/// `PUT`/`PATCH /api/Posts/:slug` (authenticated owner only): update an existing post while keeping `slug` immutable.
+async fn update_post(
+    State(state): State<AppState>,
+    AuthUser(auth_user): AuthUser,
+    method: Method,
+    Path(post_ref): Path<String>,
+    AppJson(body): AppJson<Value>,
+) -> Result<Response, AppError> {
+    let Some(existing) = PostDoc::find_active_by_id_or_slug(&state.db, &post_ref).await? else {
+        return Err(AppError::StatusMessage(
+            StatusCode::NOT_FOUND,
+            "Post not found!".to_string(),
+        ));
+    };
+
+    if existing.user_id != Some(auth_user.id) {
+        return Err(AppError::StatusMessage(
+            StatusCode::FORBIDDEN,
+            "You are not authorized to edit this post".to_string(),
+        ));
+    }
+
+    let is_patch = method == Method::PATCH;
+    let input = parse_update_post_input(&body, &existing, is_patch)?;
+
+    let Some(updated) =
+        PostDoc::update_active_by_id_and_user(&state.db, existing.id, auth_user.id, &input).await?
+    else {
+        return Err(AppError::StatusMessage(
+            StatusCode::NOT_FOUND,
+            "Post not found!".to_string(),
+        ));
+    };
+
+    let enriched = enrich_posts_with_authors(&state.db, &[updated], Some(auth_user.id)).await?;
+    let post = enriched.into_iter().next().unwrap_or(Value::Null);
+    Ok(express_json(
+        StatusCode::OK,
+        &UpdatePostResponse {
+            message: "Post updated successfully",
+            post,
+        },
+    ))
 }
 
 /// `POST /api/Posts` (`PostsController.js:51-75`).
@@ -750,6 +1073,8 @@ mod tests {
 
     #[test]
     fn detail_slug_normalization_uses_util_rs_port_and_matches_recorded_cases() {
+        use util_rs::port::format_slug_str;
+
         assert_eq!(
             format_slug_str("Học Lập Trình Rust Cơ Bản"),
             "hoc-lap-trinh-rust-co-ban"
@@ -762,5 +1087,250 @@ mod tests {
             format_slug_str("Café & Rust 🚀 — 100% Fast!"),
             "cafe-rust-100-fast"
         );
+    }
+
+    fn sample_existing_post(owner: Option<Uuid>) -> PostDoc {
+        let dt = chrono::DateTime::from_timestamp_millis(1_764_694_766_000)
+            .unwrap_or(chrono::DateTime::UNIX_EPOCH);
+        PostDoc {
+            id: Uuid::from_u128(0x550e_8400_e29b_41d4_a716_4466_5544_0099),
+            user_id: owner,
+            title: "Original Post Title".to_string(),
+            content: "<p>Original body</p>".to_string(),
+            description: "Original summary".to_string(),
+            image: "https://api.codeandcafe.com/images/cover.png".to_string(),
+            categories: vec!["Rust".to_string(), "Backend".to_string()],
+            slug: "original-post-title".to_string(),
+            deleted: false,
+            deleted_at: None,
+            created_at: dt,
+            updated_at: dt,
+            version: 0,
+        }
+    }
+
+    #[test]
+    fn parse_update_post_input_handles_put_patch_sanitization_and_immutable_fields() {
+        let owner = Uuid::from_u128(1);
+        let existing = sample_existing_post(Some(owner));
+
+        // 1. PUT requires title, description, content; preserves image/categories if omitted; strips XSS.
+        let put_ok = parse_update_post_input(
+            &json!({
+                "title": "  Updated Post Title  ",
+                "description": "  Updated description  ",
+                "content": "<h2>Hello</h2><p>Body</p><script>alert(1)</script><img src=\"https://example.com/a.png\" onerror=\"alert(2)\">",
+                "slug": "hijacked-slug",
+                "user_id": Uuid::from_u128(999).to_string(),
+                "deleted": true,
+                "status": 1
+            }),
+            &existing,
+            false,
+        );
+        assert!(put_ok.is_ok());
+        if let Ok(parsed) = put_ok {
+            assert_eq!(parsed.title, "Updated Post Title");
+            assert_eq!(parsed.description, "Updated description");
+            assert!(parsed.content.contains("<h2>Hello</h2>"));
+            assert!(!parsed.content.to_ascii_lowercase().contains("<script"));
+            assert!(!parsed.content.to_ascii_lowercase().contains("onerror"));
+            assert_eq!(parsed.image, existing.image);
+            assert_eq!(parsed.categories, existing.categories);
+        }
+
+        // 2. PUT rejects missing required fields or Quill empty placeholder `<p><br></p>`.
+        for bad_put in [
+            json!({ "title": "Only title" }),
+            json!({ "title": "T", "description": "D", "content": "<p><br></p>" }),
+            json!({ "title": "   ", "description": "D", "content": "<p>Body</p>" }),
+            json!({ "title": "T", "description": "", "content": "<p>Body</p>" }),
+            json!(["not-an-object"]),
+        ] {
+            let err = parse_update_post_input(&bad_put, &existing, false);
+            assert!(err.is_err(), "expected PUT 400 for {bad_put}");
+            if let Err(e) = err {
+                assert_eq!(e.into_response().status(), StatusCode::BAD_REQUEST);
+            }
+        }
+
+        // 3. PATCH allows partial updates, keeping omitted fields from existing post, deduping categories.
+        let patch_ok = parse_update_post_input(
+            &json!({
+                "title": "Patched Title",
+                "categories": [" Rust ", "rust", "", "Axum", "AXUM"]
+            }),
+            &existing,
+            true,
+        );
+        assert_eq!(
+            patch_ok.ok(),
+            Some(PostUpdateInput {
+                title: "Patched Title".to_string(),
+                content: existing.content.clone(),
+                description: existing.description.clone(),
+                image: existing.image.clone(),
+                categories: vec!["Rust".to_string(), "Axum".to_string()],
+            })
+        );
+
+        // 4. PATCH still rejects explicitly empty title/content or dangerous image URLs.
+        for bad_patch in [
+            json!({ "title": "   " }),
+            json!({ "content": "<p> <br /> </p>" }),
+            json!({ "image": "javascript:alert(1)" }),
+            json!({ "image": "data:image/svg+xml,<svg onload=alert(1)/>" }),
+            json!({ "image": "//evil.example.com/x.png" }),
+            json!({ "categories": { "bad": true } }),
+        ] {
+            let err = parse_update_post_input(&bad_patch, &existing, true);
+            assert!(err.is_err(), "expected PATCH 400 for {bad_patch}");
+            if let Err(e) = err {
+                assert_eq!(e.into_response().status(), StatusCode::BAD_REQUEST);
+            }
+        }
+
+        // 5. Safe raster data URI and relative `/images/...` and empty string are accepted for `image`.
+        for valid_img in [
+            "https://api.codeandcafe.com/images/new.webp",
+            "/images/local.png",
+            "data:image/png;base64,iVBORw0KGgo=",
+            "",
+        ] {
+            let ok = parse_update_post_input(&json!({ "image": valid_img }), &existing, true);
+            assert!(ok.is_ok(), "expected valid image {valid_img:?}");
+            assert_eq!(ok.ok().map(|p| p.image).as_deref(), Some(valid_img));
+        }
+
+        // 6. Legacy post with non-standard image string keeps it unchanged when editing text.
+        let mut legacy = sample_existing_post(Some(owner));
+        legacy.image = "legacy-cover.jpg".to_string();
+        let legacy_ok = parse_update_post_input(
+            &json!({
+                "title": "Updated Legacy Title",
+                "description": "Updated Legacy Desc",
+                "content": "<p>Updated Legacy Content</p>",
+                "image": "legacy-cover.jpg"
+            }),
+            &legacy,
+            false,
+        );
+        assert!(legacy_ok.is_ok());
+        assert_eq!(
+            legacy_ok.ok().map(|p| p.image).as_deref(),
+            Some("legacy-cover.jpg")
+        );
+    }
+
+    #[test]
+    fn attach_author_profile_sets_viewer_aware_is_owner_and_can_edit() {
+        let owner = Uuid::from_u128(10);
+        let other = Uuid::from_u128(20);
+        let post = sample_existing_post(Some(owner));
+        let orphan = sample_existing_post(None);
+        let authors = HashMap::from([(
+            owner,
+            PostAuthorProfileJson {
+                id: owner,
+                username: "hieulm".to_string(),
+                full_name: "Hiếu Lương Minh".to_string(),
+                avatar_url: "https://example.com/avatar.png".to_string(),
+            },
+        )]);
+
+        let as_owner = attach_author_profile_to_json(&post, &authors, Some(owner));
+        assert_eq!(as_owner.get("isOwner"), Some(&json!(true)));
+        assert_eq!(as_owner.get("canEdit"), Some(&json!(true)));
+        assert_eq!(
+            as_owner.pointer("/authorProfile/username"),
+            Some(&json!("hieulm"))
+        );
+
+        let as_other = attach_author_profile_to_json(&post, &authors, Some(other));
+        assert_eq!(as_other.get("isOwner"), Some(&json!(false)));
+        assert_eq!(as_other.get("canEdit"), Some(&json!(false)));
+
+        let as_anon = attach_author_profile_to_json(&post, &authors, None);
+        assert_eq!(as_anon.get("isOwner"), Some(&json!(false)));
+        assert_eq!(as_anon.get("canEdit"), Some(&json!(false)));
+
+        // NULL-owner posts must NEVER report isOwner/canEdit = true for any viewer.
+        let orphan_view = attach_author_profile_to_json(&orphan, &authors, Some(owner));
+        assert_eq!(orphan_view.get("isOwner"), Some(&json!(false)));
+        assert_eq!(orphan_view.get("canEdit"), Some(&json!(false)));
+    }
+
+    #[tokio::test]
+    async fn post_edit_and_me_posts_routes_require_valid_jwt() {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        use axum::body::Body;
+        use axum::http::Request;
+
+        use crate::units::util::config::AppConfig;
+        use crate::units::util::db::create_lazy_pool;
+        use crate::units::util::middleware::routing::{ExpressApp, express_not_found_handler};
+        use crate::units::util::realtime::RealtimeHub;
+        use crate::units::util::state::{build_oidc_http_client, derive_cookie_key};
+
+        let database_url =
+            "postgres://cnc_blog:cnc_blog_pw@127.0.0.1:54329/cnc_blog_unit_test".to_string();
+        let Some(db) = create_lazy_pool(&database_url).ok() else {
+            return;
+        };
+        let Some(http_client) = build_oidc_http_client().ok() else {
+            return;
+        };
+        let config = Arc::new(AppConfig {
+            port: 3001,
+            host_name: "127.0.0.1".to_string(),
+            database_url,
+            access_token_secret: "post-edit-test-secret".to_string(),
+            session_secret: "post-edit-session".to_string(),
+            is_production: false,
+            cors_origin: "http://localhost:3000".to_string(),
+            backend_url: None,
+            app_url: "http://localhost:3000".to_string(),
+            images_dir: PathBuf::from("src/images"),
+            rauthy: None,
+        });
+        let state = AppState {
+            cookie_key: derive_cookie_key(&config.session_secret),
+            config,
+            db,
+            http_client,
+            start_time: Instant::now(),
+            images_dir: PathBuf::from("src/images"),
+            realtime: RealtimeHub::new(),
+        };
+        let router = routes()
+            .method_not_allowed_fallback(express_not_found_handler)
+            .fallback(express_not_found_handler)
+            .with_state(state);
+        let app = ExpressApp::new(router, "http://localhost:3000".to_string());
+
+        for (method, path) in [
+            (Method::PUT, "/api/Posts/some-old-post"),
+            (Method::PATCH, "/api/Posts/some-old-post"),
+            (Method::GET, "/api/Me/Posts"),
+        ] {
+            if let Ok(req) = Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"title":"New","description":"D","content":"<p>C</p>"}"#,
+                ))
+            {
+                let res = app.call(req).await;
+                assert_eq!(
+                    res.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "expected 401 for unauthenticated {method} {path}"
+                );
+            }
+        }
     }
 }

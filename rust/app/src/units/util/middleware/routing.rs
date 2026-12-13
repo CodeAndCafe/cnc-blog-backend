@@ -473,6 +473,7 @@ mod tests {
             normalize_express_path("/api/Me/Stored/Blogs"),
             "/api/me/stored/blogs"
         );
+        assert_eq!(normalize_express_path("/api/Me/Posts/"), "/api/me/posts");
         assert_eq!(normalize_express_path("/api/Me/CV/"), "/api/me/cv");
         assert_eq!(normalize_express_path("/api/CV/HieuLM/"), "/api/cv/HieuLM");
         assert_eq!(

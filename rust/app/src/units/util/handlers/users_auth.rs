@@ -766,7 +766,7 @@ async fn rauthy_callback(
         Err(err) => return Ok((cleared_jar, err.into_response()).into_response()),
     };
 
-    let existing = match UserDoc::find_by_email(&state.db, &profile.email).await {
+    let existing = match UserDoc::find_by_email_case_insensitive(&state.db, &profile.email).await {
         Ok(user) => user,
         Err(err) => {
             tracing::error!(?err, "Rauthy SSO user lookup failed");

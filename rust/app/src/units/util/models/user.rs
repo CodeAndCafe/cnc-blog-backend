@@ -248,9 +248,25 @@ impl UserDoc {
     }
 
     /// Find a user by exact `email`.
+    #[allow(dead_code)]
     pub async fn find_by_email(pool: &PgPool, email: &str) -> Result<Option<Self>, AppError> {
         let client = pool.get().await?;
         let sql = format!("SELECT {USER_SELECT_COLUMNS} FROM users WHERE email = $1 LIMIT 1");
+        let row = client.query_opt(&sql, &[&email]).await?;
+        Ok(row.as_ref().map(Self::from_row))
+    }
+
+    /// Find a user by `email`, preferring an exact-case match before falling back to case-insensitive match.
+    pub async fn find_by_email_case_insensitive(
+        pool: &PgPool,
+        email: &str,
+    ) -> Result<Option<Self>, AppError> {
+        let client = pool.get().await?;
+        let sql = format!(
+            "SELECT {USER_SELECT_COLUMNS} FROM users \
+             WHERE LOWER(email) = LOWER($1) \
+             ORDER BY (email = $1) DESC LIMIT 1"
+        );
         let row = client.query_opt(&sql, &[&email]).await?;
         Ok(row.as_ref().map(Self::from_row))
     }

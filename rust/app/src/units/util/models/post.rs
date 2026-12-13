@@ -38,6 +38,18 @@ pub struct PostDoc {
     pub version: i32,
 }
 
+/// Validated update payload for `PUT`/`PATCH /api/posts/{id_or_slug}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostUpdateInput {
+    pub title: String,
+    pub content: String,
+    pub description: String,
+    pub image: String,
+    pub categories: Vec<String>,
+}
+
+const MAX_MY_POSTS_LIMIT: i64 = 500;
+
 /// `POST /api/Posts` (`201`) response JSON payload with canonical UUID strings.
 #[derive(Debug, Clone, Serialize)]
 pub struct PostCreateJson {
@@ -196,6 +208,7 @@ impl PostDoc {
     }
 
     /// Find a single active (non-deleted) post by normalized `slug`.
+    #[allow(dead_code)]
     pub async fn find_active_by_slug(pool: &PgPool, slug: &str) -> Result<Option<Self>, AppError> {
         let client = pool.get().await?;
         let sql = format!(
@@ -258,6 +271,52 @@ impl PostDoc {
         );
         let rows = client.query(&sql, &[&user_id, &limit]).await?;
         Ok(rows.iter().map(Self::from_row).collect())
+    }
+
+    /// List all active (non-deleted) posts authored by `user_id` (capped at `MAX_MY_POSTS_LIMIT`), newest-first.
+    pub async fn list_all_active_by_user(
+        pool: &PgPool,
+        user_id: Uuid,
+    ) -> Result<Vec<Self>, AppError> {
+        Self::list_active_by_user(pool, user_id, MAX_MY_POSTS_LIMIT).await
+    }
+
+    /// Update an active post owned by `user_id` (`slug`, `id`, `user_id`, `created_at` stay immutable).
+    /// Returns the updated `PostDoc`, or `None` if not found / not owned / soft-deleted.
+    pub async fn update_active_by_id_and_user(
+        pool: &PgPool,
+        id: Uuid,
+        user_id: Uuid,
+        input: &PostUpdateInput,
+    ) -> Result<Option<Self>, AppError> {
+        let client = pool.get().await?;
+        let sql = format!(
+            "UPDATE posts SET \
+                title = $3, \
+                content = $4, \
+                description = $5, \
+                image = $6, \
+                categories = $7, \
+                updated_at = NOW(), \
+                version = version + 1 \
+             WHERE id = $1 AND user_id = $2 AND deleted = FALSE \
+             RETURNING {POST_SELECT_COLUMNS}"
+        );
+        let row = client
+            .query_opt(
+                &sql,
+                &[
+                    &id,
+                    &user_id,
+                    &input.title,
+                    &input.content,
+                    &input.description,
+                    &input.image,
+                    &input.categories,
+                ],
+            )
+            .await?;
+        Ok(row.as_ref().map(Self::from_row))
     }
 
     /// Return distinct categories from all posts that have at least one category matching `pattern`

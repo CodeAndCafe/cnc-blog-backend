@@ -57,9 +57,23 @@ struct CvSaveResponse {
     updated_at: String,
 }
 
-async fn fetch_user_posts(state: &AppState, user_id: Uuid) -> Result<Vec<Value>, AppError> {
+async fn fetch_user_posts(
+    state: &AppState,
+    user_id: Uuid,
+    is_owner: bool,
+) -> Result<Vec<Value>, AppError> {
     let posts = PostDoc::list_active_by_user(&state.db, user_id, MAX_CV_POSTS).await?;
-    Ok(posts.iter().map(PostDoc::to_read_json).collect())
+    Ok(posts
+        .iter()
+        .map(|post| {
+            let mut val = post.to_read_json();
+            if let Value::Object(ref mut map) = val {
+                map.insert("isOwner".to_string(), Value::Bool(is_owner));
+                map.insert("canEdit".to_string(), Value::Bool(is_owner));
+            }
+            val
+        })
+        .collect())
 }
 
 /// `GET /api/me/cv` — fetch the authenticated user's CV studio state + authored blog posts.
@@ -75,7 +89,7 @@ async fn get_my_cv(
     };
 
     let (cv, is_customized, updated_at) = load_cv_for_user(&state.db, &user).await?;
-    let posts = fetch_user_posts(&state, user.id).await?;
+    let posts = fetch_user_posts(&state, user.id, true).await?;
 
     let resp = CvEnvelopeResponse {
         user: PublicUserSummary::from_user(&user),
@@ -131,7 +145,7 @@ async fn upsert_my_cv(
         }
     }
 
-    let posts = fetch_user_posts(&state, user.id).await?;
+    let posts = fetch_user_posts(&state, user.id, true).await?;
     let resp = CvSaveResponse {
         message: "CV saved successfully",
         user: PublicUserSummary::from_user(&user),
@@ -198,7 +212,7 @@ async fn get_public_cv(
     }
 
     let posts = if cv.theme.show_posts {
-        fetch_user_posts(&state, user.id).await?
+        fetch_user_posts(&state, user.id, is_owner).await?
     } else {
         Vec::new()
     };
