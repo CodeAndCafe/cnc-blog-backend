@@ -62,6 +62,28 @@ pub const RESERVED_USERNAMES: &[&str] = &[
 
 const VALID_LAYOUTS: &[&str] = &["editorial", "split", "bento", "minimal", "apple"];
 const VALID_COVER_STYLES: &[&str] = &["editorial", "aurora", "grid", "minimal", "apple_mesh"];
+/// Valid CV theme presets (`"sync"` inherits the live website preset, or one of the 14 synchronized presets).
+pub const VALID_CV_THEME_PRESETS: &[&str] = &[
+    "sync",
+    "apple-glass",
+    "espresso-roast",
+    "cyber-indigo",
+    "matcha-zen",
+    "nordic-aurora",
+    "rose-noir",
+    "catppuccin",
+    "tokyo-night",
+    "dracula",
+    "gruvbox",
+    "solarized",
+    "kanagawa",
+    "monokai-pro",
+    "geist-mono",
+];
+/// Valid CV accent color modes (`"preset"` uses the active theme accent; `"custom"` overrides with `accentColor`).
+pub const VALID_ACCENT_MODES: &[&str] = &["preset", "custom"];
+/// Valid visitor light/dark polarity settings for public CV rendering.
+pub const VALID_VISITOR_POLARITIES: &[&str] = &["auto", "light", "dark"];
 const VALID_SPANS: &[&str] = &["full", "half"];
 const VALID_STYLE_VARIANTS: &[&str] = &["default", "card", "bordered", "accent", "minimal"];
 const VALID_BLOCK_TYPES: &[&str] = &[
@@ -96,6 +118,18 @@ fn default_accent_color() -> String {
 
 fn default_cover_style() -> String {
     "aurora".to_string()
+}
+
+fn default_theme_preset() -> String {
+    "sync".to_string()
+}
+
+fn default_accent_mode() -> String {
+    "preset".to_string()
+}
+
+fn default_visitor_polarity() -> String {
+    "auto".to_string()
 }
 
 fn default_span() -> String {
@@ -141,6 +175,12 @@ pub struct CvTheme {
     pub show_posts: bool,
     #[serde(default)]
     pub compact_mode: bool,
+    #[serde(default = "default_theme_preset")]
+    pub theme_preset: String,
+    #[serde(default = "default_accent_mode")]
+    pub accent_mode: String,
+    #[serde(default = "default_visitor_polarity")]
+    pub visitor_polarity: String,
 }
 
 impl Default for CvTheme {
@@ -152,6 +192,9 @@ impl Default for CvTheme {
             cover_image_url: String::new(),
             show_posts: true,
             compact_mode: false,
+            theme_preset: default_theme_preset(),
+            accent_mode: default_accent_mode(),
+            visitor_polarity: default_visitor_polarity(),
         }
     }
 }
@@ -910,6 +953,15 @@ pub fn sanitize_and_validate_cv(
     input.theme.cover_style =
         normalize_choice(&input.theme.cover_style, VALID_COVER_STYLES, "aurora");
     input.theme.cover_image_url = sanitize_url(&input.theme.cover_image_url);
+    input.theme.theme_preset =
+        normalize_choice(&input.theme.theme_preset, VALID_CV_THEME_PRESETS, "sync");
+    input.theme.accent_mode =
+        normalize_choice(&input.theme.accent_mode, VALID_ACCENT_MODES, "preset");
+    input.theme.visitor_polarity = normalize_choice(
+        &input.theme.visitor_polarity,
+        VALID_VISITOR_POLARITIES,
+        "auto",
+    );
 
     for (idx, link) in input.social_links.iter_mut().enumerate() {
         if link.id.trim().is_empty() {
@@ -1713,5 +1765,179 @@ mod tests {
         let cred_2 = &clean.blocks[4].data["items"][1];
         assert_eq!(cred_2["proficiency"], json!(5));
         assert_eq!(cred_2["href"].as_str(), Some(""));
+    }
+
+    #[test]
+    fn synchronized_theme_presets_accent_modes_and_polarities_round_trip() {
+        let user = sample_user();
+
+        let expected_presets = [
+            "sync",
+            "apple-glass",
+            "espresso-roast",
+            "cyber-indigo",
+            "matcha-zen",
+            "nordic-aurora",
+            "rose-noir",
+            "catppuccin",
+            "tokyo-night",
+            "dracula",
+            "gruvbox",
+            "solarized",
+            "kanagawa",
+            "monokai-pro",
+            "geist-mono",
+        ];
+        assert_eq!(VALID_CV_THEME_PRESETS, &expected_presets);
+        assert_eq!(VALID_CV_THEME_PRESETS.len(), 15);
+        assert_eq!(VALID_ACCENT_MODES, &["preset", "custom"]);
+        assert_eq!(VALID_VISITOR_POLARITIES, &["auto", "light", "dark"]);
+
+        for preset in expected_presets {
+            let mut cv = default_cv_for_user(&user);
+            cv.theme.theme_preset = format!("  {}  ", preset.to_ascii_uppercase());
+            cv.theme.accent_mode = "preset".to_string();
+            cv.theme.accent_color = String::new();
+            cv.theme.visitor_polarity = "auto".to_string();
+
+            let cleaned = sanitize_and_validate_cv(cv, &user).ok();
+            assert!(cleaned.is_some(), "preset '{preset}' should validate");
+            let Some(clean) = cleaned else {
+                continue;
+            };
+            assert_eq!(
+                clean.theme.theme_preset, preset,
+                "preset '{preset}' must normalize and persist cleanly"
+            );
+            assert_eq!(clean.theme.accent_mode, "preset");
+            assert_eq!(clean.theme.accent_color, "#6941c6");
+            assert_eq!(clean.theme.visitor_polarity, "auto");
+
+            let serialized = serde_json::to_value(&clean).ok();
+            assert!(serialized.is_some());
+            if let Some(val) = serialized {
+                assert_eq!(val["theme"]["themePreset"], json!(preset));
+                assert_eq!(val["theme"]["accentMode"], json!("preset"));
+                assert_eq!(val["theme"]["visitorPolarity"], json!("auto"));
+
+                let decoded = serde_json::from_value::<CvProfile>(val).ok();
+                assert_eq!(decoded, Some(clean));
+            }
+        }
+
+        for mode in ["preset", "custom"] {
+            for polarity in ["auto", "light", "dark"] {
+                let mut cv = default_cv_for_user(&user);
+                cv.theme.theme_preset = "tokyo-night".to_string();
+                cv.theme.accent_mode = format!(" {} ", mode.to_ascii_uppercase());
+                cv.theme.visitor_polarity = format!(" {} ", polarity.to_ascii_uppercase());
+                cv.theme.accent_color = "#7AA2F7".to_string();
+
+                let cleaned = sanitize_and_validate_cv(cv, &user).ok();
+                assert!(cleaned.is_some());
+                if let Some(clean) = cleaned {
+                    assert_eq!(clean.theme.theme_preset, "tokyo-night");
+                    assert_eq!(clean.theme.accent_mode, mode);
+                    assert_eq!(clean.theme.visitor_polarity, polarity);
+                    assert_eq!(clean.theme.accent_color, "#7aa2f7");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_or_injected_theme_sync_fields_fall_back_safely() {
+        let user = sample_user();
+
+        let bad_presets = [
+            "",
+            "   ",
+            "unknown-theme",
+            "monokai",
+            "apple_glass",
+            "<script>alert(1)</script>",
+            "dracula; color: red",
+            "../geist-mono",
+        ];
+        for bad in bad_presets {
+            let mut cv = default_cv_for_user(&user);
+            cv.theme.theme_preset = bad.to_string();
+            cv.theme.accent_mode = "javascript:alert(1)".to_string();
+            cv.theme.visitor_polarity = "sepia\" onclick=\"evil()".to_string();
+            cv.theme.accent_color = "url(javascript:alert(1))".to_string();
+
+            let cleaned = sanitize_and_validate_cv(cv, &user).ok();
+            assert!(cleaned.is_some());
+            if let Some(clean) = cleaned {
+                assert_eq!(
+                    clean.theme.theme_preset, "sync",
+                    "invalid preset '{bad}' must fall back to 'sync'"
+                );
+                assert_eq!(clean.theme.accent_mode, "preset");
+                assert_eq!(clean.theme.visitor_polarity, "auto");
+                assert_eq!(clean.theme.accent_color, "#6941c6");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_cv_theme_json_deserializes_with_backward_compatible_defaults() {
+        // Legacy CvTheme JSONB object stored before themePreset / accentMode / visitorPolarity existed.
+        let legacy_theme_json = json!({
+            "layout": "apple",
+            "accentColor": "#0071e3",
+            "coverStyle": "apple_mesh",
+            "coverImageUrl": "https://cdn.example.com/cover.png",
+            "showPosts": false,
+            "compactMode": true
+        });
+
+        let decoded_theme = serde_json::from_value::<CvTheme>(legacy_theme_json).ok();
+        assert_eq!(
+            decoded_theme,
+            Some(CvTheme {
+                layout: "apple".to_string(),
+                accent_color: "#0071e3".to_string(),
+                cover_style: "apple_mesh".to_string(),
+                cover_image_url: "https://cdn.example.com/cover.png".to_string(),
+                show_posts: false,
+                compact_mode: true,
+                theme_preset: "sync".to_string(),
+                accent_mode: "preset".to_string(),
+                visitor_polarity: "auto".to_string(),
+            })
+        );
+
+        // Full legacy CvProfile JSONB row deserialization + default CvTheme check.
+        let legacy_profile_json = json!({
+            "isPublished": true,
+            "fullName": "Alex Rivera",
+            "headline": "Staff Engineer",
+            "theme": {
+                "layout": "bento",
+                "accentColor": "#c11574",
+                "coverStyle": "aurora",
+                "coverImageUrl": "",
+                "showPosts": true,
+                "compactMode": false
+            },
+            "socialLinks": [],
+            "blocks": []
+        });
+
+        let decoded_profile = serde_json::from_value::<CvProfile>(legacy_profile_json).ok();
+        assert!(decoded_profile.is_some());
+        if let Some(profile) = decoded_profile {
+            assert_eq!(profile.theme.layout, "bento");
+            assert_eq!(profile.theme.accent_color, "#c11574");
+            assert_eq!(profile.theme.theme_preset, "sync");
+            assert_eq!(profile.theme.accent_mode, "preset");
+            assert_eq!(profile.theme.visitor_polarity, "auto");
+        }
+
+        let default_theme = CvTheme::default();
+        assert_eq!(default_theme.theme_preset, "sync");
+        assert_eq!(default_theme.accent_mode, "preset");
+        assert_eq!(default_theme.visitor_polarity, "auto");
     }
 }
