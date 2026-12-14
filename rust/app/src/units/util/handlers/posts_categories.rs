@@ -10,7 +10,7 @@ use axum::response::Response;
 use axum::routing::get;
 use chrono::Utc;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use util_rs::port::is_js_whitespace;
 use uuid::Uuid;
 
@@ -18,7 +18,10 @@ use super::super::db::PgPool;
 use super::super::error::{AppError, AppJson, express_json};
 use super::super::middleware::auth::{AuthUser, extract_bearer_token, verify_jwt};
 use super::super::models::cv::sanitize_text_or_html;
-use super::super::models::post::{PostCreateJson, PostDoc, PostUpdateInput};
+use super::super::models::post::{
+    DEFAULT_POST_LOCALE, PostCreateJson, PostDoc, PostTranslation, PostTranslations,
+    PostUpdateInput, normalize_post_locale,
+};
 use super::super::models::slug::generate_post_slug;
 use super::super::models::user::{UserDoc, sanitize_image_url};
 use super::super::models::{generate_uuid, js_f64_to_json};
@@ -103,12 +106,17 @@ fn optional_viewer_id(headers: &HeaderMap, secret: &str) -> Option<Uuid> {
         .map(|u| u.id)
 }
 
-fn attach_author_profile_to_json(
+fn attach_author_profile_to_json_with_options(
     post: &PostDoc,
     authors: &HashMap<Uuid, PostAuthorProfileJson>,
     viewer_id: Option<Uuid>,
+    include_translation_content: bool,
 ) -> Value {
-    let mut val = post.to_read_json();
+    let mut val = if include_translation_content {
+        post.to_read_json()
+    } else {
+        post.to_list_json()
+    };
     let is_owner = viewer_id.is_some() && post.user_id == viewer_id;
     if let Value::Object(ref mut map) = val {
         if let Some(uid) = post.user_id
@@ -123,10 +131,20 @@ fn attach_author_profile_to_json(
     val
 }
 
+#[cfg(test)]
+fn attach_author_profile_to_json(
+    post: &PostDoc,
+    authors: &HashMap<Uuid, PostAuthorProfileJson>,
+    viewer_id: Option<Uuid>,
+) -> Value {
+    attach_author_profile_to_json_with_options(post, authors, viewer_id, true)
+}
+
 async fn enrich_posts_with_authors(
     pool: &PgPool,
     docs: &[PostDoc],
     viewer_id: Option<Uuid>,
+    include_translation_content: bool,
 ) -> Result<Vec<Value>, AppError> {
     let mut seen: HashSet<Uuid> = HashSet::new();
     let author_ids: Vec<Uuid> = docs
@@ -143,7 +161,14 @@ async fn enrich_posts_with_authors(
 
     Ok(docs
         .iter()
-        .map(|doc| attach_author_profile_to_json(doc, &authors, viewer_id))
+        .map(|doc| {
+            attach_author_profile_to_json_with_options(
+                doc,
+                &authors,
+                viewer_id,
+                include_translation_content,
+            )
+        })
         .collect())
 }
 
@@ -196,6 +221,8 @@ struct CreatePostInput {
     description: String,
     image: String,
     categories: Vec<String>,
+    default_locale: String,
+    translations: PostTranslations,
 }
 
 /// Parse `pageNumber` and `pageSize` from the raw query string with Express 5 `querystring.parse` semantics.
@@ -392,16 +419,182 @@ fn cast_mongoose_string_array(val: &Value) -> Result<Vec<String>, AppError> {
     }
 }
 
-fn parse_create_post_input(body: &Value) -> Result<CreatePostInput, AppError> {
-    let required = |field: &str| -> Option<&Value> { body.get(field).filter(|v| is_js_truthy(v)) };
+fn parse_default_locale(map: &Map<String, Value>, fallback: &str) -> Result<String, AppError> {
+    let raw_val = map
+        .get("defaultLocale")
+        .or_else(|| map.get("default_locale"))
+        .filter(|v| !v.is_null());
 
-    let (Some(title_val), Some(content_val), Some(desc_val), Some(image_val), Some(cats_val)) = (
-        required("title"),
-        required("content"),
-        required("description"),
-        required("image"),
-        required("categories"),
-    ) else {
+    match raw_val {
+        None => Ok(normalize_post_locale(fallback)
+            .unwrap_or(DEFAULT_POST_LOCALE)
+            .to_string()),
+        Some(Value::String(s)) => match normalize_post_locale(s) {
+            Some(loc) => Ok(loc.to_string()),
+            None => Err(AppError::StatusMessage(
+                StatusCode::BAD_REQUEST,
+                "Invalid defaultLocale. Supported locales: vi, en, ja".to_string(),
+            )),
+        },
+        Some(_) => Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            "Invalid defaultLocale. Supported locales: vi, en, ja".to_string(),
+        )),
+    }
+}
+
+fn extract_optional_translation_field(
+    obj: &Map<String, Value>,
+    locale: &str,
+    field: &str,
+) -> Result<String, AppError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(val) => cast_update_string(val, &format!("translations.{locale}.{field}")),
+    }
+}
+
+/// Validate and normalize an optional `translations` object for `vi`, `en`, and `ja`.
+///
+/// - Unknown locale keys are ignored.
+/// - Completely empty locale entries (including Quill `<p><br></p>`) are omitted cleanly.
+/// - Partially filled locale entries return `400 Bad Request`.
+fn parse_translations_object(val: &Value) -> Result<PostTranslations, AppError> {
+    let Some(map) = val.as_object() else {
+        return Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            "Invalid translations format".to_string(),
+        ));
+    };
+
+    let mut parsed = PostTranslations::new();
+    for (raw_locale, raw_entry) in map {
+        let Some(locale) = normalize_post_locale(raw_locale) else {
+            continue;
+        };
+        if raw_entry.is_null() {
+            continue;
+        }
+        let Some(entry_obj) = raw_entry.as_object() else {
+            return Err(AppError::StatusMessage(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid translation object for '{locale}'"),
+            ));
+        };
+
+        let title: String = extract_optional_translation_field(entry_obj, locale, "title")?
+            .trim()
+            .chars()
+            .take(MAX_POST_TITLE_CHARS)
+            .collect();
+        let description: String =
+            extract_optional_translation_field(entry_obj, locale, "description")?
+                .trim()
+                .chars()
+                .take(MAX_POST_DESCRIPTION_CHARS)
+                .collect();
+        let raw_content = extract_optional_translation_field(entry_obj, locale, "content")?;
+        let content = sanitize_text_or_html(&raw_content, MAX_POST_CONTENT_CHARS);
+
+        let title_empty = title.is_empty();
+        let desc_empty = description.is_empty();
+        let content_blank = is_blank_rich_html(&content);
+
+        if title_empty && desc_empty && content_blank {
+            continue;
+        }
+        if title_empty || desc_empty || content_blank {
+            return Err(AppError::StatusMessage(
+                StatusCode::BAD_REQUEST,
+                format!("Translation for '{locale}' requires title, description, and content"),
+            ));
+        }
+
+        parsed.insert(
+            locale.to_string(),
+            PostTranslation {
+                title,
+                description,
+                content,
+            },
+        );
+    }
+
+    Ok(parsed)
+}
+
+fn parse_create_post_input(body: &Value) -> Result<CreatePostInput, AppError> {
+    let Some(map) = body.as_object() else {
+        return Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            "All fields are required!".to_string(),
+        ));
+    };
+
+    let default_locale = parse_default_locale(map, DEFAULT_POST_LOCALE)?;
+    let has_translations = map.get("translations").is_some_and(|v| !v.is_null());
+    let mut translations = match map.get("translations").filter(|v| !v.is_null()) {
+        Some(val) => parse_translations_object(val)?,
+        None => PostTranslations::new(),
+    };
+
+    let required = |field: &str| -> Option<&Value> { map.get(field).filter(|v| is_js_truthy(v)) };
+
+    let (title, description, content) = if let Some(default_tr) = translations.get(&default_locale)
+    {
+        (
+            default_tr.title.clone(),
+            default_tr.description.clone(),
+            default_tr.content.clone(),
+        )
+    } else {
+        let (Some(title_val), Some(content_val), Some(desc_val)) = (
+            required("title"),
+            required("content"),
+            required("description"),
+        ) else {
+            let msg = if has_translations {
+                format!(
+                    "Translation for '{default_locale}' requires title, description, and content"
+                )
+            } else {
+                "All fields are required!".to_string()
+            };
+            return Err(AppError::StatusMessage(StatusCode::BAD_REQUEST, msg));
+        };
+
+        let title: String = cast_mongoose_string(title_val, "title")?
+            .trim()
+            .chars()
+            .take(MAX_POST_TITLE_CHARS)
+            .collect();
+        let description: String = cast_mongoose_string(desc_val, "description")?
+            .trim()
+            .chars()
+            .take(MAX_POST_DESCRIPTION_CHARS)
+            .collect();
+        let raw_content = cast_mongoose_string(content_val, "content")?;
+        let content = sanitize_text_or_html(&raw_content, MAX_POST_CONTENT_CHARS);
+
+        if title.is_empty() || description.is_empty() || is_blank_rich_html(&content) {
+            return Err(AppError::StatusMessage(
+                StatusCode::BAD_REQUEST,
+                "All fields are required!".to_string(),
+            ));
+        }
+
+        translations.insert(
+            default_locale.clone(),
+            PostTranslation {
+                title: title.clone(),
+                description: description.clone(),
+                content: content.clone(),
+            },
+        );
+        (title, description, content)
+    };
+
+    let (Some(image_val), Some(cats_val)) = (required("image"), required("categories")) else {
         return Err(AppError::StatusMessage(
             StatusCode::BAD_REQUEST,
             "All fields are required!".to_string(),
@@ -409,11 +602,13 @@ fn parse_create_post_input(body: &Value) -> Result<CreatePostInput, AppError> {
     };
 
     Ok(CreatePostInput {
-        title: cast_mongoose_string(title_val, "title")?,
-        content: cast_mongoose_string(content_val, "content")?,
-        description: cast_mongoose_string(desc_val, "description")?,
+        title,
+        content,
+        description,
         image: cast_mongoose_string(image_val, "image")?,
         categories: cast_mongoose_string_array(cats_val)?,
+        default_locale,
+        translations,
     })
 }
 
@@ -558,74 +753,219 @@ fn parse_update_post_input(
         ));
     };
 
-    let title = match map.get("title").filter(|v| !v.is_null()) {
-        Some(val) => {
-            let trimmed: String = cast_update_string(val, "title")?
-                .trim()
-                .chars()
-                .take(MAX_POST_TITLE_CHARS)
-                .collect();
-            if trimmed.is_empty() {
-                return Err(AppError::StatusMessage(
-                    StatusCode::BAD_REQUEST,
-                    "Title is required!".to_string(),
-                ));
-            }
-            trimmed
-        }
-        None if is_patch => existing.title.clone(),
-        None => {
-            return Err(AppError::StatusMessage(
-                StatusCode::BAD_REQUEST,
-                "Title, description, and content are required!".to_string(),
-            ));
-        }
-    };
+    let existing_default_locale = existing.effective_default_locale();
+    let default_locale = parse_default_locale(map, existing_default_locale)?;
 
-    let description = match map.get("description").filter(|v| !v.is_null()) {
-        Some(val) => {
-            let trimmed: String = cast_update_string(val, "description")?
-                .trim()
-                .chars()
-                .take(MAX_POST_DESCRIPTION_CHARS)
-                .collect();
-            if trimmed.is_empty() {
-                return Err(AppError::StatusMessage(
-                    StatusCode::BAD_REQUEST,
-                    "Description is required!".to_string(),
-                ));
-            }
-            trimmed
-        }
-        None if is_patch => existing.description.clone(),
-        None => {
-            return Err(AppError::StatusMessage(
-                StatusCode::BAD_REQUEST,
-                "Title, description, and content are required!".to_string(),
-            ));
-        }
-    };
+    let (title, description, content, translations) =
+        if let Some(translations_val) = map.get("translations").filter(|v| !v.is_null()) {
+            let mut parsed_translations = parse_translations_object(translations_val)?;
 
-    let content = match map.get("content").filter(|v| !v.is_null()) {
-        Some(val) => {
-            let raw = cast_update_string(val, "content")?;
-            let sanitized = sanitize_text_or_html(&raw, MAX_POST_CONTENT_CHARS);
-            if is_blank_rich_html(&sanitized) {
+            if !parsed_translations.contains_key(&default_locale) {
+                let top_title = map.get("title").filter(|v| !v.is_null());
+                let top_desc = map.get("description").filter(|v| !v.is_null());
+                let top_content = map.get("content").filter(|v| !v.is_null());
+
+                if top_title.is_some() || top_desc.is_some() || top_content.is_some() {
+                    let (Some(title_val), Some(desc_val), Some(content_val)) =
+                        (top_title, top_desc, top_content)
+                    else {
+                        return Err(AppError::StatusMessage(
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "Translation for '{default_locale}' requires title, description, and content"
+                            ),
+                        ));
+                    };
+
+                    let merged_title: String = cast_update_string(title_val, "title")?
+                        .trim()
+                        .chars()
+                        .take(MAX_POST_TITLE_CHARS)
+                        .collect();
+                    let merged_desc: String = cast_update_string(desc_val, "description")?
+                        .trim()
+                        .chars()
+                        .take(MAX_POST_DESCRIPTION_CHARS)
+                        .collect();
+                    let merged_content = sanitize_text_or_html(
+                        &cast_update_string(content_val, "content")?,
+                        MAX_POST_CONTENT_CHARS,
+                    );
+
+                    if merged_title.is_empty()
+                        || merged_desc.is_empty()
+                        || is_blank_rich_html(&merged_content)
+                    {
+                        return Err(AppError::StatusMessage(
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "Translation for '{default_locale}' requires title, description, and content"
+                            ),
+                        ));
+                    }
+
+                    parsed_translations.insert(
+                        default_locale.clone(),
+                        PostTranslation {
+                            title: merged_title,
+                            description: merged_desc,
+                            content: merged_content,
+                        },
+                    );
+                } else {
+                    return Err(AppError::StatusMessage(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "Translation for '{default_locale}' requires title, description, and content"
+                        ),
+                    ));
+                }
+            }
+
+            let Some(default_tr) = parsed_translations.get(&default_locale) else {
                 return Err(AppError::StatusMessage(
                     StatusCode::BAD_REQUEST,
-                    "Content is required!".to_string(),
+                    format!(
+                        "Translation for '{default_locale}' requires title, description, and content"
+                    ),
                 ));
-            }
-            sanitized
-        }
-        None if is_patch => existing.content.clone(),
-        None => {
-            return Err(AppError::StatusMessage(
-                StatusCode::BAD_REQUEST,
-                "Title, description, and content are required!".to_string(),
-            ));
-        }
-    };
+            };
+            (
+                default_tr.title.clone(),
+                default_tr.description.clone(),
+                default_tr.content.clone(),
+                parsed_translations,
+            )
+        } else {
+            // Legacy update (no `translations` provided): preserve other existing locales and update
+            // `translations[default_locale]` from the updated top-level fields.
+            let mut preserved_translations = existing.effective_translations();
+            let same_default = default_locale == existing_default_locale;
+            let fallback_tr = if same_default {
+                Some((
+                    existing.title.as_str(),
+                    existing.description.as_str(),
+                    existing.content.as_str(),
+                ))
+            } else {
+                preserved_translations.get(&default_locale).map(|tr| {
+                    (
+                        tr.title.as_str(),
+                        tr.description.as_str(),
+                        tr.content.as_str(),
+                    )
+                })
+            };
+
+            let title = match map.get("title").filter(|v| !v.is_null()) {
+                Some(val) => {
+                    let trimmed: String = cast_update_string(val, "title")?
+                        .trim()
+                        .chars()
+                        .take(MAX_POST_TITLE_CHARS)
+                        .collect();
+                    if trimmed.is_empty() {
+                        return Err(AppError::StatusMessage(
+                            StatusCode::BAD_REQUEST,
+                            "Title is required!".to_string(),
+                        ));
+                    }
+                    trimmed
+                }
+                None if is_patch => match fallback_tr {
+                    Some((t, _, _)) => t.to_string(),
+                    None => {
+                        return Err(AppError::StatusMessage(
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "Translation for '{default_locale}' requires title, description, and content"
+                            ),
+                        ));
+                    }
+                },
+                None => {
+                    return Err(AppError::StatusMessage(
+                        StatusCode::BAD_REQUEST,
+                        "Title, description, and content are required!".to_string(),
+                    ));
+                }
+            };
+
+            let description = match map.get("description").filter(|v| !v.is_null()) {
+                Some(val) => {
+                    let trimmed: String = cast_update_string(val, "description")?
+                        .trim()
+                        .chars()
+                        .take(MAX_POST_DESCRIPTION_CHARS)
+                        .collect();
+                    if trimmed.is_empty() {
+                        return Err(AppError::StatusMessage(
+                            StatusCode::BAD_REQUEST,
+                            "Description is required!".to_string(),
+                        ));
+                    }
+                    trimmed
+                }
+                None if is_patch => match fallback_tr {
+                    Some((_, d, _)) => d.to_string(),
+                    None => {
+                        return Err(AppError::StatusMessage(
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "Translation for '{default_locale}' requires title, description, and content"
+                            ),
+                        ));
+                    }
+                },
+                None => {
+                    return Err(AppError::StatusMessage(
+                        StatusCode::BAD_REQUEST,
+                        "Title, description, and content are required!".to_string(),
+                    ));
+                }
+            };
+
+            let content = match map.get("content").filter(|v| !v.is_null()) {
+                Some(val) => {
+                    let raw = cast_update_string(val, "content")?;
+                    let sanitized = sanitize_text_or_html(&raw, MAX_POST_CONTENT_CHARS);
+                    if is_blank_rich_html(&sanitized) {
+                        return Err(AppError::StatusMessage(
+                            StatusCode::BAD_REQUEST,
+                            "Content is required!".to_string(),
+                        ));
+                    }
+                    sanitized
+                }
+                None if is_patch => match fallback_tr {
+                    Some((_, _, c)) => c.to_string(),
+                    None => {
+                        return Err(AppError::StatusMessage(
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "Translation for '{default_locale}' requires title, description, and content"
+                            ),
+                        ));
+                    }
+                },
+                None => {
+                    return Err(AppError::StatusMessage(
+                        StatusCode::BAD_REQUEST,
+                        "Title, description, and content are required!".to_string(),
+                    ));
+                }
+            };
+
+            preserved_translations.insert(
+                default_locale.clone(),
+                PostTranslation {
+                    title: title.clone(),
+                    description: description.clone(),
+                    content: content.clone(),
+                },
+            );
+            (title, description, content, preserved_translations)
+        };
 
     let image = match map.get("image").filter(|v| !v.is_null()) {
         Some(val) => {
@@ -646,6 +986,8 @@ fn parse_update_post_input(
         description,
         image,
         categories,
+        default_locale,
+        translations,
     })
 }
 
@@ -661,7 +1003,8 @@ async fn list_posts(
     let docs = PostDoc::list_active(&state.db).await?;
 
     if let Some(page) = compute_pagination(docs.len(), &page_number, &page_size) {
-        let posts = enrich_posts_with_authors(&state.db, &docs[page.range], viewer_id).await?;
+        let posts =
+            enrich_posts_with_authors(&state.db, &docs[page.range], viewer_id, false).await?;
         let resp = PaginatedPostsResponse {
             posts,
             total_posts: page.total_posts,
@@ -670,7 +1013,7 @@ async fn list_posts(
         };
         Ok(express_json(StatusCode::OK, &resp))
     } else {
-        let posts = enrich_posts_with_authors(&state.db, &docs, viewer_id).await?;
+        let posts = enrich_posts_with_authors(&state.db, &docs, viewer_id, false).await?;
         let resp = PostsListResponse { posts };
         Ok(express_json(StatusCode::OK, &resp))
     }
@@ -692,7 +1035,7 @@ async fn post_detail(
     };
 
     let viewer_id = optional_viewer_id(&headers, &state.config.access_token_secret);
-    let enriched = enrich_posts_with_authors(&state.db, &[post], viewer_id).await?;
+    let enriched = enrich_posts_with_authors(&state.db, &[post], viewer_id, true).await?;
     let json = enriched.into_iter().next().unwrap_or(Value::Null);
     Ok(express_json(StatusCode::OK, &json))
 }
@@ -703,7 +1046,7 @@ async fn list_my_posts(
     AuthUser(auth_user): AuthUser,
 ) -> Result<Response, AppError> {
     let docs = PostDoc::list_all_active_by_user(&state.db, auth_user.id).await?;
-    let posts = enrich_posts_with_authors(&state.db, &docs, Some(auth_user.id)).await?;
+    let posts = enrich_posts_with_authors(&state.db, &docs, Some(auth_user.id), true).await?;
     Ok(express_json(StatusCode::OK, &PostsListResponse { posts }))
 }
 
@@ -741,7 +1084,8 @@ async fn update_post(
         ));
     };
 
-    let enriched = enrich_posts_with_authors(&state.db, &[updated], Some(auth_user.id)).await?;
+    let enriched = enrich_posts_with_authors(&state.db, &[updated], Some(auth_user.id), true)
+        .await?;
     let post = enriched.into_iter().next().unwrap_or(Value::Null);
     Ok(express_json(
         StatusCode::OK,
@@ -759,11 +1103,27 @@ async fn create_post(
     AppJson(body): AppJson<Value>,
 ) -> Result<Response, AppError> {
     let input = parse_create_post_input(&body)?;
-    let slug = generate_post_slug(&input.title);
+    let post_id = generate_uuid();
+    let mut slug = generate_post_slug(&input.title);
+    if slug.is_empty() {
+        for fallback_loc in ["en", "vi", "ja"] {
+            if let Some(tr) = input.translations.get(fallback_loc) {
+                let candidate = generate_post_slug(&tr.title);
+                if !candidate.is_empty() {
+                    slug = candidate;
+                    break;
+                }
+            }
+        }
+        if slug.is_empty() {
+            let short = post_id.simple().to_string();
+            slug = format!("post-{}", short.get(..8).unwrap_or(&short));
+        }
+    }
     let now = Utc::now();
 
     let post_doc = PostDoc {
-        id: generate_uuid(),
+        id: post_id,
         user_id: Some(auth_user.id),
         title: input.title,
         content: input.content,
@@ -771,6 +1131,8 @@ async fn create_post(
         image: input.image,
         categories: input.categories,
         slug,
+        default_locale: input.default_locale,
+        translations: input.translations,
         deleted: false,
         deleted_at: None,
         created_at: now,
@@ -1010,6 +1372,15 @@ mod tests {
                 description: "D".to_string(),
                 image: "I".to_string(),
                 categories: vec![],
+                default_locale: "vi".to_string(),
+                translations: PostTranslations::from([(
+                    "vi".to_string(),
+                    PostTranslation {
+                        title: "T".to_string(),
+                        description: "D".to_string(),
+                        content: "C".to_string(),
+                    },
+                )]),
             })
         );
 
@@ -1029,6 +1400,15 @@ mod tests {
                 description: "Hướng dẫn Rust cho người mới".to_string(),
                 image: "https://example.com/rust.png".to_string(),
                 categories: vec!["Rust".to_string(), "Backend".to_string()],
+                default_locale: "vi".to_string(),
+                translations: PostTranslations::from([(
+                    "vi".to_string(),
+                    PostTranslation {
+                        title: "Học Lập Trình Rust Cơ Bản".to_string(),
+                        description: "Hướng dẫn Rust cho người mới".to_string(),
+                        content: "<p>Nội dung bài viết Rust</p>".to_string(),
+                    },
+                )]),
             })
         );
     }
@@ -1052,6 +1432,8 @@ mod tests {
                 image: "https://example.com/cafe.png".to_string(),
                 categories: vec!["Café".to_string(), "Performance".to_string()],
                 slug: generate_post_slug(title),
+                default_locale: DEFAULT_POST_LOCALE.to_string(),
+                translations: PostTranslations::new(),
                 deleted: false,
                 deleted_at: None,
                 created_at: dt,
@@ -1065,7 +1447,7 @@ mod tests {
             assert_eq!(
                 serde_json::to_string(&resp).ok().as_deref(),
                 Some(
-                    r#"{"message":"Post created successfully","post":{"user_id":"550e8400-e29b-41d4-a716-446655440001","title":"Café & Rust 🚀 — 100% Fast!","content":"<p>Unicode & emoji trap</p>","description":"Non-ASCII symbols test","image":"https://example.com/cafe.png","categories":["Café","Performance"],"id":"550e8400-e29b-41d4-a716-446655440026","_id":"550e8400-e29b-41d4-a716-446655440026","deleted":false,"createdAt":"2025-12-02T16:59:26.000Z","updatedAt":"2025-12-02T16:59:26.000Z","slug":"cafe-rust-100-fast","post_id":"550e8400-e29b-41d4-a716-446655440026","__v":0}}"#
+                    r#"{"message":"Post created successfully","post":{"user_id":"550e8400-e29b-41d4-a716-446655440001","title":"Café & Rust 🚀 — 100% Fast!","content":"<p>Unicode & emoji trap</p>","description":"Non-ASCII symbols test","image":"https://example.com/cafe.png","categories":["Café","Performance"],"id":"550e8400-e29b-41d4-a716-446655440026","_id":"550e8400-e29b-41d4-a716-446655440026","deleted":false,"createdAt":"2025-12-02T16:59:26.000Z","updatedAt":"2025-12-02T16:59:26.000Z","slug":"cafe-rust-100-fast","post_id":"550e8400-e29b-41d4-a716-446655440026","defaultLocale":"vi","availableLocales":["vi"],"translations":{"vi":{"title":"Café & Rust 🚀 — 100% Fast!","description":"Non-ASCII symbols test","content":"<p>Unicode & emoji trap</p>"}},"__v":0}}"#
                 )
             );
         }
@@ -1101,6 +1483,8 @@ mod tests {
             image: "https://api.codeandcafe.com/images/cover.png".to_string(),
             categories: vec!["Rust".to_string(), "Backend".to_string()],
             slug: "original-post-title".to_string(),
+            default_locale: DEFAULT_POST_LOCALE.to_string(),
+            translations: PostTranslations::new(),
             deleted: false,
             deleted_at: None,
             created_at: dt,
@@ -1171,6 +1555,15 @@ mod tests {
                 description: existing.description.clone(),
                 image: existing.image.clone(),
                 categories: vec!["Rust".to_string(), "Axum".to_string()],
+                default_locale: "vi".to_string(),
+                translations: PostTranslations::from([(
+                    "vi".to_string(),
+                    PostTranslation {
+                        title: "Patched Title".to_string(),
+                        description: existing.description.clone(),
+                        content: existing.content.clone(),
+                    },
+                )]),
             })
         );
 
@@ -1258,6 +1651,343 @@ mod tests {
         let orphan_view = attach_author_profile_to_json(&orphan, &authors, Some(owner));
         assert_eq!(orphan_view.get("isOwner"), Some(&json!(false)));
         assert_eq!(orphan_view.get("canEdit"), Some(&json!(false)));
+    }
+
+    #[test]
+    fn multilingual_create_parses_1_2_3_locales_sanitizes_xss_and_omits_empty_tabs() {
+        // 1-locale create omitting top-level title/description/content (mirrored from translations[defaultLocale]).
+        let one_locale = parse_create_post_input(&json!({
+            "defaultLocale": "en",
+            "translations": {
+                "en": {
+                    "title": "  Building with Rust  ",
+                    "description": "  Clean backend guide  ",
+                    "content": "<h2>Intro</h2><p>Fast &amp; safe</p><script>alert(1)</script><img src=\"https://example.com/x.png\" onerror=\"alert(2)\">"
+                },
+                "ja": { "title": "", "description": "  ", "content": "<p><br></p>" },
+                "fr": { "title": "Ignored", "description": "Ignored", "content": "<p>Ignored</p>" }
+            },
+            "image": "https://example.com/cover.png",
+            "categories": ["Rust"]
+        }));
+        assert!(one_locale.is_ok(), "1-locale create failed: {one_locale:?}");
+        if let Ok(parsed) = one_locale {
+            assert_eq!(parsed.default_locale, "en");
+            assert_eq!(parsed.title, "Building with Rust");
+            assert_eq!(parsed.description, "Clean backend guide");
+            assert!(parsed.content.contains("<h2>Intro</h2>"));
+            assert!(!parsed.content.to_ascii_lowercase().contains("<script"));
+            assert!(!parsed.content.to_ascii_lowercase().contains("onerror"));
+            assert_eq!(parsed.translations.len(), 1);
+            assert!(parsed.translations.contains_key("en"));
+            assert!(!parsed.translations.contains_key("ja"));
+            assert!(!parsed.translations.contains_key("fr"));
+        }
+
+        // 2-locale create merging top-level default locale with secondary translation.
+        let two_locale = parse_create_post_input(&json!({
+            "defaultLocale": "vi",
+            "title": "Bài viết tiếng Việt",
+            "description": "Mô tả tiếng Việt",
+            "content": "<p>Nội dung tiếng Việt</p>",
+            "translations": {
+                "en": {
+                    "title": "English Version",
+                    "description": "English summary",
+                    "content": "<p>English body</p>"
+                }
+            },
+            "image": "https://example.com/cover.png",
+            "categories": ["Rust"]
+        }));
+        assert!(two_locale.is_ok(), "2-locale create failed: {two_locale:?}");
+        if let Ok(parsed) = two_locale {
+            assert_eq!(parsed.default_locale, "vi");
+            assert_eq!(parsed.translations.len(), 2);
+            assert_eq!(
+                parsed.translations.get("vi").map(|t| t.title.as_str()),
+                Some("Bài viết tiếng Việt")
+            );
+            assert_eq!(
+                parsed.translations.get("en").map(|t| t.title.as_str()),
+                Some("English Version")
+            );
+        }
+
+        // 3-locale create with all supported locales (`vi`, `en`, `ja`).
+        let three_locale = parse_create_post_input(&json!({
+            "defaultLocale": "ja",
+            "translations": {
+                "vi": {
+                    "title": "Tiêu đề VI",
+                    "description": "Mô tả VI",
+                    "content": "<p>Nội dung VI</p>"
+                },
+                "en": {
+                    "title": "Title EN",
+                    "description": "Desc EN",
+                    "content": "<p>Body EN</p>"
+                },
+                "ja": {
+                    "title": "日本語タイトル",
+                    "description": "日本語の概要",
+                    "content": "<p>日本語の本文</p><script>evil()</script>"
+                }
+            },
+            "image": "https://example.com/cover.png",
+            "categories": ["Rust", "i18n"]
+        }));
+        assert!(
+            three_locale.is_ok(),
+            "3-locale create failed: {three_locale:?}"
+        );
+        if let Ok(parsed) = three_locale {
+            assert_eq!(parsed.default_locale, "ja");
+            assert_eq!(parsed.title, "日本語タイトル");
+            assert_eq!(parsed.description, "日本語の概要");
+            assert_eq!(parsed.content, "<p>日本語の本文</p>");
+            assert_eq!(parsed.translations.len(), 3);
+            assert_eq!(
+                parsed.translations.get("ja").map(|t| t.content.as_str()),
+                Some("<p>日本語の本文</p>")
+            );
+        }
+
+        // Reject partial secondary locales, invalid defaultLocale, and XSS-only translation content with 400.
+        for bad_payload in [
+            json!({
+                "defaultLocale": "vi",
+                "translations": {
+                    "vi": { "title": "VI", "description": "D", "content": "<p>C</p>" },
+                    "en": { "title": "Half EN", "description": "", "content": "" }
+                },
+                "image": "https://example.com/cover.png",
+                "categories": ["Rust"]
+            }),
+            json!({
+                "defaultLocale": "vi",
+                "translations": {
+                    "vi": { "title": "VI", "description": "D", "content": "<p>C</p>" },
+                    "ja": { "title": "JA", "description": "D", "content": "<p><br></p>" }
+                },
+                "image": "https://example.com/cover.png",
+                "categories": ["Rust"]
+            }),
+            json!({
+                "defaultLocale": "vi",
+                "translations": {
+                    "vi": { "title": "VI", "description": "D", "content": "<p>C</p>" },
+                    "en": { "title": "EN", "description": "D", "content": "<script>alert(1)</script>" }
+                },
+                "image": "https://example.com/cover.png",
+                "categories": ["Rust"]
+            }),
+            json!({
+                "defaultLocale": "fr",
+                "translations": {
+                    "vi": { "title": "VI", "description": "D", "content": "<p>C</p>" }
+                },
+                "image": "https://example.com/cover.png",
+                "categories": ["Rust"]
+            }),
+            json!({
+                "defaultLocale": "en",
+                "translations": {
+                    "vi": { "title": "VI", "description": "D", "content": "<p>C</p>" }
+                },
+                "image": "https://example.com/cover.png",
+                "categories": ["Rust"]
+            }),
+        ] {
+            let err = parse_create_post_input(&bad_payload);
+            assert!(err.is_err(), "expected 400 for {bad_payload}");
+            if let Err(e) = err {
+                assert_eq!(e.into_response().status(), StatusCode::BAD_REQUEST);
+            }
+        }
+    }
+
+    #[test]
+    fn multilingual_update_preserves_legacy_locales_and_validates_translations() {
+        let owner = Uuid::from_u128(42);
+        let mut existing = sample_existing_post(Some(owner));
+        existing.default_locale = "vi".to_string();
+        existing.translations = PostTranslations::from([
+            (
+                "vi".to_string(),
+                PostTranslation {
+                    title: "Original Post Title".to_string(),
+                    description: "Original summary".to_string(),
+                    content: "<p>Original body</p>".to_string(),
+                },
+            ),
+            (
+                "en".to_string(),
+                PostTranslation {
+                    title: "English Title".to_string(),
+                    description: "English summary".to_string(),
+                    content: "<p>English body</p>".to_string(),
+                },
+            ),
+            (
+                "ja".to_string(),
+                PostTranslation {
+                    title: "日本語タイトル".to_string(),
+                    description: "日本語概要".to_string(),
+                    content: "<p>日本語本文</p>".to_string(),
+                },
+            ),
+        ]);
+
+        // 1. Legacy PUT without `translations` updates default locale (`vi`) and preserves `en` & `ja`.
+        let legacy_put = parse_update_post_input(
+            &json!({
+                "title": "Updated VI Title",
+                "description": "Updated VI Desc",
+                "content": "<p>Updated VI Body</p>"
+            }),
+            &existing,
+            false,
+        );
+        assert!(legacy_put.is_ok(), "legacy PUT failed: {legacy_put:?}");
+        if let Ok(parsed) = legacy_put {
+            assert_eq!(parsed.default_locale, "vi");
+            assert_eq!(parsed.title, "Updated VI Title");
+            assert_eq!(parsed.translations.len(), 3);
+            assert_eq!(
+                parsed.translations.get("vi").map(|t| t.title.as_str()),
+                Some("Updated VI Title")
+            );
+            assert_eq!(
+                parsed.translations.get("en").map(|t| t.title.as_str()),
+                Some("English Title")
+            );
+            assert_eq!(
+                parsed.translations.get("ja").map(|t| t.title.as_str()),
+                Some("日本語タイトル")
+            );
+        }
+
+        // 2. Multilingual PUT switches defaultLocale to `en`, strips XSS in `ja`, and omits empty `vi`.
+        let multi_put = parse_update_post_input(
+            &json!({
+                "defaultLocale": "en",
+                "translations": {
+                    "vi": { "title": "", "description": "", "content": "<p><br></p>" },
+                    "en": {
+                        "title": "New English Title",
+                        "description": "New English Desc",
+                        "content": "<p>Clean EN</p><img src=\"https://example.com/a.png\" onload=\"alert(1)\">"
+                    },
+                    "ja": {
+                        "title": "新しいタイトル",
+                        "description": "新しい概要",
+                        "content": "<p>安全なHTML</p><script>alert('xss')</script>"
+                    }
+                }
+            }),
+            &existing,
+            false,
+        );
+        assert!(multi_put.is_ok(), "multilingual PUT failed: {multi_put:?}");
+        if let Ok(parsed) = multi_put {
+            assert_eq!(parsed.default_locale, "en");
+            assert_eq!(parsed.title, "New English Title");
+            assert_eq!(parsed.description, "New English Desc");
+            assert!(!parsed.content.to_ascii_lowercase().contains("onload"));
+            assert_eq!(parsed.translations.len(), 2);
+            assert!(!parsed.translations.contains_key("vi"));
+            assert_eq!(
+                parsed.translations.get("ja").map(|t| t.content.as_str()),
+                Some("<p>安全なHTML</p>")
+            );
+        }
+
+        // 3. PUT with `translations` missing `defaultLocale` merges top-level fields into `translations[defaultLocale]`.
+        let merged_put = parse_update_post_input(
+            &json!({
+                "defaultLocale": "vi",
+                "title": "Top VI Title",
+                "description": "Top VI Desc",
+                "content": "<p>Top VI Content</p>",
+                "translations": {
+                    "en": {
+                        "title": "Secondary EN",
+                        "description": "Secondary EN Desc",
+                        "content": "<p>Secondary EN Body</p>"
+                    }
+                }
+            }),
+            &existing,
+            false,
+        );
+        assert!(merged_put.is_ok(), "merged PUT failed: {merged_put:?}");
+        if let Ok(parsed) = merged_put {
+            assert_eq!(parsed.default_locale, "vi");
+            assert_eq!(parsed.title, "Top VI Title");
+            assert_eq!(parsed.translations.len(), 2);
+            assert_eq!(
+                parsed.translations.get("vi").map(|t| t.title.as_str()),
+                Some("Top VI Title")
+            );
+            assert_eq!(
+                parsed.translations.get("en").map(|t| t.title.as_str()),
+                Some("Secondary EN")
+            );
+        }
+
+        // 4. Reject partial secondary locale, invalid defaultLocale, or missing defaultLocale translation with 400.
+        for bad_update in [
+            json!({
+                "defaultLocale": "vi",
+                "translations": {
+                    "vi": { "title": "VI", "description": "D", "content": "<p>C</p>" },
+                    "en": { "title": "Partial EN", "description": "D", "content": "" }
+                }
+            }),
+            json!({
+                "defaultLocale": "de",
+                "title": "T",
+                "description": "D",
+                "content": "<p>C</p>"
+            }),
+            json!({
+                "defaultLocale": "ja",
+                "translations": {
+                    "vi": { "title": "VI", "description": "D", "content": "<p>C</p>" }
+                }
+            }),
+        ] {
+            let err = parse_update_post_input(&bad_update, &existing, false);
+            assert!(err.is_err(), "expected 400 for {bad_update}");
+            if let Err(e) = err {
+                assert_eq!(e.into_response().status(), StatusCode::BAD_REQUEST);
+            }
+        }
+
+        // 5. List vs detail author-enriched JSON: list omits translation content, detail includes full content.
+        let authors = HashMap::new();
+        let list_json = attach_author_profile_to_json_with_options(&existing, &authors, None, false);
+        assert_eq!(
+            list_json.get("availableLocales"),
+            Some(&json!(["vi", "en", "ja"]))
+        );
+        assert!(list_json.pointer("/translations/en/content").is_none());
+        assert_eq!(
+            list_json.pointer("/translations/en/title"),
+            Some(&json!("English Title"))
+        );
+
+        let detail_json =
+            attach_author_profile_to_json_with_options(&existing, &authors, None, true);
+        assert_eq!(
+            detail_json.pointer("/translations/en/content"),
+            Some(&json!("<p>English body</p>"))
+        );
+        assert_eq!(
+            detail_json.pointer("/translations/ja/content"),
+            Some(&json!("<p>日本語本文</p>"))
+        );
     }
 
     #[tokio::test]

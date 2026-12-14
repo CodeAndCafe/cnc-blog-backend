@@ -1,9 +1,12 @@
 //! PostgreSQL `posts` table model, JSON renderers, and parameterized query helpers.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio_postgres::Row;
+use tokio_postgres::types::Json;
 use util_rs::port::format_slug_str;
 use uuid::Uuid;
 
@@ -11,8 +14,79 @@ use super::super::db::PgPool;
 use super::super::error::AppError;
 use super::format_js_iso;
 
+pub const SUPPORTED_POST_LOCALES: [&str; 3] = ["vi", "en", "ja"];
+pub const DEFAULT_POST_LOCALE: &str = "vi";
+
+/// Normalize an arbitrary locale string to one of `"vi"`, `"en"`, or `"ja"`.
+pub fn normalize_post_locale(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "vi" => Some("vi"),
+        "en" => Some("en"),
+        "ja" => Some("ja"),
+        _ => None,
+    }
+}
+
+fn default_post_locale() -> String {
+    DEFAULT_POST_LOCALE.to_string()
+}
+
+/// Localized title, summary description, and rich-HTML content for a single post locale.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PostTranslation {
+    pub title: String,
+    pub description: String,
+    pub content: String,
+}
+
+/// Map of canonical locale code (`"vi" | "en" | "ja"`) to its localized post content.
+pub type PostTranslations = BTreeMap<String, PostTranslation>;
+
 const POST_SELECT_COLUMNS: &str = "id, user_id, title, content, description, image, \
-    categories, slug, deleted, deleted_at, created_at, updated_at, version";
+    categories, slug, default_locale, translations, deleted, deleted_at, created_at, updated_at, version";
+
+/// Gracefully decode a raw JSONB `translations` value into a normalized `PostTranslations` map
+/// without panicking on empty objects, unknown locales, or malformed legacy shapes.
+pub fn decode_translations_json(raw: &Value) -> PostTranslations {
+    let mut map = PostTranslations::new();
+    let Some(obj) = raw.as_object() else {
+        return map;
+    };
+    for (raw_locale, entry) in obj {
+        let Some(locale) = normalize_post_locale(raw_locale) else {
+            continue;
+        };
+        let Some(entry_obj) = entry.as_object() else {
+            continue;
+        };
+        let title = entry_obj
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let description = entry_obj
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let content = entry_obj
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if !title.trim().is_empty() && !content.trim().is_empty() {
+            map.insert(
+                locale.to_string(),
+                PostTranslation {
+                    title,
+                    description,
+                    content,
+                },
+            );
+        }
+    }
+    map
+}
 
 /// Persistent `posts` record backed by native PostgreSQL `UUID`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +100,10 @@ pub struct PostDoc {
     pub image: String,
     pub categories: Vec<String>,
     pub slug: String,
+    #[serde(rename = "defaultLocale", default = "default_post_locale")]
+    pub default_locale: String,
+    #[serde(default)]
+    pub translations: PostTranslations,
     #[serde(default)]
     pub deleted: bool,
     #[serde(rename = "deletedAt", skip_serializing_if = "Option::is_none")]
@@ -46,6 +124,8 @@ pub struct PostUpdateInput {
     pub description: String,
     pub image: String,
     pub categories: Vec<String>,
+    pub default_locale: String,
+    pub translations: PostTranslations,
 }
 
 const MAX_MY_POSTS_LIMIT: i64 = 500;
@@ -70,6 +150,11 @@ pub struct PostCreateJson {
     pub updated_at: String,
     pub slug: String,
     pub post_id: Uuid,
+    #[serde(rename = "defaultLocale")]
+    pub default_locale: String,
+    #[serde(rename = "availableLocales")]
+    pub available_locales: Vec<String>,
+    pub translations: PostTranslations,
     #[serde(rename = "__v")]
     pub version: i32,
 }
@@ -77,6 +162,17 @@ pub struct PostCreateJson {
 impl PostDoc {
     /// Decode a PostgreSQL `posts` row into `PostDoc` without panicking.
     pub fn from_row(row: &Row) -> Self {
+        let default_locale = row
+            .try_get::<_, String>("default_locale")
+            .ok()
+            .and_then(|raw| normalize_post_locale(&raw))
+            .unwrap_or(DEFAULT_POST_LOCALE)
+            .to_string();
+        let translations = row
+            .try_get::<_, Json<Value>>("translations")
+            .map(|json| decode_translations_json(&json.0))
+            .unwrap_or_default();
+
         Self {
             id: row.try_get::<_, Uuid>("id").unwrap_or_else(|_| Uuid::nil()),
             user_id: row.try_get::<_, Option<Uuid>>("user_id").ok().flatten(),
@@ -88,6 +184,8 @@ impl PostDoc {
                 .try_get::<_, Vec<String>>("categories")
                 .unwrap_or_default(),
             slug: row.try_get::<_, String>("slug").unwrap_or_default(),
+            default_locale,
+            translations,
             deleted: row.try_get::<_, bool>("deleted").unwrap_or(false),
             deleted_at: row
                 .try_get::<_, Option<DateTime<Utc>>>("deleted_at")
@@ -103,8 +201,49 @@ impl PostDoc {
         }
     }
 
+    /// Return the normalized default locale (`"vi" | "en" | "ja"`), falling back to `"vi"`.
+    pub fn effective_default_locale(&self) -> &'static str {
+        normalize_post_locale(&self.default_locale).unwrap_or(DEFAULT_POST_LOCALE)
+    }
+
+    /// Return normalized supported translations, synthesizing the default locale entry from
+    /// top-level `title`/`description`/`content` when absent (backward compatibility on legacy rows).
+    pub fn effective_translations(&self) -> PostTranslations {
+        let mut effective = PostTranslations::new();
+        for (raw_locale, tr) in &self.translations {
+            let Some(locale) = normalize_post_locale(raw_locale) else {
+                continue;
+            };
+            if !tr.title.trim().is_empty() && !tr.content.trim().is_empty() {
+                effective.insert(locale.to_string(), tr.clone());
+            }
+        }
+        let default_locale = self.effective_default_locale();
+        effective
+            .entry(default_locale.to_string())
+            .or_insert_with(|| PostTranslation {
+                title: self.title.clone(),
+                description: self.description.clone(),
+                content: self.content.clone(),
+            });
+        effective
+    }
+
+    /// Return the canonically ordered (`["vi", "en", "ja"]`) subset of available locales.
+    pub fn available_locales(&self) -> Vec<String> {
+        let effective = self.effective_translations();
+        SUPPORTED_POST_LOCALES
+            .iter()
+            .filter(|&&loc| effective.contains_key(loc))
+            .map(|&loc| loc.to_string())
+            .collect()
+    }
+
     /// Build the `POST /api/Posts` (`201`) response JSON struct emitting UUID on `id`, `_id`, and `post_id`.
     pub fn to_create_json(&self) -> PostCreateJson {
+        let default_locale = self.effective_default_locale().to_string();
+        let available_locales = self.available_locales();
+        let translations = self.effective_translations();
         PostCreateJson {
             user_id: self.user_id,
             title: self.title.clone(),
@@ -119,13 +258,41 @@ impl PostDoc {
             updated_at: format_js_iso(self.updated_at),
             slug: self.slug.clone(),
             post_id: self.id,
+            default_locale,
+            available_locales,
+            translations,
             version: self.version,
         }
     }
 
-    /// Build the `GET /api/Posts*` read JSON object emitting UUID strings for `id`, `_id`, `post_id`, and `user_id`.
-    pub fn to_read_json(&self) -> Value {
+    /// Build a `GET /api/Posts*` read JSON object with configurable translation content inclusion.
+    ///
+    /// - `include_translation_content == true`: each locale entry has `{ title, description, content }`.
+    /// - `include_translation_content == false`: each locale entry has `{ title, description }`.
+    pub fn to_read_json_with_options(&self, include_translation_content: bool) -> Value {
         let id_str = self.id.to_string();
+        let default_locale = self.effective_default_locale().to_string();
+        let effective = self.effective_translations();
+        let available_locales: Vec<Value> = SUPPORTED_POST_LOCALES
+            .iter()
+            .filter(|&&loc| effective.contains_key(loc))
+            .map(|&loc| Value::String(loc.to_string()))
+            .collect();
+
+        let mut translations_map = Map::new();
+        for (locale, tr) in &effective {
+            let mut tr_map = Map::new();
+            tr_map.insert("title".to_string(), Value::String(tr.title.clone()));
+            tr_map.insert(
+                "description".to_string(),
+                Value::String(tr.description.clone()),
+            );
+            if include_translation_content {
+                tr_map.insert("content".to_string(), Value::String(tr.content.clone()));
+            }
+            translations_map.insert(locale.clone(), Value::Object(tr_map));
+        }
+
         let mut map = Map::new();
         map.insert("id".to_string(), Value::String(id_str.clone()));
         map.insert("_id".to_string(), Value::String(id_str.clone()));
@@ -162,19 +329,39 @@ impl PostDoc {
         );
         map.insert("slug".to_string(), Value::String(self.slug.clone()));
         map.insert("post_id".to_string(), Value::String(id_str));
+        map.insert("defaultLocale".to_string(), Value::String(default_locale));
+        map.insert(
+            "availableLocales".to_string(),
+            Value::Array(available_locales),
+        );
+        map.insert("translations".to_string(), Value::Object(translations_map));
         map.insert("__v".to_string(), Value::from(self.version));
         Value::Object(map)
+    }
+
+    /// Build the full `GET /api/Posts/:slug` read JSON object (including `content` in each translation).
+    pub fn to_read_json(&self) -> Value {
+        self.to_read_json_with_options(true)
+    }
+
+    /// Build the compact list JSON object (`translations` carries `{ title, description }` without `content`).
+    pub fn to_list_json(&self) -> Value {
+        self.to_read_json_with_options(false)
     }
 
     /// Insert a new post record into PostgreSQL `posts`.
     pub async fn insert(&self, pool: &PgPool) -> Result<(), AppError> {
         let client = pool.get().await?;
+        let default_locale = self.effective_default_locale();
+        let translations = self.effective_translations();
+        let translations_json = Json(&translations);
         client
             .execute(
                 "INSERT INTO posts ( \
                     id, user_id, title, content, description, image, \
-                    categories, slug, deleted, deleted_at, created_at, updated_at, version \
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                    categories, slug, default_locale, translations, \
+                    deleted, deleted_at, created_at, updated_at, version \
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
                 &[
                     &self.id,
                     &self.user_id,
@@ -184,6 +371,8 @@ impl PostDoc {
                     &self.image,
                     &self.categories,
                     &self.slug,
+                    &default_locale,
+                    &translations_json,
                     &self.deleted,
                     &self.deleted_at,
                     &self.created_at,
@@ -290,6 +479,9 @@ impl PostDoc {
         input: &PostUpdateInput,
     ) -> Result<Option<Self>, AppError> {
         let client = pool.get().await?;
+        let default_locale =
+            normalize_post_locale(&input.default_locale).unwrap_or(DEFAULT_POST_LOCALE);
+        let translations_json = Json(&input.translations);
         let sql = format!(
             "UPDATE posts SET \
                 title = $3, \
@@ -297,6 +489,8 @@ impl PostDoc {
                 description = $5, \
                 image = $6, \
                 categories = $7, \
+                default_locale = $8, \
+                translations = $9, \
                 updated_at = NOW(), \
                 version = version + 1 \
              WHERE id = $1 AND user_id = $2 AND deleted = FALSE \
@@ -313,6 +507,8 @@ impl PostDoc {
                     &input.description,
                     &input.image,
                     &input.categories,
+                    &default_locale,
+                    &translations_json,
                 ],
             )
             .await?;
@@ -345,6 +541,8 @@ impl PostDoc {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -363,6 +561,8 @@ mod tests {
                 image: "I".into(),
                 categories: vec!["Rust".into()],
                 slug: "t".into(),
+                default_locale: DEFAULT_POST_LOCALE.into(),
+                translations: PostTranslations::new(),
                 deleted: false,
                 deleted_at: None,
                 created_at: dt,
@@ -372,13 +572,13 @@ mod tests {
             assert_eq!(
                 serde_json::to_string(&doc.to_create_json()).ok().as_deref(),
                 Some(
-                    r#"{"user_id":"550e8400-e29b-41d4-a716-446655440001","title":"T","content":"C","description":"D","image":"I","categories":["Rust"],"id":"550e8400-e29b-41d4-a716-446655440011","_id":"550e8400-e29b-41d4-a716-446655440011","deleted":false,"createdAt":"2025-12-02T16:59:26.000Z","updatedAt":"2025-12-02T16:59:26.000Z","slug":"t","post_id":"550e8400-e29b-41d4-a716-446655440011","__v":0}"#
+                    r#"{"user_id":"550e8400-e29b-41d4-a716-446655440001","title":"T","content":"C","description":"D","image":"I","categories":["Rust"],"id":"550e8400-e29b-41d4-a716-446655440011","_id":"550e8400-e29b-41d4-a716-446655440011","deleted":false,"createdAt":"2025-12-02T16:59:26.000Z","updatedAt":"2025-12-02T16:59:26.000Z","slug":"t","post_id":"550e8400-e29b-41d4-a716-446655440011","defaultLocale":"vi","availableLocales":["vi"],"translations":{"vi":{"title":"T","description":"D","content":"C"}},"__v":0}"#
                 )
             );
             assert_eq!(
                 serde_json::to_string(&doc.to_read_json()).ok().as_deref(),
                 Some(
-                    r#"{"id":"550e8400-e29b-41d4-a716-446655440011","_id":"550e8400-e29b-41d4-a716-446655440011","user_id":"550e8400-e29b-41d4-a716-446655440001","title":"T","content":"C","description":"D","image":"I","categories":["Rust"],"deleted":false,"createdAt":"2025-12-02T16:59:26.000Z","updatedAt":"2025-12-02T16:59:26.000Z","slug":"t","post_id":"550e8400-e29b-41d4-a716-446655440011","__v":0}"#
+                    r#"{"id":"550e8400-e29b-41d4-a716-446655440011","_id":"550e8400-e29b-41d4-a716-446655440011","user_id":"550e8400-e29b-41d4-a716-446655440001","title":"T","content":"C","description":"D","image":"I","categories":["Rust"],"deleted":false,"createdAt":"2025-12-02T16:59:26.000Z","updatedAt":"2025-12-02T16:59:26.000Z","slug":"t","post_id":"550e8400-e29b-41d4-a716-446655440011","defaultLocale":"vi","availableLocales":["vi"],"translations":{"vi":{"title":"T","description":"D","content":"C"}},"__v":0}"#
                 )
             );
 
@@ -392,9 +592,152 @@ mod tests {
                     .ok()
                     .as_deref(),
                 Some(
-                    r#"{"id":"550e8400-e29b-41d4-a716-446655440011","_id":"550e8400-e29b-41d4-a716-446655440011","user_id":"550e8400-e29b-41d4-a716-446655440001","title":"T","content":"C","description":"D","image":"I","categories":["Rust"],"deleted":true,"deletedAt":"2025-12-02T16:59:26.000Z","createdAt":"2025-12-02T16:59:26.000Z","updatedAt":"2025-12-02T16:59:26.000Z","slug":"t","post_id":"550e8400-e29b-41d4-a716-446655440011","__v":0}"#
+                    r#"{"id":"550e8400-e29b-41d4-a716-446655440011","_id":"550e8400-e29b-41d4-a716-446655440011","user_id":"550e8400-e29b-41d4-a716-446655440001","title":"T","content":"C","description":"D","image":"I","categories":["Rust"],"deleted":true,"deletedAt":"2025-12-02T16:59:26.000Z","createdAt":"2025-12-02T16:59:26.000Z","updatedAt":"2025-12-02T16:59:26.000Z","slug":"t","post_id":"550e8400-e29b-41d4-a716-446655440011","defaultLocale":"vi","availableLocales":["vi"],"translations":{"vi":{"title":"T","description":"D","content":"C"}},"__v":0}"#
                 )
             );
         }
+    }
+
+    #[test]
+    fn list_json_omits_translation_content_while_read_json_includes_it() {
+        let dt = DateTime::from_timestamp_millis(1_764_694_766_000).unwrap_or(DateTime::UNIX_EPOCH);
+        let mut translations = PostTranslations::new();
+        translations.insert(
+            "ja".to_string(),
+            PostTranslation {
+                title: "Rust入門".into(),
+                description: "初心者向けガイド".into(),
+                content: "<p>日本語の本文</p>".into(),
+            },
+        );
+        translations.insert(
+            "en".to_string(),
+            PostTranslation {
+                title: "Rust Intro".into(),
+                description: "Beginner guide".into(),
+                content: "<p>English body</p>".into(),
+            },
+        );
+        translations.insert(
+            "vi".to_string(),
+            PostTranslation {
+                title: "Nhập môn Rust".into(),
+                description: "Hướng dẫn cơ bản".into(),
+                content: "<p>Nội dung tiếng Việt</p>".into(),
+            },
+        );
+
+        let doc = PostDoc {
+            id: Uuid::from_u128(0x1111),
+            user_id: Some(Uuid::from_u128(0x2222)),
+            title: "Nhập môn Rust".into(),
+            content: "<p>Nội dung tiếng Việt</p>".into(),
+            description: "Hướng dẫn cơ bản".into(),
+            image: "https://example.com/rust.png".into(),
+            categories: vec!["Rust".into()],
+            slug: "nhap-mon-rust".into(),
+            default_locale: "vi".into(),
+            translations,
+            deleted: false,
+            deleted_at: None,
+            created_at: dt,
+            updated_at: dt,
+            version: 1,
+        };
+
+        assert_eq!(doc.available_locales(), vec!["vi", "en", "ja"]);
+
+        let read_val = doc.to_read_json();
+        assert_eq!(read_val.get("defaultLocale"), Some(&json!("vi")));
+        assert_eq!(
+            read_val.get("availableLocales"),
+            Some(&json!(["vi", "en", "ja"]))
+        );
+        assert_eq!(
+            read_val.pointer("/translations/en/content"),
+            Some(&json!("<p>English body</p>"))
+        );
+        assert_eq!(
+            read_val.pointer("/translations/ja/content"),
+            Some(&json!("<p>日本語の本文</p>"))
+        );
+
+        let list_val = doc.to_list_json();
+        assert_eq!(list_val.get("defaultLocale"), Some(&json!("vi")));
+        assert_eq!(
+            list_val.get("availableLocales"),
+            Some(&json!(["vi", "en", "ja"]))
+        );
+        assert_eq!(
+            list_val.pointer("/translations/en"),
+            Some(&json!({
+                "title": "Rust Intro",
+                "description": "Beginner guide"
+            }))
+        );
+        assert_eq!(
+            list_val.pointer("/translations/ja"),
+            Some(&json!({
+                "title": "Rust入門",
+                "description": "初心者向けガイド"
+            }))
+        );
+        assert!(list_val.pointer("/translations/vi/content").is_none());
+        assert!(list_val.pointer("/translations/en/content").is_none());
+        assert!(list_val.pointer("/translations/ja/content").is_none());
+    }
+
+    #[test]
+    fn decode_translations_and_legacy_synthesis_handle_malformed_or_empty_jsonb() {
+        // Empty, non-object, unknown locales, and malformed entries never panic.
+        assert!(decode_translations_json(&json!({})).is_empty());
+        assert!(decode_translations_json(&json!(null)).is_empty());
+        assert!(decode_translations_json(&json!(["unexpected"])).is_empty());
+
+        let decoded = decode_translations_json(&json!({
+            "EN": { "title": "English", "description": "Summary", "content": "<p>Body</p>" },
+            "fr": { "title": "French", "description": "Ignored", "content": "<p>Ignored</p>" },
+            "ja": "malformed-string",
+            "vi": { "title": "", "description": "Empty", "content": "" }
+        }));
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(
+            decoded.get("en"),
+            Some(&PostTranslation {
+                title: "English".into(),
+                description: "Summary".into(),
+                content: "<p>Body</p>".into(),
+            })
+        );
+
+        // Legacy PostDoc with unknown default_locale and empty translations synthesizes `vi`.
+        let dt = DateTime::from_timestamp_millis(1_764_694_766_000).unwrap_or(DateTime::UNIX_EPOCH);
+        let legacy = PostDoc {
+            id: Uuid::from_u128(0x3333),
+            user_id: None,
+            title: "Legacy Title".into(),
+            content: "<p>Legacy Content</p>".into(),
+            description: "Legacy Desc".into(),
+            image: String::new(),
+            categories: vec![],
+            slug: "legacy-title".into(),
+            default_locale: "unknown".into(),
+            translations: PostTranslations::new(),
+            deleted: false,
+            deleted_at: None,
+            created_at: dt,
+            updated_at: dt,
+            version: 0,
+        };
+        assert_eq!(legacy.effective_default_locale(), "vi");
+        assert_eq!(legacy.available_locales(), vec!["vi"]);
+        assert_eq!(
+            legacy.effective_translations().get("vi"),
+            Some(&PostTranslation {
+                title: "Legacy Title".into(),
+                description: "Legacy Desc".into(),
+                content: "<p>Legacy Content</p>".into(),
+            })
+        );
     }
 }

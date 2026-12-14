@@ -23,8 +23,8 @@ use self::state::AppState;
 /// Express `express.json()` / `express.urlencoded()` default limit: `100kb` = `102,400` bytes.
 const JSON_BODY_LIMIT_BYTES: usize = 100 * 1024;
 
-/// Dedicated body limit for customizable multi-block CV, interview, and rich-HTML post payloads (`2 MB`).
-const RICH_CONTENT_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+/// Dedicated body limit for customizable multi-block CV, interview, and multilingual rich-HTML post payloads (`4 MB`).
+const RICH_CONTENT_BODY_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Compose all handler modules + Express middleware scoping into an Axum `Router`.
 pub fn build_app_router(state: AppState) -> Router {

@@ -66,7 +66,7 @@ async fn fetch_user_posts(
     Ok(posts
         .iter()
         .map(|post| {
-            let mut val = post.to_read_json();
+            let mut val = post.to_list_json();
             if let Value::Object(ref mut map) = val {
                 map.insert("isOwner".to_string(), Value::Bool(is_owner));
                 map.insert("canEdit".to_string(), Value::Bool(is_owner));

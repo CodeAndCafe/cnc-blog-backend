@@ -43,12 +43,17 @@ CREATE TABLE IF NOT EXISTS posts (
     image TEXT NOT NULL,
     categories TEXT[] NOT NULL DEFAULT '{}',
     slug TEXT NOT NULL,
+    default_locale TEXT NOT NULL DEFAULT 'vi',
+    translations JSONB NOT NULL DEFAULT '{}'::jsonb,
     deleted BOOLEAN NOT NULL DEFAULT FALSE,
     deleted_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     version INTEGER NOT NULL DEFAULT 0
 );
+
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS default_locale TEXT NOT NULL DEFAULT 'vi';
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS translations JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 CREATE INDEX IF NOT EXISTS idx_posts_active_created ON posts (created_at DESC, id DESC) WHERE deleted = FALSE;
 CREATE INDEX IF NOT EXISTS idx_posts_slug_active ON posts (slug) WHERE deleted = FALSE;
