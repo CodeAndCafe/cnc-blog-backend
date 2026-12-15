@@ -40,7 +40,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/posts", get(list_posts).post(create_post))
         .route(
             "/api/posts/{slug}",
-            get(post_detail).put(update_post).patch(update_post),
+            get(post_detail)
+                .put(update_post)
+                .patch(update_post)
+                .delete(delete_post),
         )
         .route("/api/me/posts", get(list_my_posts))
         .route("/api/categories/{slug}", get(list_categories))
@@ -70,6 +73,15 @@ struct CreatePostResponse {
 struct UpdatePostResponse {
     message: &'static str,
     post: Value,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeletePostResponse {
+    message: &'static str,
+    deleted: bool,
+    post_id: Uuid,
+    slug: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1096,6 +1108,46 @@ async fn update_post(
     ))
 }
 
+/// `DELETE /api/Posts/:slug` (authenticated owner only): soft-delete an active post by UUID or slug.
+async fn delete_post(
+    State(state): State<AppState>,
+    AuthUser(auth_user): AuthUser,
+    Path(post_ref): Path<String>,
+) -> Result<Response, AppError> {
+    let Some(existing) = PostDoc::find_active_by_id_or_slug(&state.db, &post_ref).await? else {
+        return Err(AppError::StatusMessage(
+            StatusCode::NOT_FOUND,
+            "Post not found!".to_string(),
+        ));
+    };
+
+    if existing.user_id != Some(auth_user.id) {
+        return Err(AppError::StatusMessage(
+            StatusCode::FORBIDDEN,
+            "You can only delete your own posts".to_string(),
+        ));
+    }
+
+    let Some(deleted) =
+        PostDoc::soft_delete_by_id_and_user(&state.db, existing.id, auth_user.id).await?
+    else {
+        return Err(AppError::StatusMessage(
+            StatusCode::NOT_FOUND,
+            "Post not found!".to_string(),
+        ));
+    };
+
+    Ok(express_json(
+        StatusCode::OK,
+        &DeletePostResponse {
+            message: "Post deleted successfully",
+            deleted: true,
+            post_id: deleted.id,
+            slug: deleted.slug,
+        },
+    ))
+}
+
 /// `POST /api/Posts` (`PostsController.js:51-75`).
 async fn create_post(
     State(state): State<AppState>,
@@ -2044,6 +2096,7 @@ mod tests {
         for (method, path) in [
             (Method::PUT, "/api/Posts/some-old-post"),
             (Method::PATCH, "/api/Posts/some-old-post"),
+            (Method::DELETE, "/api/Posts/some-old-post"),
             (Method::GET, "/api/Me/Posts"),
         ] {
             if let Ok(req) = Request::builder()
@@ -2062,5 +2115,145 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn delete_post_response_serializes_exact_camel_case_json() {
+        let post_id = Uuid::from_u128(0x550e_8400_e29b_41d4_a716_4466_5544_00ab);
+        let resp = DeletePostResponse {
+            message: "Post deleted successfully",
+            deleted: true,
+            post_id,
+            slug: "rust-axum-guide".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_string(&resp).ok().as_deref(),
+            Some(
+                r#"{"message":"Post deleted successfully","deleted":true,"postId":"550e8400-e29b-41d4-a716-4466554400ab","slug":"rust-axum-guide"}"#
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_post_route_is_registered_case_insensitive_and_requires_jwt() {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        use crate::units::util::config::AppConfig;
+        use crate::units::util::db::create_lazy_pool;
+        use crate::units::util::middleware::routing::{ExpressApp, express_not_found_handler};
+        use crate::units::util::realtime::RealtimeHub;
+        use crate::units::util::state::{build_oidc_http_client, derive_cookie_key};
+
+        let database_url =
+            "postgres://cnc_blog:cnc_blog_pw@127.0.0.1:54329/cnc_blog_unit_test".to_string();
+        let db = match create_lazy_pool(&database_url) {
+            Ok(pool) => pool,
+            Err(err) => panic!("failed to create lazy pool: {err}"),
+        };
+        let http_client = match build_oidc_http_client() {
+            Ok(client) => client,
+            Err(err) => panic!("failed to build OIDC HTTP client: {err}"),
+        };
+        let config = Arc::new(AppConfig {
+            port: 3001,
+            host_name: "127.0.0.1".to_string(),
+            database_url,
+            access_token_secret: "post-delete-test-secret".to_string(),
+            session_secret: "post-delete-session".to_string(),
+            is_production: false,
+            cors_origin: "http://localhost:3000".to_string(),
+            backend_url: None,
+            app_url: "http://localhost:3000".to_string(),
+            images_dir: PathBuf::from("src/images"),
+            rauthy: None,
+        });
+        let state = AppState {
+            cookie_key: derive_cookie_key(&config.session_secret),
+            config,
+            db,
+            http_client,
+            start_time: Instant::now(),
+            images_dir: PathBuf::from("src/images"),
+            realtime: RealtimeHub::new(),
+        };
+
+        // Direct Axum router check (without Express fallback): unregistered method would return 405.
+        let direct_router = routes().with_state(state.clone());
+        let direct_req = match Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/posts/my-article-slug")
+            .body(Body::empty())
+        {
+            Ok(req) => req,
+            Err(err) => panic!("failed to build direct DELETE request: {err}"),
+        };
+        let direct_res = match direct_router.oneshot(direct_req).await {
+            Ok(res) => res,
+            Err(err) => panic!("direct router oneshot failed: {err}"),
+        };
+        assert_eq!(
+            direct_res.status(),
+            StatusCode::UNAUTHORIZED,
+            "expected 401 (not 405 Method Not Allowed) on DELETE /api/posts/{{slug}}"
+        );
+
+        // Full ExpressApp wrapper check: case-insensitive path + trailing slash + CORS preflight.
+        let app = ExpressApp::new(
+            routes()
+                .method_not_allowed_fallback(express_not_found_handler)
+                .fallback(express_not_found_handler)
+                .with_state(state),
+            "http://localhost:3000".to_string(),
+        );
+
+        for uri in [
+            "/api/posts/My-Article-Slug",
+            "/api/Posts/My-Article-Slug",
+            "/api/POSTS/My-Article-Slug/",
+        ] {
+            let req = match Request::builder()
+                .method(Method::DELETE)
+                .uri(uri)
+                .body(Body::empty())
+            {
+                Ok(r) => r,
+                Err(err) => panic!("failed to build Express DELETE request for {uri}: {err}"),
+            };
+            let res = app.call(req).await;
+            assert_eq!(
+                res.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 on unauthenticated DELETE {uri}"
+            );
+        }
+
+        let preflight = match Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/api/Posts/My-Article-Slug")
+            .header(header::ORIGIN, "http://localhost:3000")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "DELETE")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
+            .body(Body::empty())
+        {
+            Ok(r) => r,
+            Err(err) => panic!("failed to build OPTIONS preflight request: {err}"),
+        };
+        let preflight_res = app.call(preflight).await;
+        assert_eq!(preflight_res.status(), StatusCode::NO_CONTENT);
+        let allow_methods = preflight_res
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            allow_methods.split(',').any(|m| m.trim() == "DELETE"),
+            "expected DELETE in Access-Control-Allow-Methods, got {allow_methods:?}"
+        );
     }
 }

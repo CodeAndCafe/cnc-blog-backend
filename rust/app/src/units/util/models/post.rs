@@ -515,6 +515,27 @@ impl PostDoc {
         Ok(row.as_ref().map(Self::from_row))
     }
 
+    /// Soft-delete an active post owned by `user_id`.
+    /// Returns the updated (deleted) `PostDoc`, or `None` if not found / not owned / already deleted.
+    pub async fn soft_delete_by_id_and_user(
+        pool: &PgPool,
+        id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<Self>, AppError> {
+        let client = pool.get().await?;
+        let sql = format!(
+            "UPDATE posts SET \
+                deleted = TRUE, \
+                deleted_at = NOW(), \
+                updated_at = NOW(), \
+                version = version + 1 \
+             WHERE id = $1 AND user_id = $2 AND deleted = FALSE \
+             RETURNING {POST_SELECT_COLUMNS}"
+        );
+        let row = client.query_opt(&sql, &[&id, &user_id]).await?;
+        Ok(row.as_ref().map(Self::from_row))
+    }
+
     /// Return distinct categories from all posts that have at least one category matching `pattern`
     /// case-insensitively (matching Mongoose `Post.distinct("categories", { categories: { $regex, $options: "i" } })`).
     pub async fn distinct_matching_categories(
