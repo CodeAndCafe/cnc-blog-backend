@@ -262,7 +262,7 @@ fn prepare_forward_targets(
     Ok((explicit_conv_ids, dm_recipient_ids))
 }
 
-async fn resolve_chat_user_client(
+pub(crate) async fn resolve_chat_user_client(
     client: &impl GenericClient,
     user_id: Uuid,
 ) -> Result<ChatUserDirectoryJson, AppError> {
@@ -283,7 +283,7 @@ async fn resolve_chat_user(
     resolve_chat_user_client(&client, user_id).await
 }
 
-async fn require_conversation_member_client(
+pub(crate) async fn require_conversation_member_client(
     client: &impl GenericClient,
     conv_id: Uuid,
     user_id: Uuid,
@@ -375,7 +375,7 @@ async fn load_conversation_view_for_viewer(
 
 /// Broadcast a viewer-tailored SSE event (`kind`) to every member of `conv` and return the
 /// caller's tailored `ChatConversationViewJson`, reusing an already checked-out DB client.
-async fn broadcast_and_load_conversation_with_client(
+pub(crate) async fn broadcast_and_load_conversation_with_client(
     state: &AppState,
     client: &impl GenericClient,
     conv: &ChatConversationDoc,
@@ -413,6 +413,7 @@ async fn broadcast_and_load_conversation_with_client(
             conversation_id: Some(conv_id),
             reader_user_id: None,
             last_read_at: None,
+            call: None,
         });
     }
 
@@ -1020,6 +1021,7 @@ async fn mark_conversation_read(
         conversation_id: Some(conv_id),
         reader_user_id: Some(auth_user.id),
         last_read_at: Some(last_read_iso),
+        call: None,
     });
 
     Ok(express_json(
@@ -1309,6 +1311,7 @@ mod tests {
                 conversation_id: None,
                 reader_user_id: None,
                 last_read_at: None,
+                call: None,
             });
         }
         let resync = tokio::time::timeout(Duration::from_secs(2), body_stream.next())

@@ -2160,6 +2160,7 @@ mod tests {
             app_url: "http://localhost:3000".to_string(),
             images_dir: PathBuf::from("src/images"),
             rauthy: None,
+            livekit: None,
         });
         let state = AppState {
             cookie_key: derive_cookie_key(&config.session_secret),
@@ -2255,6 +2256,7 @@ mod tests {
             app_url: "http://localhost:3000".to_string(),
             images_dir: PathBuf::from("src/images"),
             rauthy: None,
+            livekit: None,
         });
         let state = AppState {
             cookie_key: derive_cookie_key(&config.session_secret),

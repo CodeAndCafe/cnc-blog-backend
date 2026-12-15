@@ -6,6 +6,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod handlers;
+pub mod livekit;
 pub mod middleware;
 pub mod models;
 pub mod realtime;
@@ -27,6 +28,9 @@ const JSON_BODY_LIMIT_BYTES: usize = 100 * 1024;
 /// Dedicated body limit for customizable multi-block CV, interview, and multilingual rich-HTML post payloads (`4 MB`).
 const RICH_CONTENT_BODY_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 
+/// Dedicated raw-body limit for LiveKit webhook deliveries (`256 KB`).
+const LIVEKIT_WEBHOOK_BODY_LIMIT_BYTES: usize = 256 * 1024;
+
 /// Compose all handler modules + Express middleware scoping into an Axum `Router`.
 pub fn build_app_router(state: AppState) -> Router {
     let json_api_routes = Router::new()
@@ -35,6 +39,7 @@ pub fn build_app_router(state: AppState) -> Router {
         .merge(handlers::comments::json_routes())
         .merge(handlers::notifications::json_routes())
         .merge(handlers::chat::json_routes())
+        .merge(handlers::calls::json_routes())
         .merge(handlers::system_upload::json_routes())
         .layer(CompressionLayer::new())
         .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES))
@@ -66,11 +71,15 @@ pub fn build_app_router(state: AppState) -> Router {
 
     let upload_routes = handlers::system_upload::upload_routes().layer(DefaultBodyLimit::disable());
 
+    let webhook_routes = handlers::calls::webhook_routes()
+        .layer(DefaultBodyLimit::max(LIVEKIT_WEBHOOK_BODY_LIMIT_BYTES));
+
     let logged_router = Router::new()
         .merge(json_api_routes)
         .merge(sse_routes)
         .merge(rich_content_routes)
         .merge(upload_routes)
+        .merge(webhook_routes)
         .layer(axum::middleware::from_fn(morgan_combined_middleware));
 
     let static_images = handlers::system_upload::static_images_router(&state);
@@ -88,6 +97,7 @@ pub async fn init_express_app() -> Result<(ExpressApp, realtime::RealtimeHub), S
     let app_state = state::build_state().await?;
     let realtime = app_state.realtime.clone();
     let cors_origin = app_state.config.cors_origin.clone();
+    let _reaper = handlers::calls::spawn_call_reaper(app_state.clone());
     let router = build_app_router(app_state);
     Ok((ExpressApp::new(router, cors_origin), realtime))
 }
@@ -245,6 +255,7 @@ mod live_pg_tests {
             app_url: "http://localhost:3000".to_string(),
             images_dir: images_dir.clone(),
             rauthy: None,
+            livekit: None,
         };
 
         let state = match state::build_state_with_config(cfg).await {
@@ -1776,6 +1787,7 @@ mod live_pg_tests {
             app_url: "http://localhost:3000".to_string(),
             images_dir: images_dir.clone(),
             rauthy: None,
+            livekit: None,
         };
 
         let state = match state::build_state_with_config(cfg).await {

@@ -295,6 +295,7 @@ mod tests {
             app_url: "http://localhost:3000".to_string(),
             images_dir: PathBuf::from("src/images"),
             rauthy: None,
+            livekit: None,
         };
         let db = create_lazy_pool(&cfg.database_url).ok()?;
         let http_client = build_oidc_http_client().ok()?;

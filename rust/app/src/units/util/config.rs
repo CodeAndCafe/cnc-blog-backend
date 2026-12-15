@@ -41,6 +41,38 @@ impl fmt::Debug for RauthyConfig {
     }
 }
 
+/// LiveKit SFU video/audio calling configuration.
+#[derive(Clone)]
+pub struct LiveKitConfig {
+    /// WebSocket server URL without trailing `/` (`ws://...` or `wss://...`).
+    pub url: String,
+    pub api_key: String,
+    pub api_secret: String,
+}
+
+impl fmt::Debug for LiveKitConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveKitConfig")
+            .field("url", &self.url)
+            .field("api_key", &self.api_key)
+            .field("api_secret", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Normalize and validate a LiveKit WebSocket URL (`ws://` or `wss://` with host, no trailing `/`).
+pub fn normalize_livekit_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_matches(is_js_whitespace).trim_end_matches('/');
+    if !(trimmed.starts_with("ws://") || trimmed.starts_with("wss://")) {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "ws" | "wss") || !parsed.has_host() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 /// Runtime application configuration loaded from process env + non-overriding `.env`.
 #[derive(Clone)]
 pub struct AppConfig {
@@ -55,6 +87,7 @@ pub struct AppConfig {
     pub app_url: String,
     pub images_dir: PathBuf,
     pub rauthy: Option<RauthyConfig>,
+    pub livekit: Option<LiveKitConfig>,
 }
 
 impl fmt::Debug for AppConfig {
@@ -71,6 +104,7 @@ impl fmt::Debug for AppConfig {
             .field("app_url", &self.app_url)
             .field("images_dir", &self.images_dir)
             .field("rauthy", &self.rauthy)
+            .field("livekit", &self.livekit)
             .finish()
     }
 }
@@ -125,6 +159,25 @@ impl AppConfig {
             _ => None,
         };
 
+        let livekit = match (
+            env_non_empty("LIVEKIT_URL").and_then(|raw| normalize_livekit_url(&raw)),
+            env_non_empty("LIVEKIT_API_KEY").and_then(|v| {
+                let t = v.trim_matches(is_js_whitespace);
+                (!t.is_empty()).then(|| t.to_string())
+            }),
+            env_non_empty("LIVEKIT_API_SECRET").and_then(|v| {
+                let t = v.trim_matches(is_js_whitespace);
+                (!t.is_empty()).then(|| t.to_string())
+            }),
+        ) {
+            (Some(url), Some(api_key), Some(api_secret)) => Some(LiveKitConfig {
+                url,
+                api_key,
+                api_secret,
+            }),
+            _ => None,
+        };
+
         Self {
             port,
             host_name,
@@ -137,6 +190,7 @@ impl AppConfig {
             app_url,
             images_dir,
             rauthy,
+            livekit,
         }
     }
 
@@ -204,11 +258,32 @@ impl AppConfig {
             }
         }
 
+        let has_any_livekit = lookup("LIVEKIT_URL").is_some()
+            || lookup("LIVEKIT_API_KEY").is_some()
+            || lookup("LIVEKIT_API_SECRET").is_some();
+        if has_any_livekit {
+            for key in ["LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"] {
+                let present = lookup(key)
+                    .is_some_and(|v| !v.trim_matches(is_js_whitespace).is_empty());
+                if !present {
+                    missing.push(key);
+                }
+            }
+        }
+
         if !missing.is_empty() {
             return Err(format!(
                 "NODE_ENV=production requires explicit environment variables (no hidden defaults): {}",
                 missing.join(", ")
             ));
+        }
+
+        if let Some(raw_livekit_url) = lookup("LIVEKIT_URL")
+            && normalize_livekit_url(&raw_livekit_url).is_none()
+        {
+            return Err(
+                "LIVEKIT_URL must be a valid ws:// or wss:// WebSocket URL with a host".to_string(),
+            );
         }
 
         Ok(())
@@ -308,6 +383,11 @@ mod tests {
                 client_secret: "oidc-client-super-secret".to_string(),
                 callback_url: Some("https://api.example.com/auth/rauthy/callback".to_string()),
             }),
+            livekit: Some(LiveKitConfig {
+                url: "wss://livekit.example.com".to_string(),
+                api_key: "APILIVEKITKEY".to_string(),
+                api_secret: "livekit-super-secret-value".to_string(),
+            }),
         };
 
         let formatted = format!("{cfg:?}");
@@ -316,6 +396,83 @@ mod tests {
         assert!(!formatted.contains("jwt-top-secret-value"));
         assert!(!formatted.contains("session-top-secret-value"));
         assert!(!formatted.contains("oidc-client-super-secret"));
+        assert!(!formatted.contains("livekit-super-secret-value"));
         assert!(formatted.contains("cnc-blog"));
+        assert!(formatted.contains("wss://livekit.example.com"));
+        assert!(formatted.contains("APILIVEKITKEY"));
+    }
+
+    #[test]
+    fn production_validation_enforces_complete_livekit_and_ws_scheme() {
+        let base = HashMap::from([
+            ("NODE_ENV", "production"),
+            ("PORT", "3001"),
+            ("HOST_NAME", "0.0.0.0"),
+            ("DATABASE_URL", "postgres://postgres:pw@db:5432/postgres"),
+            ("ACCESS_TOKEN_SECRET", "prod-jwt-secret"),
+            ("SESSION_SECRET", "prod-session-secret"),
+            ("CORS_ORIGIN", "https://codeandcafe.com"),
+            ("APP_URL", "https://codeandcafe.com"),
+            ("BACKEND_URL", "https://api.codeandcafe.com"),
+            ("IMAGES_DIR", "/app/data/images"),
+        ]);
+
+        // Omitting all LiveKit vars is allowed in production.
+        assert!(
+            AppConfig::validate_production_lookup(|k| base.get(k).map(|v| (*v).to_string()))
+                .is_ok()
+        );
+
+        // Partial LiveKit config must be rejected.
+        let mut partial = base.clone();
+        partial.insert("LIVEKIT_URL", "wss://livekit.codeandcafe.com/");
+        let partial_err =
+            AppConfig::validate_production_lookup(|k| partial.get(k).map(|v| (*v).to_string()))
+                .err()
+                .unwrap_or_default();
+        assert!(partial_err.contains("LIVEKIT_API_KEY"));
+        assert!(partial_err.contains("LIVEKIT_API_SECRET"));
+
+        // Non-WebSocket scheme must be rejected.
+        let mut bad_scheme = base.clone();
+        bad_scheme.insert("LIVEKIT_URL", "https://livekit.codeandcafe.com");
+        bad_scheme.insert("LIVEKIT_API_KEY", "APIKey123");
+        bad_scheme.insert("LIVEKIT_API_SECRET", "APISecret456");
+        let scheme_err =
+            AppConfig::validate_production_lookup(|k| bad_scheme.get(k).map(|v| (*v).to_string()))
+                .err()
+                .unwrap_or_default();
+        assert!(scheme_err.contains("ws://") || scheme_err.contains("wss://"));
+
+        // Complete config with ws:// or wss:// passes.
+        for valid_url in [
+            "ws://127.0.0.1:7880/",
+            "wss://livekit.codeandcafe.com",
+            "wss://livekit.codeandcafe.com/",
+        ] {
+            let mut complete = base.clone();
+            complete.insert("LIVEKIT_URL", valid_url);
+            complete.insert("LIVEKIT_API_KEY", "APIKey123");
+            complete.insert("LIVEKIT_API_SECRET", "APISecret456");
+            assert!(
+                AppConfig::validate_production_lookup(|k| complete
+                    .get(k)
+                    .map(|v| (*v).to_string()))
+                .is_ok(),
+                "expected {valid_url} to be accepted"
+            );
+        }
+
+        // URL normalization trims whitespace and trailing slashes.
+        assert_eq!(
+            normalize_livekit_url("  wss://livekit.codeandcafe.com///  ").as_deref(),
+            Some("wss://livekit.codeandcafe.com")
+        );
+        assert_eq!(
+            normalize_livekit_url("ws://localhost:7880/").as_deref(),
+            Some("ws://localhost:7880")
+        );
+        assert!(normalize_livekit_url("https://livekit.codeandcafe.com").is_none());
+        assert!(normalize_livekit_url("ws://").is_none());
     }
 }

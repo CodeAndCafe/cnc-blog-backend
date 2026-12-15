@@ -121,6 +121,7 @@ mod tests {
             app_url: "http://localhost:3000".to_string(),
             images_dir: std::env::temp_dir().join("cnc_blog_test_failfast_images"),
             rauthy: None,
+            livekit: None,
         };
         let err = build_state_with_config(cfg).await.err();
         assert!(

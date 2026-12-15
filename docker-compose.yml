@@ -24,6 +24,9 @@ services:
       RAUTHY_CLIENT_ID: "${RAUTHY_CLIENT_ID:-}"
       RAUTHY_CLIENT_SECRET: "${RAUTHY_CLIENT_SECRET:-}"
       RAUTHY_CALLBACK_URL: "${RAUTHY_CALLBACK_URL:-}"
+      LIVEKIT_URL: "${LIVEKIT_URL:-}"
+      LIVEKIT_API_KEY: "${LIVEKIT_API_KEY:-}"
+      LIVEKIT_API_SECRET: "${LIVEKIT_API_SECRET:-}"
     expose:
       - "${PORT:?PORT is required}"
     volumes:

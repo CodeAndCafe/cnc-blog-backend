@@ -1,6 +1,7 @@
 //! HTTP handler modules.
 
 pub mod blogs_me;
+pub mod calls;
 pub mod chat;
 pub mod comments;
 pub mod cv;

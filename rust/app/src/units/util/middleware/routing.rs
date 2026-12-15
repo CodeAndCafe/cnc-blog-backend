@@ -84,13 +84,31 @@ pub fn normalize_express_path(path: &str) -> String {
                 }
             } else if second.eq_ignore_ascii_case("chat") {
                 segs[1].make_ascii_lowercase();
-                // Lowercase segs[2] (`users` / `conversations` / `direct` / `groups` / `stream` / `forward-post`),
-                // preserve segs[3] (`{id}`), lowercase segs[4] (`messages` / `read` / `members`).
+                // Lowercase segs[2] (`users` / `conversations` / `direct` / `groups` / `stream` / `forward-post` / `calls`),
+                // preserve segs[3] (`{id}` / `{callId}`) EXCEPT static `/api/chat/calls/config|active`,
+                // lowercase segs[4] (`messages` / `read` / `members` / `call` / `join` / `decline` / `leave` / `end`),
+                // and lowercase segs[5] when segs[4] == `call` (`start` / `active`).
                 if let Some(sub) = segs.get_mut(2) {
                     sub.make_ascii_lowercase();
                 }
+                if segs.len() == 4
+                    && segs[2] == "calls"
+                    && (segs[3].eq_ignore_ascii_case("config")
+                        || segs[3].eq_ignore_ascii_case("active"))
+                {
+                    segs[3].make_ascii_lowercase();
+                }
                 if let Some(action) = segs.get_mut(4) {
                     action.make_ascii_lowercase();
+                }
+                if segs.get(4).map(String::as_str) == Some("call")
+                    && let Some(leaf) = segs.get_mut(5)
+                {
+                    leaf.make_ascii_lowercase();
+                }
+            } else if second.eq_ignore_ascii_case("livekit") {
+                for seg in segs.iter_mut().skip(1) {
+                    seg.make_ascii_lowercase();
                 }
             } else if second.eq_ignore_ascii_case("notifications") {
                 segs[1].make_ascii_lowercase();
@@ -556,6 +574,54 @@ mod tests {
                 "/api/Chat/Conversations/550E8400-E29B-41D4-A716-446655440000/Members"
             ),
             "/api/chat/conversations/550E8400-E29B-41D4-A716-446655440000/members"
+        );
+        assert_eq!(
+            normalize_express_path("/api/Chat/Calls/Config/"),
+            "/api/chat/calls/config"
+        );
+        assert_eq!(
+            normalize_express_path("/api/Chat/Calls/Active/"),
+            "/api/chat/calls/active"
+        );
+        assert_eq!(
+            normalize_express_path(
+                "/api/Chat/Conversations/550E8400-E29B-41D4-A716-446655440000/Call/Start/"
+            ),
+            "/api/chat/conversations/550E8400-E29B-41D4-A716-446655440000/call/start"
+        );
+        assert_eq!(
+            normalize_express_path(
+                "/api/Chat/Conversations/550E8400-E29B-41D4-A716-446655440000/Call/Active"
+            ),
+            "/api/chat/conversations/550E8400-E29B-41D4-A716-446655440000/call/active"
+        );
+        assert_eq!(
+            normalize_express_path(
+                "/api/Chat/Calls/550E8400-E29B-41D4-A716-446655440000/Join/"
+            ),
+            "/api/chat/calls/550E8400-E29B-41D4-A716-446655440000/join"
+        );
+        assert_eq!(
+            normalize_express_path(
+                "/api/Chat/Calls/550E8400-E29B-41D4-A716-446655440000/Decline"
+            ),
+            "/api/chat/calls/550E8400-E29B-41D4-A716-446655440000/decline"
+        );
+        assert_eq!(
+            normalize_express_path(
+                "/api/Chat/Calls/550E8400-E29B-41D4-A716-446655440000/Leave"
+            ),
+            "/api/chat/calls/550E8400-E29B-41D4-A716-446655440000/leave"
+        );
+        assert_eq!(
+            normalize_express_path(
+                "/api/Chat/Calls/550E8400-E29B-41D4-A716-446655440000/End"
+            ),
+            "/api/chat/calls/550E8400-E29B-41D4-A716-446655440000/end"
+        );
+        assert_eq!(
+            normalize_express_path("/api/LiveKit/Webhook/"),
+            "/api/livekit/webhook"
         );
         assert_eq!(
             redact_uri_token("/api/chat/stream?token=chat.jwt.secret"),

@@ -1,6 +1,7 @@
 //! Shared PostgreSQL models, field-order-preserving JSON helpers, and UUID/slug utilities.
 
 pub mod blog;
+pub mod call;
 pub mod chat;
 pub mod comment;
 pub mod cv;

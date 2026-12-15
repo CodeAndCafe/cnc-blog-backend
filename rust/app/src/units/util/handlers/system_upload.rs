@@ -405,6 +405,7 @@ mod tests {
             app_url: "http://localhost:3000".to_string(),
             images_dir: images_dir.clone(),
             rauthy: None,
+            livekit: None,
         });
         let start_time = Instant::now()
             .checked_sub(Duration::from_millis(250))

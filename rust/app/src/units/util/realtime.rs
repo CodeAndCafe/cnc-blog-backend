@@ -5,6 +5,7 @@ use serde::Serialize;
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
+use super::models::call::ChatCallViewJson;
 use super::models::chat::{ChatConversationViewJson, ChatMessageViewJson};
 use super::models::comment::CommentViewJson;
 use super::models::notification::NotificationViewJson;
@@ -67,6 +68,8 @@ pub struct ChatStreamEvent {
     pub reader_user_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_read_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call: Option<ChatCallViewJson>,
 }
 
 /// Shared fan-out pub/sub hub injected into `AppState`.
@@ -104,9 +107,9 @@ impl RealtimeHub {
         self.shutdown_tx.subscribe()
     }
 
-    /// Signal all active SSE streams to terminate promptly during graceful server shutdown.
+    /// Signal all active SSE streams and background tasks to terminate promptly during graceful server shutdown.
     pub fn trigger_shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown_tx.send_replace(true);
     }
 
     /// Check whether graceful shutdown has already been triggered.
@@ -213,6 +216,7 @@ mod tests {
             conversation_id: Some(conv_id),
             reader_user_id: Some(actor_id),
             last_read_at: Some("2026-12-04T08:00:00.000Z".to_string()),
+            call: None,
         });
 
         let received_chat = chat_rx.try_recv().ok();
@@ -227,6 +231,7 @@ mod tests {
             assert!(val.get("recipientUserId").is_none());
             assert!(val.get("conversation").is_none());
             assert!(val.get("message").is_none());
+            assert!(val.get("call").is_none());
         }
     }
 
@@ -255,6 +260,7 @@ mod tests {
                 conversation_id: None,
                 reader_user_id: None,
                 last_read_at: None,
+                call: None,
             });
         }
         assert!(matches!(
@@ -263,5 +269,73 @@ mod tests {
         ));
         assert_eq!(SSE_RESYNC_EVENT, "resync");
         assert_eq!(SSE_RESYNC_DATA, r#"{"resync":true}"#);
+    }
+
+    #[test]
+    fn realtime_hub_serializes_call_stream_event_with_camel_case_call_payload() {
+        use super::super::models::call::ChatCallParticipantViewJson;
+        use super::super::models::chat::ChatUserDirectoryJson;
+
+        let hub = RealtimeHub::new();
+        let mut chat_rx = hub.subscribe_chat();
+        let recipient_id = Uuid::from_u128(2);
+        let conv_id = Uuid::from_u128(10);
+        let call_id = Uuid::from_u128(99);
+        let init_id = Uuid::from_u128(1);
+
+        let call_view = ChatCallViewJson {
+            id: call_id,
+            conversation_id: conv_id,
+            conversation_kind: "direct".to_string(),
+            conversation_title: "Hiếu Lương Minh".to_string(),
+            room_name: format!("cnc-call-{call_id}"),
+            call_type: "video".to_string(),
+            status: "ringing".to_string(),
+            initiator: ChatUserDirectoryJson {
+                id: init_id,
+                username: "hieulm".to_string(),
+                full_name: "Hiếu Lương Minh".to_string(),
+                avatar_url: String::new(),
+            },
+            participants: vec![ChatCallParticipantViewJson {
+                user_id: init_id,
+                username: "hieulm".to_string(),
+                full_name: "Hiếu Lương Minh".to_string(),
+                avatar_url: String::new(),
+                state: "joined".to_string(),
+                joined_at: Some("2026-12-15T10:00:00.000Z".to_string()),
+                left_at: None,
+            }],
+            active_participant_count: 1,
+            started_at: "2026-12-15T10:00:00.000Z".to_string(),
+            answered_at: None,
+            ended_at: None,
+            end_reason: None,
+        };
+
+        hub.publish_chat(ChatStreamEvent {
+            recipient_user_id: recipient_id,
+            kind: "call_started",
+            total_unread: 4,
+            conversation: None,
+            message: None,
+            conversation_id: Some(conv_id),
+            reader_user_id: None,
+            last_read_at: None,
+            call: Some(call_view),
+        });
+
+        let ev = chat_rx.try_recv().expect("received call_started event");
+        let val = serde_json::to_value(&ev).expect("serialize event");
+        assert_eq!(val["kind"], "call_started");
+        assert_eq!(val["totalUnread"], 4);
+        assert_eq!(val["conversationId"], conv_id.to_string());
+        assert_eq!(val["call"]["id"], call_id.to_string());
+        assert_eq!(val["call"]["callType"], "video");
+        assert_eq!(val["call"]["status"], "ringing");
+        assert_eq!(val["call"]["activeParticipantCount"], 1);
+        assert!(val.get("recipientUserId").is_none());
+        assert!(val.get("conversation").is_none());
+        assert!(val.get("message").is_none());
     }
 }

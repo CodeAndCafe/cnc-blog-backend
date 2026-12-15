@@ -220,6 +220,45 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 
 CREATE INDEX IF NOT EXISTS idx_chat_messages_conversation_created ON chat_messages (conversation_id, created_at ASC, id ASC);
 
+CREATE TABLE IF NOT EXISTS chat_calls (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    conversation_id UUID NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+    room_name TEXT NOT NULL UNIQUE,
+    call_type TEXT NOT NULL CHECK (call_type IN ('audio', 'video')),
+    status TEXT NOT NULL CHECK (status IN ('ringing', 'active', 'ended', 'missed', 'declined')),
+    initiator_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    answered_at TIMESTAMPTZ,
+    ended_at TIMESTAMPTZ,
+    end_reason TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_calls_one_live_per_conversation
+    ON chat_calls (conversation_id)
+    WHERE status IN ('ringing', 'active');
+
+CREATE INDEX IF NOT EXISTS idx_chat_calls_conversation_created
+    ON chat_calls (conversation_id, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_chat_calls_status_started
+    ON chat_calls (status, started_at DESC)
+    WHERE status IN ('ringing', 'active');
+
+CREATE TABLE IF NOT EXISTS chat_call_participants (
+    call_id UUID NOT NULL REFERENCES chat_calls(id) ON DELETE CASCADE,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    state TEXT NOT NULL CHECK (state IN ('invited', 'joined', 'left', 'declined', 'missed')),
+    joined_at TIMESTAMPTZ,
+    left_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (call_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_call_participants_user_state
+    ON chat_call_participants (user_id, state);
+
 DO $$
 DECLARE
     v_hieulm_id UUID;
@@ -343,6 +382,7 @@ mod tests {
             app_url: "http://localhost:3000".to_string(),
             images_dir: PathBuf::from("src/images"),
             rauthy: None,
+            livekit: None,
         }
     }
 

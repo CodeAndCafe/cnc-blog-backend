@@ -976,6 +976,7 @@ mod tests {
             app_url: "http://localhost:3000".to_string(),
             images_dir: PathBuf::from("src/images"),
             rauthy,
+            livekit: None,
         });
         Some(AppState {
             config,
