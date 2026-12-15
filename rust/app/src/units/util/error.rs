@@ -105,14 +105,17 @@ impl IntoResponse for AppError {
                 },
             ),
             Self::AuthError(status, error) => express_json(status, &AuthErrorBody { error }),
-            Self::Internal(message) => express_json(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &FallbackErrorBody {
-                    title: "Not Found",
-                    message,
-                    stack: None,
-                },
-            ),
+            Self::Internal(message) => {
+                tracing::error!(error = %message, "Internal server error");
+                express_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &FallbackErrorBody {
+                        title: "Not Found",
+                        message,
+                        stack: None,
+                    },
+                )
+            }
             Self::BadRequest(message) => express_json(
                 StatusCode::BAD_REQUEST,
                 &StatusMessageError {
@@ -147,6 +150,7 @@ pub fn express_json<T: Serialize>(status: StatusCode, payload: &T) -> Response {
     match serde_json::to_vec(payload) {
         Ok(bytes) => express_json_bytes(status, bytes),
         Err(err) => {
+            tracing::error!(error = %err, "Failed to serialize JSON response");
             let fallback = format!(
                 "{{\"title\":\"Not Found\",\"message\":{}}}",
                 serde_json::to_string(&err.to_string()).unwrap_or_else(|_| "\"internal\"".into())
@@ -166,6 +170,18 @@ pub fn express_json_bytes(status: StatusCode, bytes: Vec<u8>) -> Response {
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
     headers.insert(header::ETAG, etag);
+    res
+}
+
+pub const CACHE_CONTROL_PRIVATE_NO_STORE: &str = "private, no-store";
+pub const CACHE_CONTROL_PUBLIC_SWR: &str = "public, max-age=30, stale-while-revalidate=60";
+
+/// Attach a static `Cache-Control` header value to an existing response.
+pub fn with_cache_control(mut res: Response, cache_control: &'static str) -> Response {
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control),
+    );
     res
 }
 

@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use deadpool_postgres::{Manager, Object, Pool};
+use deadpool_postgres::{
+    Manager, ManagerConfig, Object, Pool, QueueMode, RecyclingMethod, Runtime, Timeouts,
+};
 use tokio_postgres::{Config as PgConfig, NoTls};
 
 use super::config::AppConfig;
@@ -10,6 +12,12 @@ use super::config::AppConfig;
 pub type PgPool = Pool;
 
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 5;
+const KEEPALIVES_IDLE_SECS: u64 = 30;
+const KEEPALIVES_INTERVAL_SECS: u64 = 10;
+const KEEPALIVES_RETRIES: u32 = 3;
+const POOL_WAIT_TIMEOUT_SECS: u64 = 5;
+const POOL_CREATE_TIMEOUT_SECS: u64 = 5;
+const POOL_RECYCLE_TIMEOUT_SECS: u64 = 3;
 const POOL_MAX_SIZE: usize = 16;
 
 const SCHEMA_SQL: &str = r#"
@@ -256,17 +264,37 @@ WHERE user_id IS NULL
   );
 "#;
 
-/// Synchronously parse `database_url` and build a lazy `deadpool_postgres::Pool` without opening any socket.
-pub fn create_lazy_pool(database_url: &str) -> Result<PgPool, String> {
+fn build_pg_config(database_url: &str) -> Result<PgConfig, String> {
     let mut pg_cfg: PgConfig = database_url
         .parse()
         .map_err(|e| format!("invalid PostgreSQL connection URL: {e}"))?;
+    pg_cfg
+        .keepalives(true)
+        .keepalives_idle(Duration::from_secs(KEEPALIVES_IDLE_SECS))
+        .keepalives_interval(Duration::from_secs(KEEPALIVES_INTERVAL_SECS))
+        .keepalives_retries(KEEPALIVES_RETRIES);
     if pg_cfg.get_connect_timeout().is_none() {
         pg_cfg.connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS));
     }
-    let mgr = Manager::new(pg_cfg, NoTls);
+    Ok(pg_cfg)
+}
+
+/// Synchronously parse `database_url` and build a lazy `deadpool_postgres::Pool` without opening any socket.
+pub fn create_lazy_pool(database_url: &str) -> Result<PgPool, String> {
+    let pg_cfg = build_pg_config(database_url)?;
+    let mgr_cfg = ManagerConfig {
+        recycling_method: RecyclingMethod::Verified,
+    };
+    let mgr = Manager::from_config(pg_cfg, NoTls, mgr_cfg);
     Pool::builder(mgr)
         .max_size(POOL_MAX_SIZE)
+        .queue_mode(QueueMode::Lifo)
+        .timeouts(Timeouts {
+            wait: Some(Duration::from_secs(POOL_WAIT_TIMEOUT_SECS)),
+            create: Some(Duration::from_secs(POOL_CREATE_TIMEOUT_SECS)),
+            recycle: Some(Duration::from_secs(POOL_RECYCLE_TIMEOUT_SECS)),
+        })
+        .runtime(Runtime::Tokio1)
         .build()
         .map_err(|e| format!("failed to build PostgreSQL pool: {e}"))
 }
@@ -331,6 +359,26 @@ mod tests {
         );
         assert!(create_lazy_pool("not-a-valid-postgres-uri://[::1").is_err());
         assert!(create_lazy_pool("postgres://user@127.0.0.1:notaport/db").is_err());
+
+        let cfg = build_pg_config("postgres://cnc_blog:cnc_blog_pw@127.0.0.1:54329/cnc_blog")
+            .ok();
+        assert!(cfg.is_some());
+        if let Some(cfg) = cfg {
+            assert!(cfg.get_keepalives());
+            assert_eq!(
+                cfg.get_keepalives_idle(),
+                Duration::from_secs(KEEPALIVES_IDLE_SECS)
+            );
+            assert_eq!(
+                cfg.get_keepalives_interval(),
+                Some(Duration::from_secs(KEEPALIVES_INTERVAL_SECS))
+            );
+            assert_eq!(cfg.get_keepalives_retries(), Some(KEEPALIVES_RETRIES));
+            assert_eq!(
+                cfg.get_connect_timeout(),
+                Some(&Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
+            );
+        }
     }
 
     #[tokio::test]

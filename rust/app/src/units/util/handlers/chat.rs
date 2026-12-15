@@ -1,7 +1,7 @@
 //! Real-time Facebook-style 1-on-1 direct messaging, group chat, post forwarding,
 //! DM-author, unread counters, and live SSE chat stream (`/api/chat/*`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -12,13 +12,16 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use deadpool_postgres::GenericClient;
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use super::super::db::PgPool;
-use super::super::error::{AppError, AppJson, express_json};
+use super::super::error::{
+    AppError, AppJson, CACHE_CONTROL_PRIVATE_NO_STORE, express_json, with_cache_control,
+};
 use super::super::middleware::auth::{AuthUser, extract_bearer_token, verify_jwt};
 use super::super::models::chat::{
     ChatConversationDoc, ChatConversationViewJson, ChatMessageDoc, ChatMessageViewJson,
@@ -28,7 +31,7 @@ use super::super::models::chat::{
 use super::super::models::post::PostDoc;
 use super::super::models::user::{UserDoc, sanitize_image_url};
 use super::super::models::{format_js_iso, parse_uuid_id};
-use super::super::realtime::ChatStreamEvent;
+use super::super::realtime::{ChatStreamEvent, SSE_RESYNC_DATA, SSE_RESYNC_EVENT};
 use super::super::state::AppState;
 
 const DEFAULT_USERS_LIMIT: i64 = 20;
@@ -192,10 +195,12 @@ enum ChatSseState {
         user_id: Uuid,
         total_unread: u64,
         rx: broadcast::Receiver<ChatStreamEvent>,
+        shutdown_rx: watch::Receiver<bool>,
     },
     Subscribed {
         user_id: Uuid,
         rx: broadcast::Receiver<ChatStreamEvent>,
+        shutdown_rx: watch::Receiver<bool>,
     },
 }
 
@@ -257,11 +262,11 @@ fn prepare_forward_targets(
     Ok((explicit_conv_ids, dm_recipient_ids))
 }
 
-async fn resolve_chat_user(
-    pool: &PgPool,
+async fn resolve_chat_user_client(
+    client: &impl GenericClient,
     user_id: Uuid,
 ) -> Result<ChatUserDirectoryJson, AppError> {
-    let Some(user) = UserDoc::find_by_id(pool, user_id).await? else {
+    let Some(user) = UserDoc::find_by_id_client(client, user_id).await? else {
         return Err(AppError::StatusMessage(
             StatusCode::UNAUTHORIZED,
             "User account not found".to_string(),
@@ -270,18 +275,26 @@ async fn resolve_chat_user(
     Ok(ChatUserDirectoryJson::from_user(&user))
 }
 
-async fn require_conversation_member(
+async fn resolve_chat_user(
     pool: &PgPool,
+    user_id: Uuid,
+) -> Result<ChatUserDirectoryJson, AppError> {
+    let client = pool.get().await?;
+    resolve_chat_user_client(&client, user_id).await
+}
+
+async fn require_conversation_member_client(
+    client: &impl GenericClient,
     conv_id: Uuid,
     user_id: Uuid,
 ) -> Result<ChatConversationDoc, AppError> {
-    let Some(conv) = ChatConversationDoc::find_by_id(pool, conv_id).await? else {
+    let Some(conv) = ChatConversationDoc::find_by_id_client(client, conv_id).await? else {
         return Err(AppError::StatusMessage(
             StatusCode::NOT_FOUND,
             "Conversation not found".to_string(),
         ));
     };
-    if !ChatConversationDoc::is_member(pool, conv_id, user_id).await? {
+    if !ChatConversationDoc::is_member_client(client, conv_id, user_id).await? {
         return Err(AppError::StatusMessage(
             StatusCode::FORBIDDEN,
             "You are not a member of this conversation".to_string(),
@@ -290,12 +303,21 @@ async fn require_conversation_member(
     Ok(conv)
 }
 
-async fn build_shared_post_insert(
+async fn require_conversation_member(
     pool: &PgPool,
+    conv_id: Uuid,
+    user_id: Uuid,
+) -> Result<ChatConversationDoc, AppError> {
+    let client = pool.get().await?;
+    require_conversation_member_client(&client, conv_id, user_id).await
+}
+
+async fn build_shared_post_insert_client(
+    client: &impl GenericClient,
     post: &PostDoc,
 ) -> Result<SharedPostInsert, AppError> {
     let (author_username, author_full_name) = if let Some(uid) = post.user_id {
-        if let Some(author) = UserDoc::find_by_id(pool, uid).await? {
+        if let Some(author) = UserDoc::find_by_id_client(client, uid).await? {
             let full = if author.full_name.trim().is_empty() {
                 author.username.clone()
             } else {
@@ -321,41 +343,55 @@ async fn build_shared_post_insert(
     })
 }
 
+async fn build_shared_post_insert(
+    pool: &PgPool,
+    post: &PostDoc,
+) -> Result<SharedPostInsert, AppError> {
+    let client = pool.get().await?;
+    build_shared_post_insert_client(&client, post).await
+}
+
+async fn load_conversation_view_for_viewer_client(
+    client: &impl GenericClient,
+    conv: &ChatConversationDoc,
+    viewer_user_id: Uuid,
+) -> Result<ChatConversationViewJson, AppError> {
+    let members_map =
+        ChatConversationDoc::list_members_for_conversations_client(client, &[conv.id]).await?;
+    let members = members_map.get(&conv.id).map_or(&[][..], Vec::as_slice);
+    let unread_map = ChatConversationDoc::count_unread_per_member_client(client, conv.id).await?;
+    let unread = unread_map.get(&viewer_user_id).copied().unwrap_or(0);
+    Ok(conv.to_view_json(viewer_user_id, members, unread))
+}
+
 async fn load_conversation_view_for_viewer(
     pool: &PgPool,
     conv: &ChatConversationDoc,
     viewer_user_id: Uuid,
 ) -> Result<ChatConversationViewJson, AppError> {
-    let members_map = ChatConversationDoc::list_members_for_conversations(pool, &[conv.id]).await?;
-    let members = members_map.get(&conv.id).map_or(&[][..], Vec::as_slice);
-    let unread_map = ChatConversationDoc::count_unread_per_member(pool, conv.id).await?;
-    let unread = unread_map.get(&viewer_user_id).copied().unwrap_or(0);
-    Ok(conv.to_view_json(viewer_user_id, members, unread))
+    let client = pool.get().await?;
+    load_conversation_view_for_viewer_client(&client, conv, viewer_user_id).await
 }
 
-/// Reload `conv_id`, broadcast a viewer-tailored SSE event (`kind`) to every member,
-/// and return the caller's tailored `ChatConversationViewJson`.
-async fn broadcast_and_load_conversation(
+/// Broadcast a viewer-tailored SSE event (`kind`) to every member of `conv` and return the
+/// caller's tailored `ChatConversationViewJson`, reusing an already checked-out DB client.
+async fn broadcast_and_load_conversation_with_client(
     state: &AppState,
-    conv_id: Uuid,
+    client: &impl GenericClient,
+    conv: &ChatConversationDoc,
     caller_id: Uuid,
     kind: &'static str,
     message: Option<ChatMessageViewJson>,
 ) -> Result<ChatConversationViewJson, AppError> {
-    let Some(conv) = ChatConversationDoc::find_by_id(&state.db, conv_id).await? else {
-        return Err(AppError::StatusMessage(
-            StatusCode::NOT_FOUND,
-            "Conversation not found".to_string(),
-        ));
-    };
+    let conv_id = conv.id;
     let members_map =
-        ChatConversationDoc::list_members_for_conversations(&state.db, &[conv_id]).await?;
+        ChatConversationDoc::list_members_for_conversations_client(client, &[conv_id]).await?;
     let members = members_map.get(&conv_id).map_or(&[][..], Vec::as_slice);
     let unread_per_member =
-        ChatConversationDoc::count_unread_per_member(&state.db, conv_id).await?;
+        ChatConversationDoc::count_unread_per_member_client(client, conv_id).await?;
     let member_ids: Vec<Uuid> = members.iter().map(|m| m.id).collect();
     let total_unread_map =
-        ChatConversationDoc::count_total_unread_for_users(&state.db, &member_ids).await?;
+        ChatConversationDoc::count_total_unread_for_users_client(client, &member_ids).await?;
 
     let mut caller_view: Option<ChatConversationViewJson> = None;
 
@@ -386,6 +422,26 @@ async fn broadcast_and_load_conversation(
     }))
 }
 
+/// Reload `conv_id`, broadcast a viewer-tailored SSE event (`kind`) to every member,
+/// and return the caller's tailored `ChatConversationViewJson` on a single pool checkout.
+async fn broadcast_and_load_conversation(
+    state: &AppState,
+    conv_id: Uuid,
+    caller_id: Uuid,
+    kind: &'static str,
+    message: Option<ChatMessageViewJson>,
+) -> Result<ChatConversationViewJson, AppError> {
+    let client = state.db.get().await?;
+    let Some(conv) = ChatConversationDoc::find_by_id_client(&client, conv_id).await? else {
+        return Err(AppError::StatusMessage(
+            StatusCode::NOT_FOUND,
+            "Conversation not found".to_string(),
+        ));
+    };
+    broadcast_and_load_conversation_with_client(state, &client, &conv, caller_id, kind, message)
+        .await
+}
+
 /// `GET /api/chat/users?q=&limit=20` — search community directory excluding caller.
 async fn search_users(
     State(state): State<AppState>,
@@ -402,7 +458,10 @@ async fn search_users(
         .map(ChatUserDirectoryJson::from_user)
         .collect();
 
-    Ok(express_json(StatusCode::OK, &ChatUsersResponse { users }))
+    Ok(with_cache_control(
+        express_json(StatusCode::OK, &ChatUsersResponse { users }),
+        CACHE_CONTROL_PRIVATE_NO_STORE,
+    ))
 }
 
 /// `GET /api/chat/conversations?limit=50` — list caller's direct & group threads with unread counts.
@@ -416,11 +475,12 @@ async fn list_conversations(
         .unwrap_or(DEFAULT_CONVERSATIONS_LIMIT)
         .clamp(1, MAX_CONVERSATIONS_LIMIT);
 
-    let rows = ChatConversationDoc::list_for_user(&state.db, auth_user.id, limit).await?;
+    let client = state.db.get().await?;
+    let rows = ChatConversationDoc::list_for_user_client(&client, auth_user.id, limit).await?;
     let conv_ids: Vec<Uuid> = rows.iter().map(|(c, _)| c.id).collect();
     let members_map =
-        ChatConversationDoc::list_members_for_conversations(&state.db, &conv_ids).await?;
-    let total_unread = ChatConversationDoc::count_total_unread(&state.db, auth_user.id).await?;
+        ChatConversationDoc::list_members_for_conversations_client(&client, &conv_ids).await?;
+    let total_unread = ChatConversationDoc::count_total_unread_client(&client, auth_user.id).await?;
 
     let conversations: Vec<ChatConversationViewJson> = rows
         .iter()
@@ -430,12 +490,15 @@ async fn list_conversations(
         })
         .collect();
 
-    Ok(express_json(
-        StatusCode::OK,
-        &ChatConversationsResponse {
-            total_unread,
-            conversations,
-        },
+    Ok(with_cache_control(
+        express_json(
+            StatusCode::OK,
+            &ChatConversationsResponse {
+                total_unread,
+                conversations,
+            },
+        ),
+        CACHE_CONTROL_PRIVATE_NO_STORE,
     ))
 }
 
@@ -663,25 +726,30 @@ async fn list_messages(
     Query(query): Query<LimitQuery>,
 ) -> Result<Response, AppError> {
     let conv_id = parse_uuid_id(&raw_id, "Conversation")?;
-    let conv = require_conversation_member(&state.db, conv_id, auth_user.id).await?;
     let limit = query
         .limit
         .unwrap_or(DEFAULT_MESSAGES_LIMIT)
         .clamp(1, MAX_MESSAGES_LIMIT);
 
-    let conversation = load_conversation_view_for_viewer(&state.db, &conv, auth_user.id).await?;
-    let messages = ChatMessageDoc::list_recent(&state.db, conv_id, limit)
+    let client = state.db.get().await?;
+    let conv = require_conversation_member_client(&client, conv_id, auth_user.id).await?;
+    let conversation =
+        load_conversation_view_for_viewer_client(&client, &conv, auth_user.id).await?;
+    let messages = ChatMessageDoc::list_recent_client(&client, conv_id, limit)
         .await?
         .iter()
         .map(ChatMessageDoc::to_view_json)
         .collect();
 
-    Ok(express_json(
-        StatusCode::OK,
-        &ConversationMessagesResponse {
-            conversation,
-            messages,
-        },
+    Ok(with_cache_control(
+        express_json(
+            StatusCode::OK,
+            &ConversationMessagesResponse {
+                conversation,
+                messages,
+            },
+        ),
+        CACHE_CONTROL_PRIVATE_NO_STORE,
     ))
 }
 
@@ -693,22 +761,28 @@ async fn send_message(
     AppJson(body): AppJson<SendMessageRequest>,
 ) -> Result<Response, AppError> {
     let conv_id = parse_uuid_id(&raw_id, "Conversation")?;
-    let _conv = require_conversation_member(&state.db, conv_id, auth_user.id).await?;
-
     let content = sanitize_message_content(body.content.as_deref().unwrap_or(""));
+
+    // Reuse a single checked-out connection across membership verification, lookup,
+    // transactional insert, and post-commit reload/broadcast.
+    let mut client = state.db.get().await?;
+    let _conv = require_conversation_member_client(&client, conv_id, auth_user.id).await?;
+
     let shared_post = if let Some(post_ref) = body
         .shared_post_ref
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let Some(post) = PostDoc::find_active_by_id_or_slug(&state.db, post_ref).await? else {
+        let Some(post) =
+            PostDoc::find_active_summary_by_id_or_slug_client(&client, post_ref).await?
+        else {
             return Err(AppError::StatusMessage(
                 StatusCode::NOT_FOUND,
                 "Shared post not found".to_string(),
             ));
         };
-        Some(build_shared_post_insert(&state.db, &post).await?)
+        Some(build_shared_post_insert_client(&client, &post).await?)
     } else {
         None
     };
@@ -720,11 +794,11 @@ async fn send_message(
         ));
     }
 
-    let sender = resolve_chat_user(&state.db, auth_user.id).await?;
+    let sender = resolve_chat_user_client(&client, auth_user.id).await?;
     let preview = make_message_preview(&content, shared_post.as_ref().map(|p| p.title.as_str()));
 
-    let msg_doc = ChatMessageDoc::insert_and_touch_conversation(
-        &state.db,
+    let (msg_doc, updated_conv) = ChatMessageDoc::insert_and_touch_conversation_client(
+        &mut client,
         conv_id,
         &sender,
         &content,
@@ -734,14 +808,28 @@ async fn send_message(
     .await?;
 
     let msg_view = msg_doc.to_view_json();
-    let conversation = broadcast_and_load_conversation(
+    // Once `tx.commit()` has succeeded, never return HTTP 500 for transient post-commit broadcast failures.
+    let conversation = match broadcast_and_load_conversation_with_client(
         &state,
-        conv_id,
+        &client,
+        &updated_conv,
         auth_user.id,
         "message_created",
         Some(msg_view.clone()),
     )
-    .await?;
+    .await
+    {
+        Ok(view) => view,
+        Err(err) => {
+            tracing::warn!(
+                conversation_id = %conv_id,
+                message_id = %msg_view.id,
+                error = ?err,
+                "Post-commit chat broadcast/reload failed; returning committed message"
+            );
+            updated_conv.to_view_json(auth_user.id, &[], 0)
+        }
+    };
 
     Ok(express_json(
         StatusCode::CREATED,
@@ -766,7 +854,7 @@ async fn forward_post(
         ));
     }
 
-    let Some(post) = PostDoc::find_active_by_id_or_slug(&state.db, trimmed_ref).await? else {
+    let Some(post) = PostDoc::find_active_summary_by_id_or_slug(&state.db, trimmed_ref).await? else {
         return Err(AppError::StatusMessage(
             StatusCode::NOT_FOUND,
             "Post not found".to_string(),
@@ -852,9 +940,10 @@ async fn forward_post(
     let mut conversations = Vec::with_capacity(target_conv_ids.len());
     let mut messages = Vec::with_capacity(target_conv_ids.len());
 
+    let mut client = state.db.get().await?;
     for conv_id in target_conv_ids {
-        let msg_doc = ChatMessageDoc::insert_and_touch_conversation(
-            &state.db,
+        let (msg_doc, updated_conv) = ChatMessageDoc::insert_and_touch_conversation_client(
+            &mut client,
             conv_id,
             &sender,
             &content,
@@ -863,14 +952,27 @@ async fn forward_post(
         )
         .await?;
         let msg_view = msg_doc.to_view_json();
-        let conv_view = broadcast_and_load_conversation(
+        let conv_view = match broadcast_and_load_conversation_with_client(
             &state,
-            conv_id,
+            &client,
+            &updated_conv,
             auth_user.id,
             "message_created",
             Some(msg_view.clone()),
         )
-        .await?;
+        .await
+        {
+            Ok(view) => view,
+            Err(err) => {
+                tracing::warn!(
+                    conversation_id = %conv_id,
+                    message_id = %msg_view.id,
+                    error = ?err,
+                    "Post-commit forward broadcast/reload failed; returning committed message"
+                );
+                updated_conv.to_view_json(auth_user.id, &[], 0)
+            }
+        };
         conversations.push(conv_view);
         messages.push(msg_view);
     }
@@ -892,9 +994,11 @@ async fn mark_conversation_read(
     Path(raw_id): Path<String>,
 ) -> Result<Response, AppError> {
     let conv_id = parse_uuid_id(&raw_id, "Conversation")?;
-    let _conv = require_conversation_member(&state.db, conv_id, auth_user.id).await?;
+    let client = state.db.get().await?;
+    let _conv = require_conversation_member_client(&client, conv_id, auth_user.id).await?;
 
-    let Some(read_at) = ChatConversationDoc::mark_read(&state.db, conv_id, auth_user.id).await?
+    let Some(read_at) =
+        ChatConversationDoc::mark_read_client(&client, conv_id, auth_user.id).await?
     else {
         return Err(AppError::StatusMessage(
             StatusCode::FORBIDDEN,
@@ -902,30 +1006,21 @@ async fn mark_conversation_read(
         ));
     };
 
-    let members_map =
-        ChatConversationDoc::list_members_for_conversations(&state.db, &[conv_id]).await?;
-    let members = members_map.get(&conv_id).map_or(&[][..], Vec::as_slice);
-    let mut member_ids: Vec<Uuid> = members.iter().map(|m| m.id).collect();
-    if !member_ids.contains(&auth_user.id) {
-        member_ids.push(auth_user.id);
-    }
-    let total_unread_map: HashMap<Uuid, u64> =
-        ChatConversationDoc::count_total_unread_for_users(&state.db, &member_ids).await?;
-    let caller_total_unread = total_unread_map.get(&auth_user.id).copied().unwrap_or(0);
+    // Only `auth_user.id`'s `last_read_at` changed; compute unread count exclusively for caller.
+    let caller_total_unread =
+        ChatConversationDoc::count_total_unread_client(&client, auth_user.id).await?;
     let last_read_iso = format_js_iso(read_at);
 
-    for &member_id in &member_ids {
-        state.realtime.publish_chat(ChatStreamEvent {
-            recipient_user_id: member_id,
-            kind: "conversation_read",
-            total_unread: total_unread_map.get(&member_id).copied().unwrap_or(0),
-            conversation: None,
-            message: None,
-            conversation_id: Some(conv_id),
-            reader_user_id: Some(auth_user.id),
-            last_read_at: Some(last_read_iso.clone()),
-        });
-    }
+    state.realtime.publish_chat(ChatStreamEvent {
+        recipient_user_id: auth_user.id,
+        kind: "conversation_read",
+        total_unread: caller_total_unread,
+        conversation: None,
+        message: None,
+        conversation_id: Some(conv_id),
+        reader_user_id: Some(auth_user.id),
+        last_read_at: Some(last_read_iso),
+    });
 
     Ok(express_json(
         StatusCode::OK,
@@ -964,46 +1059,10 @@ async fn stream_chat(
     let auth_user = verify_jwt(token, &state.config.access_token_secret)?;
 
     let rx = state.realtime.subscribe_chat();
+    let shutdown_rx = state.realtime.subscribe_shutdown();
     let total_unread = ChatConversationDoc::count_total_unread(&state.db, auth_user.id).await?;
 
-    let initial_state = ChatSseState::Initial {
-        user_id: auth_user.id,
-        total_unread,
-        rx,
-    };
-
-    let event_stream = stream::unfold(initial_state, |state| async move {
-        match state {
-            ChatSseState::Initial {
-                user_id,
-                total_unread,
-                rx,
-            } => {
-                let connected = ChatConnectedEvent { total_unread };
-                let payload = serde_json::to_string(&connected).unwrap_or_else(|_| "{}".into());
-                let event = Event::default().event("connected").data(payload);
-                Some((
-                    Ok::<Event, Infallible>(event),
-                    ChatSseState::Subscribed { user_id, rx },
-                ))
-            }
-            ChatSseState::Subscribed { user_id, mut rx } => loop {
-                match rx.recv().await {
-                    Ok(ev) if ev.recipient_user_id == user_id => {
-                        if let Ok(payload) = serde_json::to_string(&ev) {
-                            let event = Event::default().event("chat").data(payload);
-                            return Some((
-                                Ok::<Event, Infallible>(event),
-                                ChatSseState::Subscribed { user_id, rx },
-                            ));
-                        }
-                    }
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => return None,
-                }
-            },
-        }
-    });
+    let event_stream = build_chat_sse_stream(auth_user.id, total_unread, rx, shutdown_rx);
 
     let mut res = Sse::new(event_stream)
         .keep_alive(
@@ -1023,6 +1082,97 @@ async fn stream_chat(
         HeaderValue::from_static("no"),
     );
     Ok(res)
+}
+
+fn build_chat_sse_stream(
+    user_id: Uuid,
+    total_unread: u64,
+    rx: broadcast::Receiver<ChatStreamEvent>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> impl futures_util::Stream<Item = Result<Event, Infallible>> {
+    let initial_state = ChatSseState::Initial {
+        user_id,
+        total_unread,
+        rx,
+        shutdown_rx,
+    };
+
+    stream::unfold(initial_state, |state| async move {
+        match state {
+            ChatSseState::Initial {
+                user_id,
+                total_unread,
+                rx,
+                shutdown_rx,
+            } => {
+                if *shutdown_rx.borrow() {
+                    return None;
+                }
+                let connected = ChatConnectedEvent { total_unread };
+                let payload = serde_json::to_string(&connected).unwrap_or_else(|_| "{}".into());
+                let event = Event::default().event("connected").data(payload);
+                Some((
+                    Ok::<Event, Infallible>(event),
+                    ChatSseState::Subscribed {
+                        user_id,
+                        rx,
+                        shutdown_rx,
+                    },
+                ))
+            }
+            ChatSseState::Subscribed {
+                user_id,
+                mut rx,
+                mut shutdown_rx,
+            } => loop {
+                if *shutdown_rx.borrow() {
+                    return None;
+                }
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        match changed {
+                            Ok(()) if *shutdown_rx.borrow() => return None,
+                            Ok(()) => {}
+                            Err(_) => return None,
+                        }
+                    }
+                    recv = rx.recv() => {
+                        match recv {
+                            Ok(ev) if ev.recipient_user_id == user_id => {
+                                if let Ok(payload) = serde_json::to_string(&ev) {
+                                    let event = Event::default().event("chat").data(payload);
+                                    return Some((
+                                        Ok::<Event, Infallible>(event),
+                                        ChatSseState::Subscribed {
+                                            user_id,
+                                            rx,
+                                            shutdown_rx,
+                                        },
+                                    ));
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                let event = Event::default()
+                                    .event(SSE_RESYNC_EVENT)
+                                    .data(SSE_RESYNC_DATA);
+                                return Some((
+                                    Ok::<Event, Infallible>(event),
+                                    ChatSseState::Subscribed {
+                                        user_id,
+                                        rx,
+                                        shutdown_rx,
+                                    },
+                                ));
+                            }
+                            Err(broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                }
+            },
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1123,6 +1273,62 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&fwd_resp).ok().as_deref(),
             Some(r#"{"forwardedCount":0,"conversations":[],"messages":[]}"#)
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_sse_stream_emits_resync_on_lag_and_exits_promptly_on_shutdown() {
+        use futures_util::StreamExt;
+
+        let hub = crate::units::util::realtime::RealtimeHub::new();
+        let uid = Uuid::from_u128(0x9999);
+        let rx = hub.subscribe_chat();
+        let shutdown_rx = hub.subscribe_shutdown();
+        let sse = Sse::new(build_chat_sse_stream(uid, 3, rx, shutdown_rx)).into_response();
+        let mut body_stream = sse.into_body().into_data_stream();
+
+        // 1. First frame is `event: connected` with totalUnread=3.
+        let connected = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+            .await
+            .ok()
+            .flatten()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let connected_txt = String::from_utf8_lossy(&connected);
+        assert!(connected_txt.contains("event: connected"), "{connected_txt}");
+        assert!(connected_txt.contains(r#"{"totalUnread":3}"#), "{connected_txt}");
+
+        // 2. Overflow channel capacity -> SSE emits `event: resync` with `data: {"resync":true}`.
+        for _ in 0..520 {
+            hub.publish_chat(ChatStreamEvent {
+                recipient_user_id: Uuid::from_u128(0x1111),
+                kind: "conversation_read",
+                total_unread: 0,
+                conversation: None,
+                message: None,
+                conversation_id: None,
+                reader_user_id: None,
+                last_read_at: None,
+            });
+        }
+        let resync = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+            .await
+            .ok()
+            .flatten()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let resync_txt = String::from_utf8_lossy(&resync);
+        assert!(resync_txt.contains("event: resync"), "{resync_txt}");
+        assert!(resync_txt.contains(r#"data: {"resync":true}"#), "{resync_txt}");
+
+        // 3. Triggering graceful shutdown terminates the open stream immediately.
+        hub.trigger_shutdown();
+        let next_after_shutdown = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+            .await
+            .expect("SSE stream hung instead of exiting on shutdown");
+        assert!(
+            next_after_shutdown.is_none(),
+            "expected SSE stream to terminate on shutdown"
         );
     }
 }

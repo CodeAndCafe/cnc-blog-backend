@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
+use deadpool_postgres::GenericClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio_postgres::Row;
@@ -45,9 +46,102 @@ pub type PostTranslations = BTreeMap<String, PostTranslation>;
 const POST_SELECT_COLUMNS: &str = "id, user_id, title, content, description, image, \
     categories, slug, default_locale, translations, deleted, deleted_at, created_at, updated_at, version";
 
-/// Gracefully decode a raw JSONB `translations` value into a normalized `PostTranslations` map
-/// without panicking on empty objects, unknown locales, or malformed legacy shapes.
-pub fn decode_translations_json(raw: &Value) -> PostTranslations {
+const POST_SUMMARY_SELECT_COLUMNS: &str = "id, user_id, title, ''::text AS content, description, image, \
+    categories, slug, default_locale, \
+    (SELECT COALESCE( \
+        jsonb_object_agg( \
+            kv.k, \
+            jsonb_build_object( \
+                'title', COALESCE(kv.v->>'title', ''), \
+                'description', COALESCE(kv.v->>'description', '') \
+            ) \
+        ), \
+        '{}'::jsonb \
+    ) \
+    FROM jsonb_each( \
+        CASE WHEN jsonb_typeof(translations) = 'object' THEN translations ELSE '{}'::jsonb END \
+    ) AS kv(k, v) \
+    WHERE jsonb_typeof(kv.v) = 'object' \
+      AND btrim(COALESCE(kv.v->>'title', '')) <> '' \
+      AND btrim(COALESCE(kv.v->>'content', '')) <> '' \
+    ) AS translations, \
+    deleted, deleted_at, created_at, updated_at, version";
+
+const POST_META_SELECT_COLUMNS: &str = "id, slug, user_id, title";
+
+/// Lightweight post metadata projection omitting `content` and `translations` JSONB.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostMeta {
+    pub id: Uuid,
+    pub slug: String,
+    pub user_id: Option<Uuid>,
+    pub title: String,
+}
+
+async fn query_active_post_row_by_id_or_slug(
+    client: &impl GenericClient,
+    columns: &str,
+    raw: &str,
+) -> Result<Option<Row>, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(uuid) = Uuid::parse_str(trimmed) {
+        let sql = format!("SELECT {columns} FROM posts WHERE id = $1 AND deleted = FALSE LIMIT 1");
+        if let Some(row) = client.query_opt(&sql, &[&uuid]).await? {
+            return Ok(Some(row));
+        }
+    }
+    let formatted_slug = format_slug_str(trimmed);
+    if formatted_slug == trimmed {
+        let sql =
+            format!("SELECT {columns} FROM posts WHERE slug = $1 AND deleted = FALSE LIMIT 1");
+        Ok(client.query_opt(&sql, &[&trimmed]).await?)
+    } else {
+        let sql = format!(
+            "SELECT {columns} FROM posts WHERE deleted = FALSE AND slug IN ($1, $2) LIMIT 1"
+        );
+        Ok(client.query_opt(&sql, &[&trimmed, &formatted_slug]).await?)
+    }
+}
+
+impl PostMeta {
+    /// Decode a lightweight PostgreSQL `posts` metadata row without panicking.
+    pub fn from_row(row: &Row) -> Self {
+        Self {
+            id: row.try_get::<_, Uuid>("id").unwrap_or_else(|_| Uuid::nil()),
+            slug: row.try_get::<_, String>("slug").unwrap_or_default(),
+            user_id: row.try_get::<_, Option<Uuid>>("user_id").ok().flatten(),
+            title: row.try_get::<_, String>("title").unwrap_or_default(),
+        }
+    }
+
+    /// Find active post metadata by UUID `id`, exact `slug`, or normalized `slug`.
+    pub async fn find_active_by_id_or_slug(
+        pool: &PgPool,
+        raw: &str,
+    ) -> Result<Option<Self>, AppError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let client = pool.get().await?;
+        let row =
+            query_active_post_row_by_id_or_slug(&client, POST_META_SELECT_COLUMNS, trimmed).await?;
+        Ok(row.as_ref().map(Self::from_row))
+    }
+
+    /// Find post metadata by UUID `id` (regardless of soft-delete status).
+    pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>, AppError> {
+        let client = pool.get().await?;
+        let sql = format!("SELECT {POST_META_SELECT_COLUMNS} FROM posts WHERE id = $1 LIMIT 1");
+        let row = client.query_opt(&sql, &[&id]).await?;
+        Ok(row.as_ref().map(Self::from_row))
+    }
+}
+
+fn decode_translations_json_with_options(raw: &Value, require_content: bool) -> PostTranslations {
     let mut map = PostTranslations::new();
     let Some(obj) = raw.as_object() else {
         return map;
@@ -69,12 +163,16 @@ pub fn decode_translations_json(raw: &Value) -> PostTranslations {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let content = entry_obj
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        if !title.trim().is_empty() && !content.trim().is_empty() {
+        let content = if require_content {
+            entry_obj
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        } else {
+            String::new()
+        };
+        if !title.trim().is_empty() && (!require_content || !content.trim().is_empty()) {
             map.insert(
                 locale.to_string(),
                 PostTranslation {
@@ -86,6 +184,17 @@ pub fn decode_translations_json(raw: &Value) -> PostTranslations {
         }
     }
     map
+}
+
+/// Gracefully decode a raw JSONB `translations` value into a normalized `PostTranslations` map
+/// without panicking on empty objects, unknown locales, or malformed legacy shapes.
+pub fn decode_translations_json(raw: &Value) -> PostTranslations {
+    decode_translations_json_with_options(raw, true)
+}
+
+/// Decode a summary JSONB `translations` projection (`{ title, description }` without `content`).
+pub fn decode_summary_translations_json(raw: &Value) -> PostTranslations {
+    decode_translations_json_with_options(raw, false)
 }
 
 /// Persistent `posts` record backed by native PostgreSQL `UUID`.
@@ -160,8 +269,7 @@ pub struct PostCreateJson {
 }
 
 impl PostDoc {
-    /// Decode a PostgreSQL `posts` row into `PostDoc` without panicking.
-    pub fn from_row(row: &Row) -> Self {
+    fn from_row_with_options(row: &Row, require_translation_content: bool) -> Self {
         let default_locale = row
             .try_get::<_, String>("default_locale")
             .ok()
@@ -170,7 +278,13 @@ impl PostDoc {
             .to_string();
         let translations = row
             .try_get::<_, Json<Value>>("translations")
-            .map(|json| decode_translations_json(&json.0))
+            .map(|json| {
+                if require_translation_content {
+                    decode_translations_json(&json.0)
+                } else {
+                    decode_summary_translations_json(&json.0)
+                }
+            })
             .unwrap_or_default();
 
         Self {
@@ -199,6 +313,16 @@ impl PostDoc {
                 .unwrap_or(DateTime::UNIX_EPOCH),
             version: row.try_get::<_, i32>("version").unwrap_or(0),
         }
+    }
+
+    /// Decode a PostgreSQL `posts` row into `PostDoc` without panicking.
+    pub fn from_row(row: &Row) -> Self {
+        Self::from_row_with_options(row, true)
+    }
+
+    /// Decode a lightweight summary PostgreSQL `posts` row (omitting `content`) without panicking.
+    pub fn from_summary_row(row: &Row) -> Self {
+        Self::from_row_with_options(row, false)
     }
 
     /// Return the normalized default locale (`"vi" | "en" | "ja"`), falling back to `"vi"`.
@@ -265,14 +389,46 @@ impl PostDoc {
         }
     }
 
-    /// Build a `GET /api/Posts*` read JSON object with configurable translation content inclusion.
+    fn effective_summary_translations(&self) -> PostTranslations {
+        let mut effective = PostTranslations::new();
+        for (raw_locale, tr) in &self.translations {
+            let Some(locale) = normalize_post_locale(raw_locale) else {
+                continue;
+            };
+            if !tr.title.trim().is_empty() {
+                effective.insert(
+                    locale.to_string(),
+                    PostTranslation {
+                        title: tr.title.clone(),
+                        description: tr.description.clone(),
+                        content: String::new(),
+                    },
+                );
+            }
+        }
+        let default_locale = self.effective_default_locale();
+        effective
+            .entry(default_locale.to_string())
+            .or_insert_with(|| PostTranslation {
+                title: self.title.clone(),
+                description: self.description.clone(),
+                content: String::new(),
+            });
+        effective
+    }
+
+    /// Build a `GET /api/Posts*` read JSON object with configurable content inclusion.
     ///
-    /// - `include_translation_content == true`: each locale entry has `{ title, description, content }`.
-    /// - `include_translation_content == false`: each locale entry has `{ title, description }`.
-    pub fn to_read_json_with_options(&self, include_translation_content: bool) -> Value {
+    /// - `include_content == true`: top-level `content` and each locale's `{ title, description, content }` are included.
+    /// - `include_content == false`: top-level `content` is `""` and each locale entry has `{ title, description }`.
+    pub fn to_read_json_with_options(&self, include_content: bool) -> Value {
         let id_str = self.id.to_string();
         let default_locale = self.effective_default_locale().to_string();
-        let effective = self.effective_translations();
+        let effective = if include_content {
+            self.effective_translations()
+        } else {
+            self.effective_summary_translations()
+        };
         let available_locales: Vec<Value> = SUPPORTED_POST_LOCALES
             .iter()
             .filter(|&&loc| effective.contains_key(loc))
@@ -287,7 +443,7 @@ impl PostDoc {
                 "description".to_string(),
                 Value::String(tr.description.clone()),
             );
-            if include_translation_content {
+            if include_content {
                 tr_map.insert("content".to_string(), Value::String(tr.content.clone()));
             }
             translations_map.insert(locale.clone(), Value::Object(tr_map));
@@ -300,7 +456,12 @@ impl PostDoc {
             map.insert("user_id".to_string(), Value::String(uid.to_string()));
         }
         map.insert("title".to_string(), Value::String(self.title.clone()));
-        map.insert("content".to_string(), Value::String(self.content.clone()));
+        let top_content = if include_content {
+            self.content.clone()
+        } else {
+            String::new()
+        };
+        map.insert("content".to_string(), Value::String(top_content));
         map.insert(
             "description".to_string(),
             Value::String(self.description.clone()),
@@ -384,7 +545,87 @@ impl PostDoc {
         Ok(())
     }
 
+    /// Count active (non-deleted) posts via the partial index.
+    async fn count_active_client(client: &impl GenericClient) -> Result<usize, AppError> {
+        let row = client
+            .query_one("SELECT COUNT(*)::BIGINT FROM posts WHERE deleted = FALSE", &[])
+            .await?;
+        let count: i64 = row.try_get(0).unwrap_or(0);
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Count active (non-deleted) posts.
+    pub async fn count_active(pool: &PgPool) -> Result<usize, AppError> {
+        let client = pool.get().await?;
+        Self::count_active_client(&client).await
+    }
+
+    /// List active (non-deleted) post summaries (omitting giant `content` and stripping `translations.*.content`),
+    /// optionally bounded by SQL `LIMIT` and `OFFSET`.
+    pub async fn list_active_summaries(
+        pool: &PgPool,
+        limit_offset: Option<(i64, i64)>,
+    ) -> Result<Vec<Self>, AppError> {
+        let rows = match limit_offset {
+            Some((limit, _)) if limit <= 0 => return Ok(Vec::new()),
+            Some((limit, offset)) => {
+                let clamped_offset = offset.max(0);
+                let client = pool.get().await?;
+                let sql = format!(
+                    "SELECT {POST_SUMMARY_SELECT_COLUMNS} FROM posts \
+                     WHERE deleted = FALSE \
+                     ORDER BY created_at DESC, id DESC \
+                     LIMIT $1 OFFSET $2"
+                );
+                client.query(&sql, &[&limit, &clamped_offset]).await?
+            }
+            None => {
+                let client = pool.get().await?;
+                let sql = format!(
+                    "SELECT {POST_SUMMARY_SELECT_COLUMNS} FROM posts \
+                     WHERE deleted = FALSE \
+                     ORDER BY created_at DESC, id DESC"
+                );
+                client.query(&sql, &[]).await?
+            }
+        };
+        Ok(rows.iter().map(Self::from_summary_row).collect())
+    }
+
+    /// List one SQL-paginated page of active post summaries together with exact `total_posts`
+    /// using `COUNT(*) OVER()` (1 query on non-empty pages, single-client count fallback when out-of-range).
+    pub async fn list_active_summaries_page(
+        pool: &PgPool,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<Self>, usize), AppError> {
+        let client = pool.get().await?;
+        if limit <= 0 {
+            let total = Self::count_active_client(&client).await?;
+            return Ok((Vec::new(), total));
+        }
+        let clamped_offset = offset.max(0);
+        let sql = format!(
+            "SELECT {POST_SUMMARY_SELECT_COLUMNS}, COUNT(*) OVER()::BIGINT AS total_count \
+             FROM posts \
+             WHERE deleted = FALSE \
+             ORDER BY created_at DESC, id DESC \
+             LIMIT $1 OFFSET $2"
+        );
+        let rows = client.query(&sql, &[&limit, &clamped_offset]).await?;
+        if let Some(first) = rows.first() {
+            let total_i64: i64 = first.try_get("total_count").unwrap_or(0);
+            let total = usize::try_from(total_i64).unwrap_or(rows.len());
+            let docs = rows.iter().map(Self::from_summary_row).collect();
+            Ok((docs, total))
+        } else {
+            let total = Self::count_active_client(&client).await?;
+            Ok((Vec::new(), total))
+        }
+    }
+
     /// List all active (non-deleted) posts sorted newest-first (`created_at DESC, id DESC`).
+    #[allow(dead_code)]
     pub async fn list_active(pool: &PgPool) -> Result<Vec<Self>, AppError> {
         let client = pool.get().await?;
         let sql = format!(
@@ -409,6 +650,30 @@ impl PostDoc {
         Ok(row.as_ref().map(Self::from_row))
     }
 
+    /// Find an active (non-deleted) post summary by UUID `id`, exact `slug`, or normalized `slug`
+    /// using an existing checked-out client (omits `content` and strips `translations.*.content`).
+    pub async fn find_active_summary_by_id_or_slug_client(
+        client: &impl GenericClient,
+        raw: &str,
+    ) -> Result<Option<Self>, AppError> {
+        let row =
+            query_active_post_row_by_id_or_slug(client, POST_SUMMARY_SELECT_COLUMNS, raw).await?;
+        Ok(row.as_ref().map(Self::from_summary_row))
+    }
+
+    /// Find an active (non-deleted) post summary by UUID `id`, exact `slug`, or normalized `slug`.
+    pub async fn find_active_summary_by_id_or_slug(
+        pool: &PgPool,
+        raw: &str,
+    ) -> Result<Option<Self>, AppError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let client = pool.get().await?;
+        Self::find_active_summary_by_id_or_slug_client(&client, trimmed).await
+    }
+
     /// Find an active (non-deleted) post by UUID `id`, exact `slug`, or normalized `slug`.
     pub async fn find_active_by_id_or_slug(
         pool: &PgPool,
@@ -418,22 +683,13 @@ impl PostDoc {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let parsed_uuid: Option<Uuid> = Uuid::parse_str(trimmed).ok();
-        let formatted_slug = format_slug_str(trimmed);
         let client = pool.get().await?;
-        let sql = format!(
-            "SELECT {POST_SELECT_COLUMNS} FROM posts \
-             WHERE deleted = FALSE \
-               AND (($1::UUID IS NOT NULL AND id = $1) OR slug = $2 OR slug = $3) \
-             LIMIT 1"
-        );
-        let row = client
-            .query_opt(&sql, &[&parsed_uuid, &trimmed, &formatted_slug])
-            .await?;
+        let row = query_active_post_row_by_id_or_slug(&client, POST_SELECT_COLUMNS, trimmed).await?;
         Ok(row.as_ref().map(Self::from_row))
     }
 
     /// Find a single post by UUID `id` (regardless of soft-delete status).
+    #[allow(dead_code)]
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>, AppError> {
         let client = pool.get().await?;
         let sql = format!(
@@ -445,7 +701,33 @@ impl PostDoc {
         Ok(row.as_ref().map(Self::from_row))
     }
 
+    /// List up to `limit` active (non-deleted) post summaries authored by `user_id`, newest-first.
+    pub async fn list_active_summaries_by_user(
+        pool: &PgPool,
+        user_id: Uuid,
+        limit: i64,
+    ) -> Result<Vec<Self>, AppError> {
+        let client = pool.get().await?;
+        let sql = format!(
+            "SELECT {POST_SUMMARY_SELECT_COLUMNS} FROM posts \
+             WHERE user_id = $1 AND deleted = FALSE \
+             ORDER BY created_at DESC, id DESC \
+             LIMIT $2"
+        );
+        let rows = client.query(&sql, &[&user_id, &limit]).await?;
+        Ok(rows.iter().map(Self::from_summary_row).collect())
+    }
+
+    /// List all active (non-deleted) post summaries authored by `user_id` (capped at `MAX_MY_POSTS_LIMIT`).
+    pub async fn list_all_active_summaries_by_user(
+        pool: &PgPool,
+        user_id: Uuid,
+    ) -> Result<Vec<Self>, AppError> {
+        Self::list_active_summaries_by_user(pool, user_id, MAX_MY_POSTS_LIMIT).await
+    }
+
     /// List up to `limit` active (non-deleted) posts authored by `user_id`, newest-first.
+    #[allow(dead_code)]
     pub async fn list_active_by_user(
         pool: &PgPool,
         user_id: Uuid,
@@ -463,6 +745,7 @@ impl PostDoc {
     }
 
     /// List all active (non-deleted) posts authored by `user_id` (capped at `MAX_MY_POSTS_LIMIT`), newest-first.
+    #[allow(dead_code)]
     pub async fn list_all_active_by_user(
         pool: &PgPool,
         user_id: Uuid,
@@ -684,6 +967,7 @@ mod tests {
         );
 
         let list_val = doc.to_list_json();
+        assert_eq!(list_val.get("content"), Some(&json!("")));
         assert_eq!(list_val.get("defaultLocale"), Some(&json!("vi")));
         assert_eq!(
             list_val.get("availableLocales"),
@@ -706,6 +990,32 @@ mod tests {
         assert!(list_val.pointer("/translations/vi/content").is_none());
         assert!(list_val.pointer("/translations/en/content").is_none());
         assert!(list_val.pointer("/translations/ja/content").is_none());
+
+        // Summary-projected rows (with empty `content` and SQL-stripped `translations.*.content`)
+        // must still preserve all available locales and emit `"content": ""`.
+        let summary_translations = decode_summary_translations_json(&json!({
+            "vi": { "title": "Nhập môn Rust", "description": "Hướng dẫn cơ bản" },
+            "en": { "title": "Rust Intro", "description": "Beginner guide" },
+            "ja": { "title": "Rust入門", "description": "初心者向けガイド" }
+        }));
+        let summary_doc = PostDoc {
+            content: String::new(),
+            translations: summary_translations,
+            ..doc
+        };
+        let summary_list_val = summary_doc.to_list_json();
+        assert_eq!(summary_list_val.get("content"), Some(&json!("")));
+        assert_eq!(
+            summary_list_val.get("availableLocales"),
+            Some(&json!(["vi", "en", "ja"]))
+        );
+        assert_eq!(
+            summary_list_val.pointer("/translations/en"),
+            Some(&json!({
+                "title": "Rust Intro",
+                "description": "Beginner guide"
+            }))
+        );
     }
 
     #[test]
@@ -760,5 +1070,37 @@ mod tests {
                 content: "<p>Legacy Content</p>".into(),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn post_meta_projection_and_empty_lookup_short_circuit() {
+        let meta = PostMeta {
+            id: Uuid::from_u128(0x4444),
+            slug: "lightweight-post".to_string(),
+            user_id: Some(Uuid::from_u128(0x5555)),
+            title: "Lightweight Post".to_string(),
+        };
+        assert_eq!(meta.slug, "lightweight-post");
+        assert_eq!(meta.title, "Lightweight Post");
+        assert_eq!(meta.user_id, Some(Uuid::from_u128(0x5555)));
+
+        // Empty or whitespace-only post refs must return Ok(None) without touching PostgreSQL.
+        let pool = crate::units::util::db::create_lazy_pool(
+            "postgres://postgres:postgres@127.0.0.1:1/test?connect_timeout=1",
+        );
+        assert!(pool.is_ok());
+        if let Ok(pool) = pool {
+            assert_eq!(
+                PostMeta::find_active_by_id_or_slug(&pool, "   ").await.ok(),
+                Some(None)
+            );
+            assert_eq!(
+                PostDoc::list_active_summaries(&pool, Some((0, 0)))
+                    .await
+                    .ok()
+                    .map(|v| v.len()),
+                Some(0)
+            );
+        }
     }
 }

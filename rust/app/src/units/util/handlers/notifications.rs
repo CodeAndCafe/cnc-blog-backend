@@ -12,14 +12,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use super::super::error::{AppError, express_json};
 use super::super::middleware::auth::{AuthUser, extract_bearer_token, verify_jwt};
 use super::super::models::notification::{NotificationDoc, NotificationViewJson};
 use super::super::models::parse_uuid_id;
-use super::super::realtime::NotificationStreamEvent;
+use super::super::realtime::{NotificationStreamEvent, SSE_RESYNC_DATA, SSE_RESYNC_EVENT};
 use super::super::state::AppState;
 
 const DEFAULT_NOTIFICATIONS_LIMIT: i64 = 30;
@@ -87,10 +87,12 @@ enum NotificationSseState {
         user_id: Uuid,
         unread_count: u64,
         rx: broadcast::Receiver<NotificationStreamEvent>,
+        shutdown_rx: watch::Receiver<bool>,
     },
     Subscribed {
         user_id: Uuid,
         rx: broadcast::Receiver<NotificationStreamEvent>,
+        shutdown_rx: watch::Receiver<bool>,
     },
 }
 
@@ -145,12 +147,14 @@ async fn stream_notifications(
     let auth_user = verify_jwt(token, &state.config.access_token_secret)?;
 
     let rx = state.realtime.subscribe_notifications();
+    let shutdown_rx = state.realtime.subscribe_shutdown();
     let unread_count = NotificationDoc::count_unread(&state.db, auth_user.id).await?;
 
     let initial_state = NotificationSseState::Initial {
         user_id: auth_user.id,
         unread_count,
         rx,
+        shutdown_rx,
     };
 
     let event_stream = stream::unfold(initial_state, |state| async move {
@@ -159,28 +163,72 @@ async fn stream_notifications(
                 user_id,
                 unread_count,
                 rx,
+                shutdown_rx,
             } => {
+                if *shutdown_rx.borrow() {
+                    return None;
+                }
                 let connected = NotificationConnectedEvent { unread_count };
                 let payload = serde_json::to_string(&connected).unwrap_or_else(|_| "{}".into());
                 let event = Event::default().event("connected").data(payload);
                 Some((
                     Ok::<Event, Infallible>(event),
-                    NotificationSseState::Subscribed { user_id, rx },
+                    NotificationSseState::Subscribed {
+                        user_id,
+                        rx,
+                        shutdown_rx,
+                    },
                 ))
             }
-            NotificationSseState::Subscribed { user_id, mut rx } => loop {
-                match rx.recv().await {
-                    Ok(ev) if ev.recipient_user_id == user_id => {
-                        if let Ok(payload) = serde_json::to_string(&ev) {
-                            let event = Event::default().event("notification").data(payload);
-                            return Some((
-                                Ok::<Event, Infallible>(event),
-                                NotificationSseState::Subscribed { user_id, rx },
-                            ));
+            NotificationSseState::Subscribed {
+                user_id,
+                mut rx,
+                mut shutdown_rx,
+            } => loop {
+                if *shutdown_rx.borrow() {
+                    return None;
+                }
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        match changed {
+                            Ok(()) if *shutdown_rx.borrow() => return None,
+                            Ok(()) => {}
+                            Err(_) => return None,
                         }
                     }
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => return None,
+                    recv = rx.recv() => {
+                        match recv {
+                            Ok(ev) if ev.recipient_user_id == user_id => {
+                                if let Ok(payload) = serde_json::to_string(&ev) {
+                                    let event = Event::default().event("notification").data(payload);
+                                    return Some((
+                                        Ok::<Event, Infallible>(event),
+                                        NotificationSseState::Subscribed {
+                                            user_id,
+                                            rx,
+                                            shutdown_rx,
+                                        },
+                                    ));
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                let event = Event::default()
+                                    .event(SSE_RESYNC_EVENT)
+                                    .data(SSE_RESYNC_DATA);
+                                return Some((
+                                    Ok::<Event, Infallible>(event),
+                                    NotificationSseState::Subscribed {
+                                        user_id,
+                                        rx,
+                                        shutdown_rx,
+                                    },
+                                ));
+                            }
+                            Err(broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
                 }
             },
         }

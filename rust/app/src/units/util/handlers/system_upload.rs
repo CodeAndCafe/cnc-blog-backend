@@ -439,7 +439,12 @@ mod tests {
             header_str(res, &header::CONTENT_TYPE),
             Some("application/json; charset=utf-8")
         );
-        assert_eq!(header_str(res, &header::VARY), Some("Origin"));
+        let vary = header_str(res, &header::VARY).unwrap_or("");
+        assert!(
+            vary.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("Origin")),
+            "expected Vary header to include Origin, got {vary:?}"
+        );
         let etag = header_str(res, &header::ETAG).unwrap_or("");
         assert!(etag.starts_with("W/\""), "expected weak etag, got {etag}");
     }
@@ -870,7 +875,7 @@ mod tests {
         );
         assert_eq!(
             header_str(&get_res, &header::CACHE_CONTROL),
-            Some("public, max-age=0")
+            Some("public, max-age=31536000, immutable")
         );
         assert_eq!(
             header_str(&get_res, &header::CONTENT_TYPE),
@@ -904,7 +909,7 @@ mod tests {
         assert_eq!(header_str(&head_res, &header::ACCEPT_RANGES), Some("bytes"));
         assert_eq!(
             header_str(&head_res, &header::CACHE_CONTROL),
-            Some("public, max-age=0")
+            Some("public, max-age=31536000, immutable")
         );
         assert_eq!(
             header_str(&head_res, &header::CONTENT_TYPE),
@@ -987,6 +992,40 @@ mod tests {
                 path
             );
             assert_eq!(miss_body.as_ref(), expected.as_bytes(), "path {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn json_routes_compress_with_gzip_and_br_when_accepted() {
+        let tmp = TempDirGuard::new("compression");
+        let Some(app) = build_test_app(tmp.path.clone(), None) else {
+            panic!("failed to construct test app");
+        };
+
+        for (accept, expected_encoding) in [("gzip", "gzip"), ("br", "br")] {
+            let Ok(req) = Request::builder()
+                .method(Method::GET)
+                .uri("/api/about")
+                .header(header::ACCEPT_ENCODING, accept)
+                .body(Body::empty())
+            else {
+                panic!("failed to build compressed request for {accept}");
+            };
+            let res = app.call(req).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(
+                header_str(&res, &header::CONTENT_ENCODING),
+                Some(expected_encoding)
+            );
+            let vary = header_str(&res, &header::VARY).unwrap_or("");
+            assert!(
+                vary.to_ascii_lowercase().contains("accept-encoding"),
+                "expected Vary to include accept-encoding, got {vary:?}"
+            );
+            assert!(
+                vary.to_ascii_lowercase().contains("origin"),
+                "expected Vary to include Origin, got {vary:?}"
+            );
         }
     }
 }

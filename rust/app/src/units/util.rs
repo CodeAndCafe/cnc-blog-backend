@@ -13,6 +13,7 @@ pub mod state;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
+use tower_http::compression::CompressionLayer;
 use tower_http::decompression::RequestDecompressionLayer;
 
 use self::middleware::routing::{
@@ -35,6 +36,7 @@ pub fn build_app_router(state: AppState) -> Router {
         .merge(handlers::notifications::json_routes())
         .merge(handlers::chat::json_routes())
         .merge(handlers::system_upload::json_routes())
+        .layer(CompressionLayer::new())
         .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES))
         .layer(
             RequestDecompressionLayer::new()
@@ -52,6 +54,7 @@ pub fn build_app_router(state: AppState) -> Router {
     let rich_content_routes = handlers::cv::routes()
         .merge(handlers::interviews::routes())
         .merge(handlers::posts_categories::routes())
+        .layer(CompressionLayer::new())
         .layer(DefaultBodyLimit::max(RICH_CONTENT_BODY_LIMIT_BYTES))
         .layer(
             RequestDecompressionLayer::new()
@@ -81,11 +84,12 @@ pub fn build_app_router(state: AppState) -> Router {
 }
 
 /// Eagerly initialize `AppState` (PostgreSQL connect/health-check/schema + `images_dir`) and build `ExpressApp`.
-pub async fn init_express_app() -> Result<ExpressApp, String> {
+pub async fn init_express_app() -> Result<(ExpressApp, realtime::RealtimeHub), String> {
     let app_state = state::build_state().await?;
+    let realtime = app_state.realtime.clone();
     let cors_origin = app_state.config.cors_origin.clone();
     let router = build_app_router(app_state);
-    Ok(ExpressApp::new(router, cors_origin))
+    Ok((ExpressApp::new(router, cors_origin), realtime))
 }
 
 #[cfg(test)]

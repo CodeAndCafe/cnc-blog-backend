@@ -193,6 +193,10 @@ pub fn cors_preflight_response(req: &Request, cors_origin: &str) -> Response {
         header::ACCESS_CONTROL_ALLOW_METHODS,
         HeaderValue::from_static("GET,HEAD,PUT,PATCH,POST,DELETE"),
     );
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("86400"),
+    );
     if let Some(req_headers) = req.headers().get(header::ACCESS_CONTROL_REQUEST_HEADERS) {
         headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, req_headers.clone());
         headers.insert(
@@ -202,7 +206,6 @@ pub fn cors_preflight_response(req: &Request, cors_origin: &str) -> Response {
     } else {
         headers.insert(header::VARY, HeaderValue::from_static("Origin"));
     }
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
     res
 }
 
@@ -405,7 +408,7 @@ pub async fn static_images_middleware(req: Request, next: Next) -> Response {
         let headers = res.headers_mut();
         headers.insert(
             header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=0"),
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
         );
         if !headers.contains_key(header::ACCEPT_RANGES) {
             headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
@@ -633,6 +636,16 @@ mod tests {
             );
             assert_eq!(
                 res.headers()
+                    .get(header::ACCESS_CONTROL_MAX_AGE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("86400")
+            );
+            assert!(
+                res.headers().get(header::CONTENT_LENGTH).is_none(),
+                "204 No Content preflight must not emit RFC-invalid Content-Length header"
+            );
+            assert_eq!(
+                res.headers()
                     .get(header::VARY)
                     .and_then(|v| v.to_str().ok()),
                 Some("Origin, Access-Control-Request-Headers")
@@ -720,6 +733,33 @@ mod tests {
                 .ok()
                 .unwrap_or_default();
             assert_eq!(body.as_ref(), b"127.0.0.1");
+        }
+    }
+
+    #[tokio::test]
+    async fn static_images_middleware_sets_immutable_cache_control() {
+        let router = Router::new()
+            .route("/photo.webp", get(|| async { "image-bytes" }))
+            .layer(axum::middleware::from_fn(static_images_middleware));
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/photo.webp")
+            .body(axum::body::Body::empty())
+            .ok();
+        assert!(req.is_some());
+        if let Some(req) = req {
+            let res = router.oneshot(req).await.ok();
+            assert!(res.is_some());
+            if let Some(res) = res {
+                assert_eq!(res.status(), StatusCode::OK);
+                assert_eq!(
+                    res.headers()
+                        .get(header::CACHE_CONTROL)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("public, max-age=31536000, immutable")
+                );
+            }
         }
     }
 }

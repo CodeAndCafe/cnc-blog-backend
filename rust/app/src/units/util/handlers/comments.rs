@@ -15,7 +15,7 @@ use axum::routing::{get, post, put};
 use chrono::Utc;
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use super::super::error::{AppError, AppJson, express_json};
@@ -26,10 +26,12 @@ use super::super::models::comment::{
 };
 use super::super::models::cv::sanitize_url;
 use super::super::models::notification::{NotificationDoc, make_notification_preview};
-use super::super::models::post::PostDoc;
+use super::super::models::post::PostMeta;
 use super::super::models::user::UserDoc;
 use super::super::models::{generate_uuid, parse_uuid_id};
-use super::super::realtime::{CommentStreamEvent, NotificationStreamEvent};
+use super::super::realtime::{
+    CommentStreamEvent, NotificationStreamEvent, SSE_RESYNC_DATA, SSE_RESYNC_EVENT,
+};
 use super::super::state::AppState;
 
 const SSE_KEEPALIVE_SECS: u64 = 15;
@@ -117,10 +119,12 @@ enum CommentSseState {
         post_id: Uuid,
         post_slug: String,
         rx: broadcast::Receiver<CommentStreamEvent>,
+        shutdown_rx: watch::Receiver<bool>,
     },
     Subscribed {
         post_id: Uuid,
         rx: broadcast::Receiver<CommentStreamEvent>,
+        shutdown_rx: watch::Receiver<bool>,
     },
 }
 
@@ -165,7 +169,7 @@ async fn list_post_comments(
     Path(post_ref): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    let Some(post) = PostDoc::find_active_by_id_or_slug(&state.db, &post_ref).await? else {
+    let Some(post) = PostMeta::find_active_by_id_or_slug(&state.db, &post_ref).await? else {
         return Err(AppError::StatusMessage(
             StatusCode::NOT_FOUND,
             "Post not found".to_string(),
@@ -193,7 +197,7 @@ async fn stream_post_comments(
     State(state): State<AppState>,
     Path(post_ref): Path<String>,
 ) -> Result<Response, AppError> {
-    let Some(post) = PostDoc::find_active_by_id_or_slug(&state.db, &post_ref).await? else {
+    let Some(post) = PostMeta::find_active_by_id_or_slug(&state.db, &post_ref).await? else {
         return Err(AppError::StatusMessage(
             StatusCode::NOT_FOUND,
             "Post not found".to_string(),
@@ -201,10 +205,12 @@ async fn stream_post_comments(
     };
 
     let rx = state.realtime.subscribe_comments();
+    let shutdown_rx = state.realtime.subscribe_shutdown();
     let initial_state = CommentSseState::Initial {
         post_id: post.id,
         post_slug: post.slug,
         rx,
+        shutdown_rx,
     };
 
     let event_stream = stream::unfold(initial_state, |state| async move {
@@ -213,28 +219,72 @@ async fn stream_post_comments(
                 post_id,
                 post_slug,
                 rx,
+                shutdown_rx,
             } => {
+                if *shutdown_rx.borrow() {
+                    return None;
+                }
                 let connected = CommentConnectedEvent { post_id, post_slug };
                 let payload = serde_json::to_string(&connected).unwrap_or_else(|_| "{}".into());
                 let event = Event::default().event("connected").data(payload);
                 Some((
                     Ok::<Event, Infallible>(event),
-                    CommentSseState::Subscribed { post_id, rx },
+                    CommentSseState::Subscribed {
+                        post_id,
+                        rx,
+                        shutdown_rx,
+                    },
                 ))
             }
-            CommentSseState::Subscribed { post_id, mut rx } => loop {
-                match rx.recv().await {
-                    Ok(ev) if ev.post_id == post_id => {
-                        if let Ok(payload) = serde_json::to_string(&ev) {
-                            let event = Event::default().event("comment").data(payload);
-                            return Some((
-                                Ok::<Event, Infallible>(event),
-                                CommentSseState::Subscribed { post_id, rx },
-                            ));
+            CommentSseState::Subscribed {
+                post_id,
+                mut rx,
+                mut shutdown_rx,
+            } => loop {
+                if *shutdown_rx.borrow() {
+                    return None;
+                }
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        match changed {
+                            Ok(()) if *shutdown_rx.borrow() => return None,
+                            Ok(()) => {}
+                            Err(_) => return None,
                         }
                     }
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => return None,
+                    recv = rx.recv() => {
+                        match recv {
+                            Ok(ev) if ev.post_id == post_id => {
+                                if let Ok(payload) = serde_json::to_string(&ev) {
+                                    let event = Event::default().event("comment").data(payload);
+                                    return Some((
+                                        Ok::<Event, Infallible>(event),
+                                        CommentSseState::Subscribed {
+                                            post_id,
+                                            rx,
+                                            shutdown_rx,
+                                        },
+                                    ));
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                let event = Event::default()
+                                    .event(SSE_RESYNC_EVENT)
+                                    .data(SSE_RESYNC_DATA);
+                                return Some((
+                                    Ok::<Event, Infallible>(event),
+                                    CommentSseState::Subscribed {
+                                        post_id,
+                                        rx,
+                                        shutdown_rx,
+                                    },
+                                ));
+                            }
+                            Err(broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
                 }
             },
         }
@@ -268,7 +318,7 @@ async fn create_post_comment(
     Path(post_ref): Path<String>,
     AppJson(body): AppJson<CreateCommentRequest>,
 ) -> Result<Response, AppError> {
-    let Some(post) = PostDoc::find_active_by_id_or_slug(&state.db, &post_ref).await? else {
+    let Some(post) = PostMeta::find_active_by_id_or_slug(&state.db, &post_ref).await? else {
         return Err(AppError::StatusMessage(
             StatusCode::NOT_FOUND,
             "Post not found".to_string(),
@@ -534,7 +584,7 @@ async fn delete_comment(
     let is_post_owner = if is_comment_owner {
         false
     } else {
-        PostDoc::find_by_id(&state.db, existing.post_id)
+        PostMeta::find_by_id(&state.db, existing.post_id)
             .await?
             .and_then(|p| p.user_id)
             == Some(auth_user.id)
@@ -604,7 +654,7 @@ async fn toggle_comment_like(
         if !already_unread
             && let Some(actor_user) = UserDoc::find_by_id(&state.db, auth_user.id).await?
         {
-            let post_title = PostDoc::find_by_id(&state.db, existing.post_id)
+            let post_title = PostMeta::find_by_id(&state.db, existing.post_id)
                 .await?
                 .map(|p| p.title)
                 .unwrap_or_default();

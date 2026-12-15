@@ -15,7 +15,10 @@ use util_rs::port::is_js_whitespace;
 use uuid::Uuid;
 
 use super::super::db::PgPool;
-use super::super::error::{AppError, AppJson, express_json};
+use super::super::error::{
+    AppError, AppJson, CACHE_CONTROL_PRIVATE_NO_STORE, CACHE_CONTROL_PUBLIC_SWR, express_json,
+    with_cache_control,
+};
 use super::super::middleware::auth::{AuthUser, extract_bearer_token, verify_jwt};
 use super::super::models::cv::sanitize_text_or_html;
 use super::super::models::post::{
@@ -116,6 +119,14 @@ fn optional_viewer_id(headers: &HeaderMap, secret: &str) -> Option<Uuid> {
         .and_then(|raw| extract_bearer_token(Some(raw)))
         .and_then(|tok| verify_jwt(tok, secret).ok())
         .map(|u| u.id)
+}
+
+fn public_or_private_cache_control(headers: &HeaderMap, viewer_id: Option<Uuid>) -> &'static str {
+    if viewer_id.is_some() || headers.contains_key(header::AUTHORIZATION) {
+        CACHE_CONTROL_PRIVATE_NO_STORE
+    } else {
+        CACHE_CONTROL_PUBLIC_SWR
+    }
 }
 
 fn attach_author_profile_to_json_with_options(
@@ -1003,6 +1014,37 @@ fn parse_update_post_input(
     })
 }
 
+/// Fast-path SQL `LIMIT`/`OFFSET` extraction for standard positive finite pagination queries
+/// (`current_page >= 1 && per_page > 0`), preserving exact ECMA-262 `Array.prototype.slice` semantics.
+fn compute_fast_sql_page_bounds(
+    page_number: &JsQueryParam,
+    page_size: &JsQueryParam,
+) -> Option<(i64, i64, f64, f64)> {
+    if !(page_number.is_truthy() && page_size.is_truthy()) {
+        return None;
+    }
+    let current_page = page_number.to_js_number();
+    let per_page = page_size.to_js_number();
+    if !(current_page.is_finite() && per_page.is_finite() && current_page >= 1.0 && per_page > 0.0)
+    {
+        return None;
+    }
+    let start_f = js_to_integer_or_infinity((current_page - 1.0) * per_page);
+    let end_f = js_to_integer_or_infinity((current_page - 1.0) * per_page + per_page);
+    if start_f.is_finite()
+        && end_f.is_finite()
+        && start_f >= 0.0
+        && end_f >= start_f
+        && end_f <= i64::MAX as f64
+    {
+        let offset = start_f as i64;
+        let limit = (end_f as i64).saturating_sub(offset);
+        Some((limit, offset, current_page, per_page))
+    } else {
+        None
+    }
+}
+
 /// `GET /api/Posts` (`PostsController.js:7-34`).
 async fn list_posts(
     State(state): State<AppState>,
@@ -1011,24 +1053,58 @@ async fn list_posts(
 ) -> Result<Response, AppError> {
     let (page_number, page_size) = parse_pagination_query(raw_query.as_deref());
     let viewer_id = optional_viewer_id(&headers, &state.config.access_token_secret);
+    let cache_control = public_or_private_cache_control(&headers, viewer_id);
 
-    let docs = PostDoc::list_active(&state.db).await?;
-
-    if let Some(page) = compute_pagination(docs.len(), &page_number, &page_size) {
-        let posts =
-            enrich_posts_with_authors(&state.db, &docs[page.range], viewer_id, false).await?;
+    if let Some((limit, offset, current_page, per_page)) =
+        compute_fast_sql_page_bounds(&page_number, &page_size)
+    {
+        let (docs, total_posts) =
+            PostDoc::list_active_summaries_page(&state.db, limit, offset).await?;
+        let posts = enrich_posts_with_authors(&state.db, &docs, viewer_id, false).await?;
+        let total_page = js_f64_to_json((total_posts as f64 / per_page).ceil());
         let resp = PaginatedPostsResponse {
             posts,
-            total_posts: page.total_posts,
-            total_page: page.total_page,
-            current_page: page.current_page,
+            total_posts,
+            total_page,
+            current_page: js_f64_to_json(current_page),
         };
-        Ok(express_json(StatusCode::OK, &resp))
-    } else {
-        let posts = enrich_posts_with_authors(&state.db, &docs, viewer_id, false).await?;
-        let resp = PostsListResponse { posts };
-        Ok(express_json(StatusCode::OK, &resp))
+        return Ok(with_cache_control(
+            express_json(StatusCode::OK, &resp),
+            cache_control,
+        ));
     }
+
+    if page_number.is_truthy() && page_size.is_truthy() {
+        let total_posts = PostDoc::count_active(&state.db).await?;
+        if let Some(page) = compute_pagination(total_posts, &page_number, &page_size) {
+            let docs = if page.range.is_empty() {
+                Vec::new()
+            } else {
+                let limit = i64::try_from(page.range.len()).unwrap_or(i64::MAX);
+                let offset = i64::try_from(page.range.start).unwrap_or(i64::MAX);
+                PostDoc::list_active_summaries(&state.db, Some((limit, offset))).await?
+            };
+            let posts = enrich_posts_with_authors(&state.db, &docs, viewer_id, false).await?;
+            let resp = PaginatedPostsResponse {
+                posts,
+                total_posts: page.total_posts,
+                total_page: page.total_page,
+                current_page: page.current_page,
+            };
+            return Ok(with_cache_control(
+                express_json(StatusCode::OK, &resp),
+                cache_control,
+            ));
+        }
+    }
+
+    let docs = PostDoc::list_active_summaries(&state.db, None).await?;
+    let posts = enrich_posts_with_authors(&state.db, &docs, viewer_id, false).await?;
+    let resp = PostsListResponse { posts };
+    Ok(with_cache_control(
+        express_json(StatusCode::OK, &resp),
+        cache_control,
+    ))
 }
 
 /// `GET /api/Posts/:slug` (`PostsController.js:37-49`), resolving by UUID `id`, exact `slug`, or normalized `slug`.
@@ -1047,19 +1123,26 @@ async fn post_detail(
     };
 
     let viewer_id = optional_viewer_id(&headers, &state.config.access_token_secret);
+    let cache_control = public_or_private_cache_control(&headers, viewer_id);
     let enriched = enrich_posts_with_authors(&state.db, &[post], viewer_id, true).await?;
     let json = enriched.into_iter().next().unwrap_or(Value::Null);
-    Ok(express_json(StatusCode::OK, &json))
+    Ok(with_cache_control(
+        express_json(StatusCode::OK, &json),
+        cache_control,
+    ))
 }
 
-/// `GET /api/me/posts` (authenticated): list all active posts authored by the logged-in user.
+/// `GET /api/me/posts` (authenticated): list all active post summaries authored by the logged-in user.
 async fn list_my_posts(
     State(state): State<AppState>,
     AuthUser(auth_user): AuthUser,
 ) -> Result<Response, AppError> {
-    let docs = PostDoc::list_all_active_by_user(&state.db, auth_user.id).await?;
-    let posts = enrich_posts_with_authors(&state.db, &docs, Some(auth_user.id), true).await?;
-    Ok(express_json(StatusCode::OK, &PostsListResponse { posts }))
+    let docs = PostDoc::list_all_active_summaries_by_user(&state.db, auth_user.id).await?;
+    let posts = enrich_posts_with_authors(&state.db, &docs, Some(auth_user.id), false).await?;
+    Ok(with_cache_control(
+        express_json(StatusCode::OK, &PostsListResponse { posts }),
+        CACHE_CONTROL_PRIVATE_NO_STORE,
+    ))
 }
 
 /// `PUT`/`PATCH /api/Posts/:slug` (authenticated owner only): update an existing post while keeping `slug` immutable.
@@ -2254,6 +2337,52 @@ mod tests {
         assert!(
             allow_methods.split(',').any(|m| m.trim() == "DELETE"),
             "expected DELETE in Access-Control-Allow-Methods, got {allow_methods:?}"
+        );
+    }
+
+    #[test]
+    fn fast_sql_pagination_bounds_match_js_pagination_and_cache_control_guards_auth() {
+        let s = |v: &str| JsQueryParam::Single(v.to_string());
+        assert_eq!(
+            compute_fast_sql_page_bounds(&s("1"), &s("6")),
+            Some((6, 0, 1.0, 6.0))
+        );
+        assert_eq!(
+            compute_fast_sql_page_bounds(&s("2"), &s("6")),
+            Some((6, 6, 2.0, 6.0))
+        );
+        assert_eq!(
+            compute_fast_sql_page_bounds(&s("1.9"), &s("2")),
+            Some((2, 1, 1.9, 2.0))
+        );
+        assert_eq!(
+            compute_fast_sql_page_bounds(&s("1"), &s("0.5")),
+            Some((0, 0, 1.0, 0.5))
+        );
+        // Non-positive, NaN, Infinity, or missing params fall back cleanly.
+        assert!(compute_fast_sql_page_bounds(&s("0"), &s("6")).is_none());
+        assert!(compute_fast_sql_page_bounds(&s("-1"), &s("6")).is_none());
+        assert!(compute_fast_sql_page_bounds(&s("1"), &s("0")).is_none());
+        assert!(compute_fast_sql_page_bounds(&s("1"), &s("Infinity")).is_none());
+        assert!(compute_fast_sql_page_bounds(&s("abc"), &s("6")).is_none());
+        assert!(compute_fast_sql_page_bounds(&JsQueryParam::Missing, &s("6")).is_none());
+
+        let anon_headers = HeaderMap::new();
+        assert_eq!(
+            public_or_private_cache_control(&anon_headers, None),
+            CACHE_CONTROL_PUBLIC_SWR
+        );
+        assert_eq!(
+            public_or_private_cache_control(&anon_headers, Some(Uuid::from_u128(1))),
+            CACHE_CONTROL_PRIVATE_NO_STORE
+        );
+        let mut auth_headers = HeaderMap::new();
+        if let Ok(val) = axum::http::HeaderValue::from_str("Bearer fake.jwt") {
+            auth_headers.insert(header::AUTHORIZATION, val);
+        }
+        assert_eq!(
+            public_or_private_cache_control(&auth_headers, None),
+            CACHE_CONTROL_PRIVATE_NO_STORE
         );
     }
 }

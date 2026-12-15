@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
+use deadpool_postgres::{GenericClient, Object};
 use serde::Serialize;
 use tokio_postgres::Row;
 use uuid::Uuid;
@@ -294,9 +295,11 @@ impl ChatConversationDoc {
         }
     }
 
-    /// Find a single conversation by UUID `id`.
-    pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>, AppError> {
-        let client = pool.get().await?;
+    /// Find a single conversation by UUID `id` using an existing client.
+    pub async fn find_by_id_client(
+        client: &impl GenericClient,
+        id: Uuid,
+    ) -> Result<Option<Self>, AppError> {
         let sql = format!(
             "SELECT {CONVERSATION_SELECT_COLUMNS} FROM chat_conversations WHERE id = $1 LIMIT 1"
         );
@@ -304,13 +307,18 @@ impl ChatConversationDoc {
         Ok(row.as_ref().map(Self::from_row))
     }
 
-    /// Check whether `user_id` is a member of `conversation_id`.
-    pub async fn is_member(
-        pool: &PgPool,
+    /// Find a single conversation by UUID `id`.
+    pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>, AppError> {
+        let client = pool.get().await?;
+        Self::find_by_id_client(&client, id).await
+    }
+
+    /// Check whether `user_id` is a member of `conversation_id` using an existing client.
+    pub async fn is_member_client(
+        client: &impl GenericClient,
         conversation_id: Uuid,
         user_id: Uuid,
     ) -> Result<bool, AppError> {
-        let client = pool.get().await?;
         let row = client
             .query_one(
                 "SELECT EXISTS ( \
@@ -323,15 +331,25 @@ impl ChatConversationDoc {
         Ok(row.try_get(0).unwrap_or(false))
     }
 
-    /// Batch-fetch all members (joined with `users`) for a slice of conversation IDs.
-    pub async fn list_members_for_conversations(
+    /// Check whether `user_id` is a member of `conversation_id`.
+    #[allow(dead_code)]
+    pub async fn is_member(
         pool: &PgPool,
+        conversation_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<bool, AppError> {
+        let client = pool.get().await?;
+        Self::is_member_client(&client, conversation_id, user_id).await
+    }
+
+    /// Batch-fetch all members (joined with `users`) for a slice of conversation IDs using an existing client.
+    pub async fn list_members_for_conversations_client(
+        client: &impl GenericClient,
         conversation_ids: &[Uuid],
     ) -> Result<HashMap<Uuid, Vec<ChatParticipantJson>>, AppError> {
         if conversation_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let client = pool.get().await?;
         let rows = client
             .query(
                 "SELECT cm.conversation_id, cm.user_id, cm.role, \
@@ -373,15 +391,25 @@ impl ChatConversationDoc {
         Ok(grouped)
     }
 
-    /// List up to `limit` conversations for `user_id` sorted newest-activity-first,
-    /// returning each `(ChatConversationDoc, unread_count)`.
-    pub async fn list_for_user(
+    /// Batch-fetch all members (joined with `users`) for a slice of conversation IDs.
+    pub async fn list_members_for_conversations(
         pool: &PgPool,
+        conversation_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<ChatParticipantJson>>, AppError> {
+        if conversation_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let client = pool.get().await?;
+        Self::list_members_for_conversations_client(&client, conversation_ids).await
+    }
+
+    /// List up to `limit` conversations for `user_id` sorted newest-activity-first using an existing client.
+    pub async fn list_for_user_client(
+        client: &impl GenericClient,
         user_id: Uuid,
         limit: i64,
     ) -> Result<Vec<(Self, u64)>, AppError> {
         let clamped_limit = limit.clamp(1, 100);
-        let client = pool.get().await?;
         let rows = client
             .query(
                 "SELECT c.id, c.kind, c.title, c.last_message_preview, c.last_message_sender_id, \
@@ -412,9 +440,23 @@ impl ChatConversationDoc {
         Ok(results)
     }
 
-    /// Count total unread messages across ALL conversations for `user_id`.
-    pub async fn count_total_unread(pool: &PgPool, user_id: Uuid) -> Result<u64, AppError> {
+    /// List up to `limit` conversations for `user_id` sorted newest-activity-first,
+    /// returning each `(ChatConversationDoc, unread_count)`.
+    #[allow(dead_code)]
+    pub async fn list_for_user(
+        pool: &PgPool,
+        user_id: Uuid,
+        limit: i64,
+    ) -> Result<Vec<(Self, u64)>, AppError> {
         let client = pool.get().await?;
+        Self::list_for_user_client(&client, user_id, limit).await
+    }
+
+    /// Count total unread messages across ALL conversations for `user_id` using an existing client.
+    pub async fn count_total_unread_client(
+        client: &impl GenericClient,
+        user_id: Uuid,
+    ) -> Result<u64, AppError> {
         let row = client
             .query_one(
                 "SELECT COUNT(msg.id)::BIGINT \
@@ -431,15 +473,21 @@ impl ChatConversationDoc {
         Ok(u64::try_from(count).unwrap_or(0))
     }
 
-    /// Batch-compute total unread messages across all conversations for each user in `user_ids`.
-    pub async fn count_total_unread_for_users(
-        pool: &PgPool,
+    /// Count total unread messages across ALL conversations for `user_id`.
+    pub async fn count_total_unread(pool: &PgPool, user_id: Uuid) -> Result<u64, AppError> {
+        let client = pool.get().await?;
+        Self::count_total_unread_client(&client, user_id).await
+    }
+
+    /// Batch-compute total unread messages across all conversations for each user in `user_ids`
+    /// using an existing client.
+    pub async fn count_total_unread_for_users_client(
+        client: &impl GenericClient,
         user_ids: &[Uuid],
     ) -> Result<HashMap<Uuid, u64>, AppError> {
         if user_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let client = pool.get().await?;
         let rows = client
             .query(
                 "SELECT m.user_id, COUNT(msg.id)::BIGINT AS unread_count \
@@ -462,12 +510,24 @@ impl ChatConversationDoc {
         Ok(counts)
     }
 
-    /// Compute unread message count within `conversation_id` for each member of that conversation.
-    pub async fn count_unread_per_member(
+    /// Batch-compute total unread messages across all conversations for each user in `user_ids`.
+    #[allow(dead_code)]
+    pub async fn count_total_unread_for_users(
         pool: &PgPool,
+        user_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, u64>, AppError> {
+        if user_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let client = pool.get().await?;
+        Self::count_total_unread_for_users_client(&client, user_ids).await
+    }
+
+    /// Compute unread message count within `conversation_id` for each member using an existing client.
+    pub async fn count_unread_per_member_client(
+        client: &impl GenericClient,
         conversation_id: Uuid,
     ) -> Result<HashMap<Uuid, u64>, AppError> {
-        let client = pool.get().await?;
         let rows = client
             .query(
                 "SELECT m.user_id, COUNT(msg.id)::BIGINT AS unread_count \
@@ -488,6 +548,16 @@ impl ChatConversationDoc {
             counts.insert(uid, u64::try_from(cnt).unwrap_or(0));
         }
         Ok(counts)
+    }
+
+    /// Compute unread message count within `conversation_id` for each member of that conversation.
+    #[allow(dead_code)]
+    pub async fn count_unread_per_member(
+        pool: &PgPool,
+        conversation_id: Uuid,
+    ) -> Result<HashMap<Uuid, u64>, AppError> {
+        let client = pool.get().await?;
+        Self::count_unread_per_member_client(&client, conversation_id).await
     }
 
     /// Atomically find or create the unique direct conversation between `caller_id` and `peer_id`.
@@ -622,13 +692,12 @@ impl ChatConversationDoc {
         Ok(())
     }
 
-    /// Mark all messages in `conversation_id` as read for `user_id` and return the new `last_read_at`.
-    pub async fn mark_read(
-        pool: &PgPool,
+    /// Mark all messages in `conversation_id` as read for `user_id` using an existing client.
+    pub async fn mark_read_client(
+        client: &impl GenericClient,
         conversation_id: Uuid,
         user_id: Uuid,
     ) -> Result<Option<DateTime<Utc>>, AppError> {
-        let client = pool.get().await?;
         let row = client
             .query_opt(
                 "UPDATE chat_members \
@@ -645,6 +714,17 @@ impl ChatConversationDoc {
             )
             .await?;
         Ok(row.and_then(|r| r.try_get::<_, DateTime<Utc>>(0).ok()))
+    }
+
+    /// Mark all messages in `conversation_id` as read for `user_id` and return the new `last_read_at`.
+    #[allow(dead_code)]
+    pub async fn mark_read(
+        pool: &PgPool,
+        conversation_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<DateTime<Utc>>, AppError> {
+        let client = pool.get().await?;
+        Self::mark_read_client(&client, conversation_id, user_id).await
     }
 }
 
@@ -730,14 +810,13 @@ impl ChatMessageDoc {
         }
     }
 
-    /// Fetch the latest `limit` messages for `conversation_id` ordered chronologically (`created_at ASC, id ASC`).
-    pub async fn list_recent(
-        pool: &PgPool,
+    /// Fetch the latest `limit` messages for `conversation_id` ordered chronologically using an existing client.
+    pub async fn list_recent_client(
+        client: &impl GenericClient,
         conversation_id: Uuid,
         limit: i64,
     ) -> Result<Vec<Self>, AppError> {
         let clamped_limit = limit.clamp(1, 200);
-        let client = pool.get().await?;
         let sql = format!(
             "SELECT * FROM ( \
                 SELECT {MESSAGE_SELECT_COLUMNS} \
@@ -754,16 +833,27 @@ impl ChatMessageDoc {
         Ok(rows.iter().map(Self::from_row).collect())
     }
 
-    /// Insert a new chat message, update `chat_conversations.last_message_*`, and bump sender's `last_read_at`
-    /// atomically inside a single PostgreSQL transaction.
-    pub async fn insert_and_touch_conversation(
+    /// Fetch the latest `limit` messages for `conversation_id` ordered chronologically (`created_at ASC, id ASC`).
+    #[allow(dead_code)]
+    pub async fn list_recent(
         pool: &PgPool,
+        conversation_id: Uuid,
+        limit: i64,
+    ) -> Result<Vec<Self>, AppError> {
+        let client = pool.get().await?;
+        Self::list_recent_client(&client, conversation_id, limit).await
+    }
+
+    /// Insert a new chat message, lock and update `chat_conversations.last_message_*`, and bump
+    /// sender's `last_read_at` atomically inside a single transaction on an existing checked-out client.
+    pub async fn insert_and_touch_conversation_client(
+        client: &mut Object,
         conversation_id: Uuid,
         sender: &ChatUserDirectoryJson,
         content: &str,
         shared_post: Option<&SharedPostInsert>,
         preview: &str,
-    ) -> Result<Self, AppError> {
+    ) -> Result<(Self, ChatConversationDoc), AppError> {
         let msg_id = generate_uuid();
         let shared_post_id = shared_post.map(|p| p.id);
         let shared_post_slug = shared_post.map(|p| p.slug.as_str());
@@ -776,8 +866,21 @@ impl ChatMessageDoc {
         let shared_post_author_username = shared_post.map(|p| p.author_username.as_str());
         let shared_post_author_full_name = shared_post.map(|p| p.author_full_name.as_str());
 
-        let mut client = pool.get().await?;
         let tx = client.transaction().await?;
+
+        // Lock the conversation row so concurrent sends serialize `MAX(created_at)` and `last_message_*`.
+        let locked = tx
+            .query_opt(
+                "SELECT id FROM chat_conversations WHERE id = $1 FOR UPDATE",
+                &[&conversation_id],
+            )
+            .await?;
+        if locked.is_none() {
+            return Err(AppError::StatusMessage(
+                StatusCode::NOT_FOUND,
+                "Conversation not found".to_string(),
+            ));
+        }
 
         let sql = format!(
             "INSERT INTO chat_messages ( \
@@ -826,23 +929,29 @@ impl ChatMessageDoc {
 
         let doc = Self::from_row(&row);
 
-        tx.execute(
+        let update_conv_sql = format!(
             "UPDATE chat_conversations \
              SET last_message_id = $2, \
                  last_message_preview = $3, \
                  last_message_sender_id = $4, \
                  last_message_at = $5, \
                  updated_at = $5 \
-             WHERE id = $1",
-            &[
-                &conversation_id,
-                &doc.id,
-                &preview,
-                &sender.id,
-                &doc.created_at,
-            ],
-        )
-        .await?;
+             WHERE id = $1 \
+             RETURNING {CONVERSATION_SELECT_COLUMNS}"
+        );
+        let conv_row = tx
+            .query_one(
+                &update_conv_sql,
+                &[
+                    &conversation_id,
+                    &doc.id,
+                    &preview,
+                    &sender.id,
+                    &doc.created_at,
+                ],
+            )
+            .await?;
+        let updated_conv = ChatConversationDoc::from_row(&conv_row);
 
         tx.execute(
             "UPDATE chat_members \
@@ -853,6 +962,30 @@ impl ChatMessageDoc {
         .await?;
 
         tx.commit().await?;
+        Ok((doc, updated_conv))
+    }
+
+    /// Insert a new chat message, update `chat_conversations.last_message_*`, and bump sender's `last_read_at`
+    /// atomically inside a single PostgreSQL transaction.
+    #[allow(dead_code)]
+    pub async fn insert_and_touch_conversation(
+        pool: &PgPool,
+        conversation_id: Uuid,
+        sender: &ChatUserDirectoryJson,
+        content: &str,
+        shared_post: Option<&SharedPostInsert>,
+        preview: &str,
+    ) -> Result<Self, AppError> {
+        let mut client = pool.get().await?;
+        let (doc, _) = Self::insert_and_touch_conversation_client(
+            &mut client,
+            conversation_id,
+            sender,
+            content,
+            shared_post,
+            preview,
+        )
+        .await?;
         Ok(doc)
     }
 }

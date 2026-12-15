@@ -1,7 +1,7 @@
 //! `/api/me/cv` (authenticated owner CRUD), `/api/cv` (public CV index), and `/api/cv/{username}` (public CV lookup) handlers.
 
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use axum::routing::get;
@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::super::error::{AppError, AppJson, express_json};
+use super::super::error::{
+    AppError, AppJson, CACHE_CONTROL_PRIVATE_NO_STORE, CACHE_CONTROL_PUBLIC_SWR, express_json,
+    with_cache_control,
+};
 use super::super::middleware::auth::{AuthUser, extract_bearer_token, verify_jwt};
 use super::super::models::cv::{
     CvEnvelopeResponse, CvProfile, PublicCvIndexEntry, PublicUserSummary, is_reserved_username,
@@ -57,12 +60,23 @@ struct CvSaveResponse {
     updated_at: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PublicCvQuery {
+    include_posts: Option<String>,
+}
+
+fn should_include_posts(raw: Option<&str>) -> bool {
+    !raw.map(str::trim)
+        .is_some_and(|v| v.eq_ignore_ascii_case("false") || v == "0")
+}
+
 async fn fetch_user_posts(
     state: &AppState,
     user_id: Uuid,
     is_owner: bool,
 ) -> Result<Vec<Value>, AppError> {
-    let posts = PostDoc::list_active_by_user(&state.db, user_id, MAX_CV_POSTS).await?;
+    let posts = PostDoc::list_active_summaries_by_user(&state.db, user_id, MAX_CV_POSTS).await?;
     Ok(posts
         .iter()
         .map(|post| {
@@ -88,8 +102,10 @@ async fn get_my_cv(
         ));
     };
 
-    let (cv, is_customized, updated_at) = load_cv_for_user(&state.db, &user).await?;
-    let posts = fetch_user_posts(&state, user.id, true).await?;
+    let ((cv, is_customized, updated_at), posts) = tokio::try_join!(
+        load_cv_for_user(&state.db, &user),
+        fetch_user_posts(&state, user.id, true),
+    )?;
 
     let resp = CvEnvelopeResponse {
         user: PublicUserSummary::from_user(&user),
@@ -99,7 +115,10 @@ async fn get_my_cv(
         is_owner: true,
         updated_at,
     };
-    Ok(express_json(StatusCode::OK, &resp))
+    Ok(with_cache_control(
+        express_json(StatusCode::OK, &resp),
+        CACHE_CONTROL_PRIVATE_NO_STORE,
+    ))
 }
 
 /// `PUT /api/me/cv` — validate, sanitize, and upsert the authenticated user's customizable CV.
@@ -177,6 +196,7 @@ async fn list_public_cvs(State(state): State<AppState>) -> Result<Response, AppE
 async fn get_public_cv(
     State(state): State<AppState>,
     Path(raw_username): Path<String>,
+    Query(query): Query<PublicCvQuery>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let username = raw_username.trim();
@@ -201,8 +221,16 @@ async fn get_public_cv(
         .and_then(|tok| verify_jwt(tok, &state.config.access_token_secret).ok())
         .map(|u| u.id);
     let is_owner = viewer_id == Some(user.id);
+    let include_posts = should_include_posts(query.include_posts.as_deref());
 
-    let (cv, is_customized, updated_at) = load_cv_for_user(&state.db, &user).await?;
+    let ((cv, is_customized, updated_at), fetched_posts) = if include_posts {
+        tokio::try_join!(
+            load_cv_for_user(&state.db, &user),
+            fetch_user_posts(&state, user.id, is_owner),
+        )?
+    } else {
+        (load_cv_for_user(&state.db, &user).await?, Vec::new())
+    };
 
     if !cv.is_published && !is_owner {
         return Err(AppError::StatusMessage(
@@ -211,8 +239,8 @@ async fn get_public_cv(
         ));
     }
 
-    let posts = if cv.theme.show_posts {
-        fetch_user_posts(&state, user.id, is_owner).await?
+    let posts = if include_posts && cv.theme.show_posts {
+        fetched_posts
     } else {
         Vec::new()
     };
@@ -225,7 +253,15 @@ async fn get_public_cv(
         is_owner,
         updated_at,
     };
-    Ok(express_json(StatusCode::OK, &resp))
+    let cache_control = if viewer_id.is_some() || headers.contains_key(header::AUTHORIZATION) {
+        CACHE_CONTROL_PRIVATE_NO_STORE
+    } else {
+        CACHE_CONTROL_PUBLIC_SWR
+    };
+    Ok(with_cache_control(
+        express_json(StatusCode::OK, &resp),
+        cache_control,
+    ))
 }
 
 #[cfg(test)]
@@ -395,5 +431,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn should_include_posts_defaults_true_and_honors_false_variants() {
+        assert!(should_include_posts(None));
+        assert!(should_include_posts(Some("")));
+        assert!(should_include_posts(Some("true")));
+        assert!(should_include_posts(Some("1")));
+        assert!(!should_include_posts(Some("false")));
+        assert!(!should_include_posts(Some("FALSE")));
+        assert!(!should_include_posts(Some(" false ")));
+        assert!(!should_include_posts(Some("0")));
     }
 }

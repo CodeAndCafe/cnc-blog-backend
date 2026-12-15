@@ -40,8 +40,8 @@ async fn main() -> ExitCode {
     let _ = dotenvy::dotenv();
     units::init_tracing();
 
-    let app = match units::init_router().await {
-        Ok(router) => router,
+    let (app, realtime) = match units::init_router().await {
+        Ok(parts) => parts,
         Err(err) => {
             eprintln!("Startup failed: {err}");
             return ExitCode::FAILURE;
@@ -63,7 +63,10 @@ async fn main() -> ExitCode {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        realtime.trigger_shutdown();
+    })
     .await
     {
         eprintln!("Server error: {err}");

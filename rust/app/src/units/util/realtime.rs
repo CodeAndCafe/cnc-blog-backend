@@ -2,7 +2,7 @@
 //! for post comments, per-user notifications, and direct/group chat.
 
 use serde::Serialize;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use super::models::chat::{ChatConversationViewJson, ChatMessageViewJson};
@@ -10,6 +10,12 @@ use super::models::comment::CommentViewJson;
 use super::models::notification::NotificationViewJson;
 
 const STREAM_CHANNEL_CAPACITY: usize = 512;
+
+/// SSE event name emitted when a broadcast subscriber lags behind and should resync via REST.
+pub const SSE_RESYNC_EVENT: &str = "resync";
+
+/// SSE data payload emitted for `SSE_RESYNC_EVENT`.
+pub const SSE_RESYNC_DATA: &str = r#"{"resync":true}"#;
 
 /// Broadcast payload sent over `GET /api/posts/{slug}/comments/stream` (`event: comment`).
 #[derive(Debug, Clone, Serialize)]
@@ -69,6 +75,7 @@ pub struct RealtimeHub {
     comment_tx: broadcast::Sender<CommentStreamEvent>,
     notification_tx: broadcast::Sender<NotificationStreamEvent>,
     chat_tx: broadcast::Sender<ChatStreamEvent>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl Default for RealtimeHub {
@@ -83,11 +90,29 @@ impl RealtimeHub {
         let (comment_tx, _) = broadcast::channel(STREAM_CHANNEL_CAPACITY);
         let (notification_tx, _) = broadcast::channel(STREAM_CHANNEL_CAPACITY);
         let (chat_tx, _) = broadcast::channel(STREAM_CHANNEL_CAPACITY);
+        let (shutdown_tx, _) = watch::channel(false);
         Self {
             comment_tx,
             notification_tx,
             chat_tx,
+            shutdown_tx,
         }
+    }
+
+    /// Subscribe to the graceful-shutdown signal (`true` means close open SSE streams promptly).
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    /// Signal all active SSE streams to terminate promptly during graceful server shutdown.
+    pub fn trigger_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Check whether graceful shutdown has already been triggered.
+    #[cfg(test)]
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown_tx.borrow()
     }
 
     /// Publish a comment mutation event to all active comment SSE subscribers.
@@ -203,5 +228,40 @@ mod tests {
             assert!(val.get("conversation").is_none());
             assert!(val.get("message").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn realtime_hub_shutdown_wakes_subscribers_and_lag_is_detectable() {
+        let hub = RealtimeHub::new();
+        assert!(!hub.is_shutting_down());
+        let mut shutdown_rx = hub.subscribe_shutdown();
+        assert!(!*shutdown_rx.borrow());
+
+        hub.trigger_shutdown();
+        assert!(hub.is_shutting_down());
+        assert!(shutdown_rx.changed().await.is_ok());
+        assert!(*shutdown_rx.borrow());
+
+        // Overflowing STREAM_CHANNEL_CAPACITY produces RecvError::Lagged so SSE emits `event: resync`.
+        let mut lagged_rx = hub.subscribe_chat();
+        let uid = Uuid::new_v4();
+        for _ in 0..=STREAM_CHANNEL_CAPACITY {
+            hub.publish_chat(ChatStreamEvent {
+                recipient_user_id: uid,
+                kind: "conversation_read",
+                total_unread: 0,
+                conversation: None,
+                message: None,
+                conversation_id: None,
+                reader_user_id: None,
+                last_read_at: None,
+            });
+        }
+        assert!(matches!(
+            lagged_rx.recv().await,
+            Err(broadcast::error::RecvError::Lagged(_))
+        ));
+        assert_eq!(SSE_RESYNC_EVENT, "resync");
+        assert_eq!(SSE_RESYNC_DATA, r#"{"resync":true}"#);
     }
 }

@@ -129,12 +129,20 @@ impl UserDoc {
         }
     }
 
-    /// Find a user by UUID `id`.
-    pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>, AppError> {
-        let client = pool.get().await?;
+    /// Find a user by UUID `id` using an existing pooled client or transaction.
+    pub async fn find_by_id_client(
+        client: &impl GenericClient,
+        id: Uuid,
+    ) -> Result<Option<Self>, AppError> {
         let sql = format!("SELECT {USER_SELECT_COLUMNS} FROM users WHERE id = $1 LIMIT 1");
         let row = client.query_opt(&sql, &[&id]).await?;
         Ok(row.as_ref().map(Self::from_row))
+    }
+
+    /// Find a user by UUID `id`.
+    pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>, AppError> {
+        let client = pool.get().await?;
+        Self::find_by_id_client(&client, id).await
     }
 
     /// Batch-load users by UUID list (`WHERE id = ANY($1)`).
