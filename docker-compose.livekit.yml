@@ -20,7 +20,7 @@
 
 services:
   livekit:
-    image: livekit/livekit-server:v1.8
+    image: livekit/livekit-server:v1.14
     restart: unless-stopped
     environment:
       # Must match LIVEKIT_API_KEY and LIVEKIT_API_SECRET set on cnc-blog-backend
