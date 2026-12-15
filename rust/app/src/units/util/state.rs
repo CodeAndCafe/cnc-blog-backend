@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use super::config::AppConfig;
 use super::db::{self, PgPool};
 use super::realtime::RealtimeHub;
+use super::s3::S3Client;
 
 /// Shared application state injected into every Axum handler.
 #[derive(Clone)]
@@ -22,6 +23,7 @@ pub struct AppState {
     pub start_time: Instant,
     pub images_dir: PathBuf,
     pub realtime: RealtimeHub,
+    pub s3: Option<S3Client>,
 }
 
 impl FromRef<AppState> for Key {
@@ -70,6 +72,10 @@ pub async fn build_state_with_config(config: AppConfig) -> Result<AppState, Stri
         .map_err(|e| format!("failed to connect to PostgreSQL: {e}"))?;
 
     let http_client = build_oidc_http_client()?;
+    let s3 = match &config.s3 {
+        Some(s3_cfg) => Some(S3Client::new(s3_cfg.clone())?),
+        None => None,
+    };
 
     let cookie_key = derive_cookie_key(&config.session_secret);
     let images_dir = config.images_dir.clone();
@@ -82,6 +88,7 @@ pub async fn build_state_with_config(config: AppConfig) -> Result<AppState, Stri
         start_time: Instant::now(),
         images_dir,
         realtime: RealtimeHub::new(),
+        s3,
     })
 }
 
@@ -122,6 +129,7 @@ mod tests {
             images_dir: std::env::temp_dir().join("cnc_blog_test_failfast_images"),
             rauthy: None,
             livekit: None,
+            s3: None,
         };
         let err = build_state_with_config(cfg).await.err();
         assert!(

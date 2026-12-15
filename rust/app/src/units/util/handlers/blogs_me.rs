@@ -346,6 +346,7 @@ mod tests {
             images_dir: PathBuf::from("src/images"),
             rauthy: None,
             livekit: None,
+            s3: None,
         });
         let state = AppState {
             cookie_key: derive_cookie_key(&config.session_secret),
@@ -355,6 +356,7 @@ mod tests {
             start_time: Instant::now(),
             images_dir: PathBuf::from("src/images"),
             realtime: crate::units::util::realtime::RealtimeHub::new(),
+            s3: None,
         };
         let router = routes()
             .method_not_allowed_fallback(express_not_found_handler)

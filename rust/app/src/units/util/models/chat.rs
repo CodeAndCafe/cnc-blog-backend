@@ -18,6 +18,10 @@ use super::{format_js_iso, generate_uuid};
 pub const MAX_CHAT_MESSAGE_CHARS: usize = 4_000;
 pub const MAX_GROUP_TITLE_CHARS: usize = 80;
 pub const MAX_GROUP_MEMBERS: usize = 50;
+pub const MAX_EMOJI_SCALARS: usize = 16;
+pub const MAX_EMOJI_UTF8_BYTES: usize = 32;
+pub const MAX_DISTINCT_REACTIONS_PER_MESSAGE: usize = 20;
+const MAX_ATTACHMENT_FILENAME_CHARS: usize = 180;
 const MAX_PREVIEW_CHARS: usize = 140;
 
 const CONVERSATION_SELECT_COLUMNS: &str = "id, kind, title, last_message_preview, \
@@ -27,6 +31,9 @@ const MESSAGE_SELECT_COLUMNS: &str = "id, conversation_id, sender_id, sender_use
     sender_full_name, sender_avatar_url, content, shared_post_id, shared_post_slug, \
     shared_post_title, shared_post_description, shared_post_image, shared_post_categories, \
     shared_post_author_username, shared_post_author_full_name, created_at";
+
+const ATTACHMENT_SELECT_COLUMNS: &str = "id, conversation_id, message_id, uploader_id, \
+    storage_backend, storage_bucket, storage_key, file_name, mime_type, size_bytes, kind, created_at";
 
 /// Member entry inside a direct or group conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -80,6 +87,28 @@ pub struct SharedPostPreviewJson {
     pub author_full_name: String,
 }
 
+/// Private chat file attachment metadata returned by REST and SSE (never exposes raw S3 URLs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAttachmentViewJson {
+    pub id: Uuid,
+    pub file_name: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub kind: String,
+    pub download_url: String,
+}
+
+/// Aggregated emoji reaction pill on a chat message (ordered by earliest `MIN(created_at) ASC, emoji ASC`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatReactionSummaryJson {
+    pub emoji: String,
+    pub count: usize,
+    pub user_ids: Vec<Uuid>,
+    pub reacted_by_me: bool,
+}
+
 /// JSON DTO for a single chat message returned by REST and SSE.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,6 +119,10 @@ pub struct ChatMessageViewJson {
     pub content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared_post: Option<SharedPostPreviewJson>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ChatAttachmentViewJson>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<ChatReactionSummaryJson>,
     pub created_at: String,
 }
 
@@ -160,6 +193,38 @@ pub struct SharedPostInsert {
     pub author_full_name: String,
 }
 
+/// Persistent row inside PostgreSQL `chat_attachments`.
+#[derive(Debug, Clone)]
+pub struct ChatAttachmentDoc {
+    pub id: Uuid,
+    pub conversation_id: Uuid,
+    pub message_id: Uuid,
+    #[allow(dead_code)]
+    pub uploader_id: Uuid,
+    pub storage_backend: String,
+    pub storage_bucket: String,
+    pub storage_key: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub kind: String,
+    #[allow(dead_code)]
+    pub created_at: DateTime<Utc>,
+}
+
+/// Staged attachment record to insert atomically alongside a `chat_messages` row.
+#[derive(Debug, Clone)]
+pub struct ChatAttachmentInsert {
+    pub id: Uuid,
+    pub storage_backend: String,
+    pub storage_bucket: String,
+    pub storage_key: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub kind: String,
+}
+
 /// Build the canonical `"<min_uuid>:<max_uuid>"` uniqueness key for direct conversations.
 pub fn direct_pair_key(a: Uuid, b: Uuid) -> String {
     if a <= b {
@@ -224,6 +289,179 @@ pub fn make_message_preview(content: &str, shared_post_title: Option<&str>) -> S
     } else {
         String::new()
     }
+}
+
+/// Sanitize a display/storage attachment filename: extract basename, strip control chars/quotes/slashes,
+/// avoid dotfile/traversal names, and bound length while preserving extension.
+pub fn sanitize_attachment_filename(raw: &str) -> String {
+    let base = raw.rsplit_once(['/', '\\']).map_or(raw, |(_, name)| name);
+    let cleaned: String = base
+        .chars()
+        .filter(|&ch| !ch.is_control() && ch != '"' && ch != '\\' && ch != '/')
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.').trim();
+    if trimmed.is_empty() {
+        return "attachment".to_string();
+    }
+    if trimmed.chars().count() <= MAX_ATTACHMENT_FILENAME_CHARS {
+        return trimmed.to_string();
+    }
+    if let Some((stem, ext)) = trimmed.rsplit_once('.')
+        && !ext.is_empty()
+        && ext.chars().count() <= 16
+        && !stem.is_empty()
+    {
+        let max_stem = MAX_ATTACHMENT_FILENAME_CHARS.saturating_sub(ext.chars().count() + 1);
+        let truncated_stem: String = stem.chars().take(max_stem).collect();
+        let truncated_stem = truncated_stem.trim_end();
+        if !truncated_stem.is_empty() {
+            return format!("{truncated_stem}.{ext}");
+        }
+    }
+    let bounded: String = trimmed
+        .chars()
+        .take(MAX_ATTACHMENT_FILENAME_CHARS)
+        .collect();
+    let final_name = bounded.trim();
+    if final_name.is_empty() {
+        "attachment".to_string()
+    } else {
+        final_name.to_string()
+    }
+}
+
+/// Classify an attachment MIME type into `'image' | 'video' | 'audio' | 'file'`.
+/// Note: `image/svg+xml` is deliberately classified as `'file'` (never `'image'`).
+pub fn classify_attachment_kind(mime_type: &str) -> &'static str {
+    let base = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/avif" => "image",
+        "video/mp4" | "video/webm" | "video/quicktime" => "video",
+        "audio/mpeg" | "audio/mp4" | "audio/ogg" | "audio/wav" | "audio/webm" => "audio",
+        _ => "file",
+    }
+}
+
+/// Build `last_message_preview` for attachment messages when caption `content` is empty.
+/// Uses Vietnamese previews with zero em-dashes or en-dashes.
+pub fn make_attachment_message_preview(
+    content: &str,
+    attachments: &[ChatAttachmentInsert],
+) -> String {
+    if !content.trim().is_empty() {
+        return truncate_preview(content);
+    }
+    let count = attachments.len();
+    if count == 0 {
+        return String::new();
+    }
+    let all_images = attachments.iter().all(|att| att.kind == "image");
+    if all_images {
+        if count == 1 {
+            truncate_preview(&format!("Đã gửi hình ảnh: {}", attachments[0].file_name))
+        } else {
+            format!("Đã gửi {count} hình ảnh")
+        }
+    } else if count == 1 {
+        truncate_preview(&format!("Đã gửi tệp: {}", attachments[0].file_name))
+    } else {
+        format!("Đã gửi {count} tệp")
+    }
+}
+
+/// Validate and normalize a chat reaction emoji: reject control characters anywhere in the input,
+/// trim leading/trailing spaces, require non-empty, reject internal whitespace, and cap at
+/// `MAX_EMOJI_SCALARS` (16 Unicode scalars) and `MAX_EMOJI_UTF8_BYTES` (32 UTF-8 bytes).
+pub fn validate_reaction_emoji(raw: &str) -> Result<String, AppError> {
+    if raw.chars().any(char::is_control) {
+        return Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            "Emoji must not contain control characters".to_string(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            "Emoji is required".to_string(),
+        ));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            "Emoji must not contain whitespace".to_string(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_EMOJI_SCALARS || trimmed.len() > MAX_EMOJI_UTF8_BYTES {
+        return Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            "Emoji exceeds maximum allowed length".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Aggregate raw `(user_id, emoji, created_at)` reaction rows into ordered `ChatReactionSummaryJson`
+/// entries sorted by earliest `MIN(created_at) ASC, emoji ASC`.
+pub fn build_reaction_summaries(
+    rows: &[(Uuid, String, DateTime<Utc>)],
+    viewer_id: Uuid,
+) -> Vec<ChatReactionSummaryJson> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut grouped: HashMap<&str, (DateTime<Utc>, Vec<Uuid>)> = HashMap::new();
+    for (uid, emoji, created_at) in rows {
+        let entry = grouped
+            .entry(emoji.as_str())
+            .or_insert_with(|| (*created_at, Vec::new()));
+        if *created_at < entry.0 {
+            entry.0 = *created_at;
+        }
+        if !entry.1.contains(uid) {
+            entry.1.push(*uid);
+        }
+    }
+    let mut entries: Vec<(&str, DateTime<Utc>, Vec<Uuid>)> = grouped
+        .into_iter()
+        .map(|(emoji, (earliest, user_ids))| (emoji, earliest, user_ids))
+        .collect();
+    entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+
+    entries
+        .into_iter()
+        .map(|(emoji, _, user_ids)| {
+            let count = user_ids.len();
+            let reacted_by_me = user_ids.contains(&viewer_id);
+            ChatReactionSummaryJson {
+                emoji: emoji.to_string(),
+                count,
+                user_ids,
+                reacted_by_me,
+            }
+        })
+        .collect()
+}
+
+/// Recompute `reacted_by_me` for a specific SSE recipient without re-querying PostgreSQL.
+pub fn personalize_reaction_summaries(
+    summaries: &[ChatReactionSummaryJson],
+    viewer_id: Uuid,
+) -> Vec<ChatReactionSummaryJson> {
+    summaries
+        .iter()
+        .map(|item| ChatReactionSummaryJson {
+            emoji: item.emoji.clone(),
+            count: item.count,
+            user_ids: item.user_ids.clone(),
+            reacted_by_me: item.user_ids.contains(&viewer_id),
+        })
+        .collect()
 }
 
 impl ChatConversationDoc {
@@ -756,8 +994,17 @@ impl ChatMessageDoc {
         }
     }
 
-    /// Build the REST / SSE JSON DTO for this chat message.
+    /// Build the REST / SSE JSON DTO for this chat message (without attachments or reactions).
     pub fn to_view_json(&self) -> ChatMessageViewJson {
+        self.to_view_json_with_extras(Vec::new(), Vec::new())
+    }
+
+    /// Build the REST / SSE JSON DTO for this chat message with attached files and reaction summaries.
+    pub fn to_view_json_with_extras(
+        &self,
+        attachments: Vec<ChatAttachmentViewJson>,
+        reactions: Vec<ChatReactionSummaryJson>,
+    ) -> ChatMessageViewJson {
         let sender_full_name = if self.sender_full_name.trim().is_empty() {
             self.sender_username.clone()
         } else {
@@ -806,8 +1053,21 @@ impl ChatMessageDoc {
             },
             content: self.content.clone(),
             shared_post,
+            attachments,
+            reactions,
             created_at: format_js_iso(self.created_at),
         }
+    }
+
+    /// Find a single chat message by UUID `id` using an existing client.
+    pub async fn find_by_id_client(
+        client: &impl GenericClient,
+        message_id: Uuid,
+    ) -> Result<Option<Self>, AppError> {
+        let sql =
+            format!("SELECT {MESSAGE_SELECT_COLUMNS} FROM chat_messages WHERE id = $1 LIMIT 1");
+        let row = client.query_opt(&sql, &[&message_id]).await?;
+        Ok(row.as_ref().map(Self::from_row))
     }
 
     /// Fetch the latest `limit` messages for `conversation_id` ordered chronologically using an existing client.
@@ -965,6 +1225,150 @@ impl ChatMessageDoc {
         Ok((doc, updated_conv))
     }
 
+    /// Atomically insert a chat message together with 1..=5 `chat_attachments`, update
+    /// `chat_conversations.last_message_*`, and bump sender's `last_read_at` inside one transaction.
+    pub async fn insert_with_attachments_and_touch_conversation_client(
+        client: &mut Object,
+        conversation_id: Uuid,
+        sender: &ChatUserDirectoryJson,
+        content: &str,
+        preview: &str,
+        attachments: &[ChatAttachmentInsert],
+    ) -> Result<(Self, ChatConversationDoc, Vec<ChatAttachmentDoc>), AppError> {
+        let msg_id = generate_uuid();
+        let empty_categories: Vec<String> = Vec::new();
+        let none_uuid: Option<Uuid> = None;
+        let none_str: Option<&str> = None;
+
+        let tx = client.transaction().await?;
+
+        let locked = tx
+            .query_opt(
+                "SELECT id FROM chat_conversations WHERE id = $1 FOR UPDATE",
+                &[&conversation_id],
+            )
+            .await?;
+        if locked.is_none() {
+            return Err(AppError::StatusMessage(
+                StatusCode::NOT_FOUND,
+                "Conversation not found".to_string(),
+            ));
+        }
+
+        let sql = format!(
+            "INSERT INTO chat_messages ( \
+                id, conversation_id, sender_id, sender_username, sender_full_name, sender_avatar_url, \
+                content, shared_post_id, shared_post_slug, shared_post_title, shared_post_description, \
+                shared_post_image, shared_post_categories, shared_post_author_username, \
+                shared_post_author_full_name, created_at \
+             ) VALUES ( \
+                $1, $2, $3, $4, $5, $6, \
+                $7, $8, $9, $10, $11, \
+                $12, $13, $14, \
+                $15, \
+                GREATEST( \
+                    clock_timestamp(), \
+                    COALESCE( \
+                        (SELECT MAX(created_at) + INTERVAL '1 microsecond' FROM chat_messages WHERE conversation_id = $2), \
+                        clock_timestamp() \
+                    ) \
+                ) \
+             ) \
+             RETURNING {MESSAGE_SELECT_COLUMNS}"
+        );
+
+        let row = tx
+            .query_one(
+                &sql,
+                &[
+                    &msg_id,
+                    &conversation_id,
+                    &sender.id,
+                    &sender.username,
+                    &sender.full_name,
+                    &sender.avatar_url,
+                    &content,
+                    &none_uuid,
+                    &none_str,
+                    &none_str,
+                    &none_str,
+                    &none_str,
+                    &empty_categories,
+                    &none_str,
+                    &none_str,
+                ],
+            )
+            .await?;
+        let doc = Self::from_row(&row);
+
+        let att_sql = format!(
+            "INSERT INTO chat_attachments ( \
+                id, conversation_id, message_id, uploader_id, storage_backend, storage_bucket, \
+                storage_key, file_name, mime_type, size_bytes, kind, created_at \
+             ) VALUES ( \
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, clock_timestamp() \
+             ) \
+             RETURNING {ATTACHMENT_SELECT_COLUMNS}"
+        );
+        let mut inserted_attachments = Vec::with_capacity(attachments.len());
+        for att in attachments {
+            let att_row = tx
+                .query_one(
+                    &att_sql,
+                    &[
+                        &att.id,
+                        &conversation_id,
+                        &doc.id,
+                        &sender.id,
+                        &att.storage_backend,
+                        &att.storage_bucket,
+                        &att.storage_key,
+                        &att.file_name,
+                        &att.mime_type,
+                        &att.size_bytes,
+                        &att.kind,
+                    ],
+                )
+                .await?;
+            inserted_attachments.push(ChatAttachmentDoc::from_row(&att_row));
+        }
+
+        let update_conv_sql = format!(
+            "UPDATE chat_conversations \
+             SET last_message_id = $2, \
+                 last_message_preview = $3, \
+                 last_message_sender_id = $4, \
+                 last_message_at = $5, \
+                 updated_at = $5 \
+             WHERE id = $1 \
+             RETURNING {CONVERSATION_SELECT_COLUMNS}"
+        );
+        let conv_row = tx
+            .query_one(
+                &update_conv_sql,
+                &[
+                    &conversation_id,
+                    &doc.id,
+                    &preview,
+                    &sender.id,
+                    &doc.created_at,
+                ],
+            )
+            .await?;
+        let updated_conv = ChatConversationDoc::from_row(&conv_row);
+
+        tx.execute(
+            "UPDATE chat_members \
+             SET last_read_at = GREATEST(last_read_at, $3) \
+             WHERE conversation_id = $1 AND user_id = $2",
+            &[&conversation_id, &sender.id, &doc.created_at],
+        )
+        .await?;
+
+        tx.commit().await?;
+        Ok((doc, updated_conv, inserted_attachments))
+    }
+
     /// Insert a new chat message, update `chat_conversations.last_message_*`, and bump sender's `last_read_at`
     /// atomically inside a single PostgreSQL transaction.
     #[allow(dead_code)]
@@ -988,6 +1392,191 @@ impl ChatMessageDoc {
         .await?;
         Ok(doc)
     }
+}
+
+impl ChatAttachmentDoc {
+    /// Decode a PostgreSQL `chat_attachments` row without panicking.
+    pub fn from_row(row: &Row) -> Self {
+        Self {
+            id: row.try_get("id").unwrap_or_else(|_| Uuid::nil()),
+            conversation_id: row
+                .try_get("conversation_id")
+                .unwrap_or_else(|_| Uuid::nil()),
+            message_id: row.try_get("message_id").unwrap_or_else(|_| Uuid::nil()),
+            uploader_id: row.try_get("uploader_id").unwrap_or_else(|_| Uuid::nil()),
+            storage_backend: row
+                .try_get("storage_backend")
+                .unwrap_or_else(|_| "s3".to_string()),
+            storage_bucket: row.try_get("storage_bucket").unwrap_or_default(),
+            storage_key: row.try_get("storage_key").unwrap_or_default(),
+            file_name: row.try_get("file_name").unwrap_or_default(),
+            mime_type: row.try_get("mime_type").unwrap_or_default(),
+            size_bytes: row.try_get("size_bytes").unwrap_or(0),
+            kind: row.try_get("kind").unwrap_or_else(|_| "file".to_string()),
+            created_at: row.try_get("created_at").unwrap_or(DateTime::UNIX_EPOCH),
+        }
+    }
+
+    /// Convert to canonical camelCase REST / SSE DTO pointing to `/api/chat/attachments/{id}/download`.
+    pub fn to_view_json(&self) -> ChatAttachmentViewJson {
+        ChatAttachmentViewJson {
+            id: self.id,
+            file_name: self.file_name.clone(),
+            mime_type: self.mime_type.clone(),
+            size_bytes: self.size_bytes,
+            kind: self.kind.clone(),
+            download_url: format!("/api/chat/attachments/{}/download", self.id),
+        }
+    }
+
+    /// Lookup a single attachment by UUID `id`.
+    pub async fn find_by_id_client(
+        client: &impl GenericClient,
+        attachment_id: Uuid,
+    ) -> Result<Option<Self>, AppError> {
+        let sql = format!(
+            "SELECT {ATTACHMENT_SELECT_COLUMNS} FROM chat_attachments WHERE id = $1 LIMIT 1"
+        );
+        let row = client.query_opt(&sql, &[&attachment_id]).await?;
+        Ok(row.as_ref().map(Self::from_row))
+    }
+
+    /// Batch-fetch all attachments for a slice of `message_ids` in a single flat `ANY($1)` query.
+    pub async fn list_for_messages_client(
+        client: &impl GenericClient,
+        message_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<ChatAttachmentViewJson>>, AppError> {
+        if message_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let sql = format!(
+            "SELECT {ATTACHMENT_SELECT_COLUMNS} \
+             FROM chat_attachments \
+             WHERE message_id = ANY($1) \
+             ORDER BY created_at ASC, id ASC"
+        );
+        let rows = client.query(&sql, &[&message_ids]).await?;
+        let mut grouped: HashMap<Uuid, Vec<ChatAttachmentViewJson>> = HashMap::new();
+        for row in rows {
+            let doc = Self::from_row(&row);
+            grouped
+                .entry(doc.message_id)
+                .or_default()
+                .push(doc.to_view_json());
+        }
+        Ok(grouped)
+    }
+}
+
+/// Batch-fetch all reactions for a slice of `message_ids` in a single flat `ANY($1)` query and
+/// aggregate them into `ChatReactionSummaryJson` lists tailored to `viewer_id`.
+pub async fn list_reactions_for_messages_client(
+    client: &impl GenericClient,
+    message_ids: &[Uuid],
+    viewer_id: Uuid,
+) -> Result<HashMap<Uuid, Vec<ChatReactionSummaryJson>>, AppError> {
+    if message_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = client
+        .query(
+            "SELECT message_id, user_id, emoji, created_at \
+             FROM chat_message_reactions \
+             WHERE message_id = ANY($1) \
+             ORDER BY created_at ASC, emoji ASC, user_id ASC",
+            &[&message_ids],
+        )
+        .await?;
+
+    let mut raw_by_msg: HashMap<Uuid, Vec<(Uuid, String, DateTime<Utc>)>> = HashMap::new();
+    for row in rows {
+        let message_id: Uuid = row.try_get("message_id").unwrap_or_else(|_| Uuid::nil());
+        let user_id: Uuid = row.try_get("user_id").unwrap_or_else(|_| Uuid::nil());
+        let emoji: String = row.try_get("emoji").unwrap_or_default();
+        let created_at: DateTime<Utc> = row.try_get("created_at").unwrap_or(DateTime::UNIX_EPOCH);
+        raw_by_msg
+            .entry(message_id)
+            .or_default()
+            .push((user_id, emoji, created_at));
+    }
+
+    let mut grouped = HashMap::with_capacity(raw_by_msg.len());
+    for (msg_id, raw_rows) in raw_by_msg {
+        grouped.insert(msg_id, build_reaction_summaries(&raw_rows, viewer_id));
+    }
+    Ok(grouped)
+}
+
+/// Atomically toggle `(message_id, user_id, emoji)` inside a PostgreSQL transaction, enforcing the
+/// maximum distinct emoji cap (`MAX_DISTINCT_REACTIONS_PER_MESSAGE = 20`) on new emojis.
+pub async fn toggle_message_reaction_client(
+    client: &mut Object,
+    message_id: Uuid,
+    user_id: Uuid,
+    emoji: &str,
+) -> Result<(bool, Vec<ChatReactionSummaryJson>), AppError> {
+    let tx = client.transaction().await?;
+
+    let locked = tx
+        .query_opt(
+            "SELECT id FROM chat_messages WHERE id = $1 FOR UPDATE",
+            &[&message_id],
+        )
+        .await?;
+    if locked.is_none() {
+        return Err(AppError::StatusMessage(
+            StatusCode::NOT_FOUND,
+            "Message not found".to_string(),
+        ));
+    }
+
+    let deleted = tx
+        .query_opt(
+            "DELETE FROM chat_message_reactions \
+             WHERE message_id = $1 AND user_id = $2 AND emoji = $3 \
+             RETURNING emoji",
+            &[&message_id, &user_id, &emoji],
+        )
+        .await?;
+
+    let reacted = if deleted.is_some() {
+        false
+    } else {
+        let stats = tx
+            .query_one(
+                "SELECT COUNT(DISTINCT emoji)::BIGINT AS distinct_count, \
+                        COALESCE(BOOL_OR(emoji = $2), FALSE) AS emoji_exists \
+                 FROM chat_message_reactions \
+                 WHERE message_id = $1",
+                &[&message_id, &emoji],
+            )
+            .await?;
+        let distinct_count: i64 = stats.try_get("distinct_count").unwrap_or(0);
+        let emoji_exists: bool = stats.try_get("emoji_exists").unwrap_or(false);
+        if !emoji_exists && distinct_count >= MAX_DISTINCT_REACTIONS_PER_MESSAGE as i64 {
+            return Err(AppError::StatusMessage(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Message supports at most {MAX_DISTINCT_REACTIONS_PER_MESSAGE} distinct reactions"
+                ),
+            ));
+        }
+
+        tx.execute(
+            "INSERT INTO chat_message_reactions (message_id, user_id, emoji, created_at) \
+             VALUES ($1, $2, $3, clock_timestamp()) \
+             ON CONFLICT (message_id, user_id, emoji) DO NOTHING",
+            &[&message_id, &user_id, &emoji],
+        )
+        .await?;
+        true
+    };
+
+    let mut grouped = list_reactions_for_messages_client(&tx, &[message_id], user_id).await?;
+    let summaries = grouped.remove(&message_id).unwrap_or_default();
+
+    tx.commit().await?;
+    Ok((reacted, summaries))
 }
 
 #[cfg(test)]
@@ -1156,5 +1745,144 @@ mod tests {
             shared_val["sharedPost"]["authorFullName"],
             "Hiếu Lương Minh"
         );
+        assert!(plain_val.get("attachments").is_none());
+        assert!(plain_val.get("reactions").is_none());
+    }
+
+    #[test]
+    fn sanitize_attachment_filename_and_classify_kind_enforce_safety() {
+        assert_eq!(sanitize_attachment_filename("../../etc/passwd"), "passwd");
+        assert_eq!(
+            sanitize_attachment_filename(r"C:\Users\alice\Báo cáo\final\report.pdf"),
+            "report.pdf"
+        );
+        assert_eq!(
+            sanitize_attachment_filename("bad\"\r\n\0name.png"),
+            "badname.png"
+        );
+        assert_eq!(sanitize_attachment_filename(".env"), "env");
+        assert_eq!(sanitize_attachment_filename("..."), "attachment");
+        assert_eq!(sanitize_attachment_filename(""), "attachment");
+
+        let long_name = format!("{}.pdf", "a".repeat(250));
+        let bounded = sanitize_attachment_filename(&long_name);
+        assert!(bounded.chars().count() <= MAX_ATTACHMENT_FILENAME_CHARS);
+        assert!(bounded.ends_with(".pdf"));
+
+        assert_eq!(classify_attachment_kind("image/jpeg"), "image");
+        assert_eq!(
+            classify_attachment_kind("IMAGE/PNG; charset=binary"),
+            "image"
+        );
+        assert_eq!(classify_attachment_kind("image/avif"), "image");
+        // SVG must NEVER be classified as image!
+        assert_eq!(classify_attachment_kind("image/svg+xml"), "file");
+        assert_eq!(classify_attachment_kind("video/mp4"), "video");
+        assert_eq!(classify_attachment_kind("video/quicktime"), "video");
+        assert_eq!(classify_attachment_kind("audio/mpeg"), "audio");
+        assert_eq!(classify_attachment_kind("audio/wav"), "audio");
+        assert_eq!(classify_attachment_kind("application/pdf"), "file");
+        assert_eq!(classify_attachment_kind("text/html"), "file");
+    }
+
+    #[test]
+    fn validate_reaction_emoji_enforces_bounds_and_rejects_control_or_whitespace() {
+        assert_eq!(
+            validate_reaction_emoji("  👍  ").ok().as_deref(),
+            Some("👍")
+        );
+        assert_eq!(validate_reaction_emoji("❤️").ok().as_deref(), Some("❤️"));
+        // Family ZWJ sequence (7 scalars, 25 UTF-8 bytes) is valid.
+        assert_eq!(validate_reaction_emoji("👨‍👩‍👧‍👦").ok().as_deref(), Some("👨‍👩‍👧‍👦"));
+
+        for invalid in [
+            "",
+            "   ",
+            "👍 ❤️",
+            "👍\n",
+            "👍\x00",
+            "\x1b[31m",
+            "12345678901234567",  // 17 scalars
+            "👍👍👍👍👍👍👍👍👍", // 9 * 4 = 36 UTF-8 bytes
+        ] {
+            let err = validate_reaction_emoji(invalid);
+            assert!(err.is_err(), "expected 400 for {invalid:?}");
+            if let Err(e) = err {
+                assert_eq!(e.into_response().status(), StatusCode::BAD_REQUEST);
+            }
+        }
+    }
+
+    #[test]
+    fn attachment_message_preview_uses_vietnamese_without_em_or_en_dashes() {
+        let img = |name: &str| ChatAttachmentInsert {
+            id: Uuid::new_v4(),
+            storage_backend: "s3".to_string(),
+            storage_bucket: "cnc-blog".to_string(),
+            storage_key: "chat/1/2/a.png".to_string(),
+            file_name: name.to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: 128,
+            kind: "image".to_string(),
+        };
+        let pdf = |name: &str| ChatAttachmentInsert {
+            kind: "file".to_string(),
+            mime_type: "application/pdf".to_string(),
+            ..img(name)
+        };
+
+        let cases = [
+            (
+                make_attachment_message_preview("", &[img("cover.png")]),
+                "Đã gửi hình ảnh: cover.png",
+            ),
+            (
+                make_attachment_message_preview("", &[img("a.png"), img("b.png")]),
+                "Đã gửi 2 hình ảnh",
+            ),
+            (
+                make_attachment_message_preview("", &[pdf("spec.pdf")]),
+                "Đã gửi tệp: spec.pdf",
+            ),
+            (
+                make_attachment_message_preview("", &[img("a.png"), pdf("spec.pdf")]),
+                "Đã gửi 2 tệp",
+            ),
+            (
+                make_attachment_message_preview("Xem file này nhé", &[pdf("spec.pdf")]),
+                "Xem file này nhé",
+            ),
+        ];
+
+        for (actual, expected) in cases {
+            assert_eq!(actual, expected);
+            assert!(!actual.contains('—') && !actual.contains('–'));
+        }
+    }
+
+    #[test]
+    fn build_and_personalize_reaction_summaries_orders_by_earliest_timestamp_then_emoji() {
+        let u1 = Uuid::from_u128(1);
+        let u2 = Uuid::from_u128(2);
+        let t1 = DateTime::from_timestamp(1_700_000_001, 0).unwrap_or(DateTime::UNIX_EPOCH);
+        let t2 = DateTime::from_timestamp(1_700_000_002, 0).unwrap_or(DateTime::UNIX_EPOCH);
+
+        let rows = vec![
+            (u1, "🔥".to_string(), t2),
+            (u2, "👍".to_string(), t1),
+            (u1, "👍".to_string(), t2),
+        ];
+        let for_u1 = build_reaction_summaries(&rows, u1);
+        assert_eq!(for_u1.len(), 2);
+        assert_eq!(for_u1[0].emoji, "👍");
+        assert_eq!(for_u1[0].count, 2);
+        assert!(for_u1[0].reacted_by_me);
+        assert_eq!(for_u1[1].emoji, "🔥");
+        assert_eq!(for_u1[1].count, 1);
+        assert!(for_u1[1].reacted_by_me);
+
+        let for_u2 = personalize_reaction_summaries(&for_u1, u2);
+        assert!(for_u2[0].reacted_by_me);
+        assert!(!for_u2[1].reacted_by_me);
     }
 }

@@ -127,7 +127,10 @@ struct WebhookOkResponse {
 }
 
 fn private_json<T: Serialize>(status: StatusCode, payload: &T) -> Response {
-    with_cache_control(express_json(status, payload), CACHE_CONTROL_PRIVATE_NO_STORE)
+    with_cache_control(
+        express_json(status, payload),
+        CACHE_CONTROL_PRIVATE_NO_STORE,
+    )
 }
 
 fn livekit_not_configured_response() -> Response {
@@ -180,11 +183,23 @@ async fn load_call_view_for_viewer_client(
     let conv_members = members_map.get(&conv.id).map_or(&[][..], Vec::as_slice);
     let participants_map =
         ChatCallDoc::list_participants_for_calls_client(client, &[call.id]).await?;
-    let participants = participants_map.get(&call.id).map_or(&[][..], Vec::as_slice);
-    let fallback =
-        resolve_initiator_fallback_if_missing(client, call.initiator_id, conv_members, participants)
-            .await?;
-    Ok(call.to_view_json(conv, viewer_user_id, conv_members, participants, fallback.as_ref()))
+    let participants = participants_map
+        .get(&call.id)
+        .map_or(&[][..], Vec::as_slice);
+    let fallback = resolve_initiator_fallback_if_missing(
+        client,
+        call.initiator_id,
+        conv_members,
+        participants,
+    )
+    .await?;
+    Ok(call.to_view_json(
+        conv,
+        viewer_user_id,
+        conv_members,
+        participants,
+        fallback.as_ref(),
+    ))
 }
 
 /// Broadcast a viewer-tailored SSE `call_started` / `call_updated` / `call_ended` event to every
@@ -202,10 +217,16 @@ async fn broadcast_call_event_with_client(
     let conv_members = members_map.get(&conv.id).map_or(&[][..], Vec::as_slice);
     let participants_map =
         ChatCallDoc::list_participants_for_calls_client(client, &[call.id]).await?;
-    let participants = participants_map.get(&call.id).map_or(&[][..], Vec::as_slice);
-    let fallback =
-        resolve_initiator_fallback_if_missing(client, call.initiator_id, conv_members, participants)
-            .await?;
+    let participants = participants_map
+        .get(&call.id)
+        .map_or(&[][..], Vec::as_slice);
+    let fallback = resolve_initiator_fallback_if_missing(
+        client,
+        call.initiator_id,
+        conv_members,
+        participants,
+    )
+    .await?;
 
     let member_ids: Vec<Uuid> = conv_members.iter().map(|m| m.id).collect();
     let total_unread_map =
@@ -235,6 +256,11 @@ async fn broadcast_call_event_with_client(
             reader_user_id: None,
             last_read_at: None,
             call: Some(view),
+            message_id: None,
+            actor_user_id: None,
+            emoji: None,
+            reacted: None,
+            reactions: None,
         });
     }
 
@@ -391,7 +417,9 @@ async fn list_active_calls(
     let mut missing_initiators: Vec<Uuid> = Vec::new();
     for (call, conv) in &live_rows {
         let members = members_map.get(&conv.id).map_or(&[][..], Vec::as_slice);
-        let participants = participants_map.get(&call.id).map_or(&[][..], Vec::as_slice);
+        let participants = participants_map
+            .get(&call.id)
+            .map_or(&[][..], Vec::as_slice);
         let found = members.iter().any(|m| m.id == call.initiator_id)
             || participants.iter().any(|p| p.user_id == call.initiator_id);
         if !found && !missing_initiators.contains(&call.initiator_id) {
@@ -412,7 +440,9 @@ async fn list_active_calls(
         .iter()
         .map(|(call, conv)| {
             let members = members_map.get(&conv.id).map_or(&[][..], Vec::as_slice);
-            let participants = participants_map.get(&call.id).map_or(&[][..], Vec::as_slice);
+            let participants = participants_map
+                .get(&call.id)
+                .map_or(&[][..], Vec::as_slice);
             call.to_view_json(
                 conv,
                 auth_user.id,
@@ -545,17 +575,17 @@ async fn join_call(
 
     let caller = resolve_chat_user_client(&client, auth_user.id).await?;
 
-    let call_doc = match ChatCallDoc::join_existing_client(&mut client, call_id, auth_user.id).await?
-    {
-        JoinCallOutcome::Joined(doc) => *doc,
-        JoinCallOutcome::AlreadyEnded => return Ok(call_already_ended_response()),
-        JoinCallOutcome::NotFound => {
-            return Err(AppError::StatusMessage(
-                StatusCode::NOT_FOUND,
-                "Call not found".to_string(),
-            ));
-        }
-    };
+    let call_doc =
+        match ChatCallDoc::join_existing_client(&mut client, call_id, auth_user.id).await? {
+            JoinCallOutcome::Joined(doc) => *doc,
+            JoinCallOutcome::AlreadyEnded => return Ok(call_already_ended_response()),
+            JoinCallOutcome::NotFound => {
+                return Err(AppError::StatusMessage(
+                    StatusCode::NOT_FOUND,
+                    "Call not found".to_string(),
+                ));
+            }
+        };
 
     let token = mint_access_token(lk_cfg, &caller, &call_doc.room_name)?;
     let call_view = match broadcast_call_event_with_client(
@@ -612,8 +642,13 @@ async fn decline_call(
         require_conversation_member_client(&client, existing_call.conversation_id, auth_user.id)
             .await?;
 
-    let call_view = match ChatCallDoc::decline_client(&mut client, call_id, &conv.kind, auth_user.id)
-        .await?
+    let call_view = match ChatCallDoc::decline_client(
+        &mut client,
+        call_id,
+        &conv.kind,
+        auth_user.id,
+    )
+    .await?
     {
         CallMutationOutcome::NotFound => {
             return Err(AppError::StatusMessage(
@@ -671,40 +706,44 @@ async fn leave_call(
         require_conversation_member_client(&client, existing_call.conversation_id, auth_user.id)
             .await?;
 
-    let call_view =
-        match ChatCallDoc::leave_client(&mut client, call_id, &conv.kind, auth_user.id, false)
-            .await?
+    let call_view = match ChatCallDoc::leave_client(
+        &mut client,
+        call_id,
+        &conv.kind,
+        auth_user.id,
+        false,
+    )
+    .await?
+    {
+        CallMutationOutcome::NotFound => {
+            return Err(AppError::StatusMessage(
+                StatusCode::NOT_FOUND,
+                "Call not found".to_string(),
+            ));
+        }
+        CallMutationOutcome::AlreadyTerminal(call) | CallMutationOutcome::NoOp(call) => {
+            load_call_view_for_viewer_client(&client, &conv, &call, auth_user.id).await?
+        }
+        CallMutationOutcome::Updated(call) => match broadcast_call_event_with_client(
+            &state,
+            &client,
+            &conv,
+            &call,
+            Some(auth_user.id),
+            "call_updated",
+        )
+        .await
         {
-            CallMutationOutcome::NotFound => {
-                return Err(AppError::StatusMessage(
-                    StatusCode::NOT_FOUND,
-                    "Call not found".to_string(),
-                ));
+            Ok(view) => view,
+            Err(err) => {
+                tracing::warn!(call_id = %call.id, error = ?err, "Leave call_updated broadcast failed");
+                call.to_view_json(&conv, auth_user.id, &[], &[], None)
             }
-            CallMutationOutcome::AlreadyTerminal(call) | CallMutationOutcome::NoOp(call) => {
-                load_call_view_for_viewer_client(&client, &conv, &call, auth_user.id).await?
-            }
-            CallMutationOutcome::Updated(call) => match broadcast_call_event_with_client(
-                &state,
-                &client,
-                &conv,
-                &call,
-                Some(auth_user.id),
-                "call_updated",
-            )
-            .await
-            {
-                Ok(view) => view,
-                Err(err) => {
-                    tracing::warn!(call_id = %call.id, error = ?err, "Leave call_updated broadcast failed");
-                    call.to_view_json(&conv, auth_user.id, &[], &[], None)
-                }
-            },
-            CallMutationOutcome::Finalized(call) => {
-                finalize_and_broadcast_call(&state, &mut client, &conv, &call, Some(auth_user.id))
-                    .await
-            }
-        };
+        },
+        CallMutationOutcome::Finalized(call) => {
+            finalize_and_broadcast_call(&state, &mut client, &conv, &call, Some(auth_user.id)).await
+        }
+    };
 
     Ok(private_json(
         StatusCode::OK,
@@ -801,16 +840,25 @@ async fn livekit_webhook(
         .filter(|s| !s.is_empty());
 
     let Some(room_name) = room_name else {
-        return Ok(express_json(StatusCode::OK, &WebhookOkResponse { ok: true }));
+        return Ok(express_json(
+            StatusCode::OK,
+            &WebhookOkResponse { ok: true },
+        ));
     };
 
     let mut client = state.db.get().await?;
     let Some(call) = ChatCallDoc::find_by_room_name_client(&client, room_name).await? else {
-        return Ok(express_json(StatusCode::OK, &WebhookOkResponse { ok: true }));
+        return Ok(express_json(
+            StatusCode::OK,
+            &WebhookOkResponse { ok: true },
+        ));
     };
     let Some(conv) = ChatConversationDoc::find_by_id_client(&client, call.conversation_id).await?
     else {
-        return Ok(express_json(StatusCode::OK, &WebhookOkResponse { ok: true }));
+        return Ok(express_json(
+            StatusCode::OK,
+            &WebhookOkResponse { ok: true },
+        ));
     };
 
     match payload.event.as_str() {
@@ -863,9 +911,14 @@ async fn livekit_webhook(
                         }
                     }
                     CallMutationOutcome::Finalized(finalized) => {
-                        let _ =
-                            finalize_and_broadcast_call(&state, &mut client, &conv, &finalized, None)
-                                .await;
+                        let _ = finalize_and_broadcast_call(
+                            &state,
+                            &mut client,
+                            &conv,
+                            &finalized,
+                            None,
+                        )
+                        .await;
                     }
                     CallMutationOutcome::NotFound
                     | CallMutationOutcome::AlreadyTerminal(_)
@@ -884,7 +937,10 @@ async fn livekit_webhook(
         _ => {}
     }
 
-    Ok(express_json(StatusCode::OK, &WebhookOkResponse { ok: true }))
+    Ok(express_json(
+        StatusCode::OK,
+        &WebhookOkResponse { ok: true },
+    ))
 }
 
 /// Sweep stale ringing calls (>45s -> `missed` / `timeout`) and zombie empty active calls (>120s -> `ended` / `empty_timeout`).
@@ -911,7 +967,11 @@ async fn reap_stale_calls(state: &AppState) {
                         .await
                         {
                             let _ = finalize_and_broadcast_call(
-                                state, &mut client, &conv, &finalized, None,
+                                state,
+                                &mut client,
+                                &conv,
+                                &finalized,
+                                None,
                             )
                             .await;
                         }
@@ -948,7 +1008,11 @@ async fn reap_stale_calls(state: &AppState) {
                         .await
                         {
                             let _ = finalize_and_broadcast_call(
-                                state, &mut client, &conv, &finalized, None,
+                                state,
+                                &mut client,
+                                &conv,
+                                &finalized,
+                                None,
                             )
                             .await;
                         }
@@ -1039,6 +1103,7 @@ mod tests {
             images_dir: PathBuf::from("src/images"),
             rauthy: None,
             livekit,
+            s3: None,
         });
         let state = AppState {
             cookie_key: derive_cookie_key(&config.session_secret),
@@ -1048,6 +1113,7 @@ mod tests {
             start_time: Instant::now(),
             images_dir: PathBuf::from("src/images"),
             realtime: RealtimeHub::new(),
+            s3: None,
         };
         let router = json_routes()
             .merge(webhook_routes())
@@ -1125,7 +1191,7 @@ mod tests {
 
     #[tokio::test]
     async fn webhook_endpoint_returns_503_when_unconfigured_401_on_bad_sig_and_200_on_valid_unknown_room()
-    {
+     {
         let (app_unconfigured, _) = build_test_app(None);
         let req_503 = Request::builder()
             .method(Method::POST)
@@ -1198,7 +1264,10 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"callType":"audio"}"#))
             .expect("req");
-        assert_eq!(app.call(bad_uuid_req).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            app.call(bad_uuid_req).await.status(),
+            StatusCode::BAD_REQUEST
+        );
 
         let conv_id = Uuid::new_v4();
         let bad_type_req = Request::builder()
@@ -1208,7 +1277,10 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"callType":"hologram"}"#))
             .expect("req");
-        assert_eq!(app.call(bad_type_req).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            app.call(bad_type_req).await.status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]

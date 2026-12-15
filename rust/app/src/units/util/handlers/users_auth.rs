@@ -977,6 +977,7 @@ mod tests {
             images_dir: PathBuf::from("src/images"),
             rauthy,
             livekit: None,
+            s3: None,
         });
         Some(AppState {
             config,
@@ -986,6 +987,7 @@ mod tests {
             start_time: Instant::now(),
             images_dir: PathBuf::from("src/images"),
             realtime: crate::units::util::realtime::RealtimeHub::new(),
+            s3: None,
         })
     }
 

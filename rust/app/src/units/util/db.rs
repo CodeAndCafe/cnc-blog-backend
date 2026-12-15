@@ -259,6 +259,39 @@ CREATE TABLE IF NOT EXISTS chat_call_participants (
 CREATE INDEX IF NOT EXISTS idx_chat_call_participants_user_state
     ON chat_call_participants (user_id, state);
 
+CREATE TABLE IF NOT EXISTS chat_attachments (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    conversation_id UUID NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+    message_id UUID NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+    uploader_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    storage_backend TEXT NOT NULL DEFAULT 's3' CHECK (storage_backend IN ('s3', 'local')),
+    storage_bucket TEXT NOT NULL DEFAULT '',
+    storage_key TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    size_bytes BIGINT NOT NULL CHECK (size_bytes >= 0),
+    kind TEXT NOT NULL CHECK (kind IN ('image', 'video', 'audio', 'file')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE chat_attachments ADD COLUMN IF NOT EXISTS storage_bucket TEXT NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS idx_chat_attachments_message_id
+    ON chat_attachments (message_id, created_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_chat_attachments_conversation_created
+    ON chat_attachments (conversation_id, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS chat_message_reactions (
+    message_id UUID NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    emoji TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (message_id, user_id, emoji)
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_message_reactions_message_id
+    ON chat_message_reactions (message_id, created_at ASC);
+
 DO $$
 DECLARE
     v_hieulm_id UUID;
@@ -383,6 +416,7 @@ mod tests {
             images_dir: PathBuf::from("src/images"),
             rauthy: None,
             livekit: None,
+            s3: None,
         }
     }
 
@@ -400,8 +434,7 @@ mod tests {
         assert!(create_lazy_pool("not-a-valid-postgres-uri://[::1").is_err());
         assert!(create_lazy_pool("postgres://user@127.0.0.1:notaport/db").is_err());
 
-        let cfg = build_pg_config("postgres://cnc_blog:cnc_blog_pw@127.0.0.1:54329/cnc_blog")
-            .ok();
+        let cfg = build_pg_config("postgres://cnc_blog:cnc_blog_pw@127.0.0.1:54329/cnc_blog").ok();
         assert!(cfg.is_some());
         if let Some(cfg) = cfg {
             assert!(cfg.get_keepalives());

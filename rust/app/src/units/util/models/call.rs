@@ -193,7 +193,10 @@ pub fn can_end_call(
 
 /// Format elapsed call duration as `MM:SS` (or `HH:MM:SS` if at least 1 hour).
 pub fn format_call_duration(answered_at: DateTime<Utc>, ended_at: DateTime<Utc>) -> String {
-    let total_secs = ended_at.signed_duration_since(answered_at).num_seconds().max(0);
+    let total_secs = ended_at
+        .signed_duration_since(answered_at)
+        .num_seconds()
+        .max(0);
     let hours = total_secs / 3600;
     let mins = (total_secs % 3600) / 60;
     let secs = total_secs % 60;
@@ -369,8 +372,12 @@ impl ChatCallDoc {
                 .try_get("conversation_id")
                 .unwrap_or_else(|_| Uuid::nil()),
             room_name: row.try_get("room_name").unwrap_or_default(),
-            call_type: row.try_get("call_type").unwrap_or_else(|_| "audio".to_string()),
-            status: row.try_get("status").unwrap_or_else(|_| "ended".to_string()),
+            call_type: row
+                .try_get("call_type")
+                .unwrap_or_else(|_| "audio".to_string()),
+            status: row
+                .try_get("status")
+                .unwrap_or_else(|_| "ended".to_string()),
             initiator_id: row.try_get("initiator_id").unwrap_or_else(|_| Uuid::nil()),
             started_at: row.try_get("started_at").unwrap_or(DateTime::UNIX_EPOCH),
             answered_at: row.try_get("answered_at").ok().flatten(),
@@ -549,7 +556,9 @@ impl ChatCallDoc {
         for row in rows {
             let call_id: Uuid = row.try_get("call_id").unwrap_or_else(|_| Uuid::nil());
             let user_id: Uuid = row.try_get("user_id").unwrap_or_else(|_| Uuid::nil());
-            let state: String = row.try_get("state").unwrap_or_else(|_| "invited".to_string());
+            let state: String = row
+                .try_get("state")
+                .unwrap_or_else(|_| "invited".to_string());
             let joined_at: Option<DateTime<Utc>> = row.try_get("joined_at").ok().flatten();
             let left_at: Option<DateTime<Utc>> = row.try_get("left_at").ok().flatten();
             let username: String = row.try_get("username").unwrap_or_default();
@@ -647,7 +656,13 @@ impl ChatCallDoc {
         let inserted = tx
             .query_opt(
                 &insert_sql,
-                &[&call_id, &conversation_id, &room_name, &call_type, &caller_id],
+                &[
+                    &call_id,
+                    &conversation_id,
+                    &room_name,
+                    &call_type,
+                    &caller_id,
+                ],
             )
             .await?;
 
@@ -843,9 +858,7 @@ impl ChatCallDoc {
         }
 
         let (new_status, end_reason) = decide_end_outcome(&call.status, call.answered_at.is_some());
-        if let Some(finalized) =
-            finalize_call_in_tx(&tx, call.id, new_status, end_reason).await?
-        {
+        if let Some(finalized) = finalize_call_in_tx(&tx, call.id, new_status, end_reason).await? {
             tx.commit().await?;
             return Ok(CallMutationOutcome::Finalized(finalized));
         }
@@ -876,9 +889,7 @@ impl ChatCallDoc {
             ("missed", "timeout")
         };
 
-        if let Some(finalized) =
-            finalize_call_in_tx(&tx, call.id, new_status, end_reason).await?
-        {
+        if let Some(finalized) = finalize_call_in_tx(&tx, call.id, new_status, end_reason).await? {
             tx.commit().await?;
             return Ok(CallMutationOutcome::Finalized(finalized));
         }
@@ -964,7 +975,8 @@ mod tests {
         ended_at: Option<DateTime<Utc>>,
         end_reason: Option<&str>,
     ) -> ChatCallDoc {
-        let base = DateTime::from_timestamp_millis(1_764_694_766_000).unwrap_or(DateTime::UNIX_EPOCH);
+        let base =
+            DateTime::from_timestamp_millis(1_764_694_766_000).unwrap_or(DateTime::UNIX_EPOCH);
         let id = Uuid::from_u128(0x550e_8400_e29b_41d4_a716_4466_5544_00aa);
         ChatCallDoc {
             id,
@@ -1065,7 +1077,10 @@ mod tests {
         assert!(can_end_call("group", init, peer, "admin"));
         assert!(!can_end_call("group", init, peer, "member"));
         assert_eq!(decide_end_outcome("active", true), ("ended", "completed"));
-        assert_eq!(decide_end_outcome("ringing", false), ("missed", "cancelled"));
+        assert_eq!(
+            decide_end_outcome("ringing", false),
+            ("missed", "cancelled")
+        );
     }
 
     #[test]
@@ -1075,8 +1090,7 @@ mod tests {
         let t_hour =
             DateTime::from_timestamp(1_764_694_766 + 3665, 0).unwrap_or(DateTime::UNIX_EPOCH);
 
-        let video_ended =
-            sample_call_doc("video", "ended", Some(t0), Some(t1), Some("completed"));
+        let video_ended = sample_call_doc("video", "ended", Some(t0), Some(t1), Some("completed"));
         let audio_ended =
             sample_call_doc("audio", "ended", Some(t0), Some(t_hour), Some("completed"));
         let video_declined = sample_call_doc("video", "declined", None, Some(t1), Some("declined"));

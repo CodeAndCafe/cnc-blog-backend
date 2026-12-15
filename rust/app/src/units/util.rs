@@ -10,6 +10,7 @@ pub mod livekit;
 pub mod middleware;
 pub mod models;
 pub mod realtime;
+pub mod s3;
 pub mod state;
 
 use axum::Router;
@@ -69,7 +70,9 @@ pub fn build_app_router(state: AppState) -> Router {
                 .pass_through_unaccepted(false),
         );
 
-    let upload_routes = handlers::system_upload::upload_routes().layer(DefaultBodyLimit::disable());
+    let upload_routes = handlers::system_upload::upload_routes()
+        .merge(handlers::chat::upload_routes())
+        .layer(DefaultBodyLimit::disable());
 
     let webhook_routes = handlers::calls::webhook_routes()
         .layer(DefaultBodyLimit::max(LIVEKIT_WEBHOOK_BODY_LIMIT_BYTES));
@@ -77,6 +80,7 @@ pub fn build_app_router(state: AppState) -> Router {
     let logged_router = Router::new()
         .merge(json_api_routes)
         .merge(sse_routes)
+        .merge(handlers::chat::download_routes())
         .merge(rich_content_routes)
         .merge(upload_routes)
         .merge(webhook_routes)
@@ -256,6 +260,7 @@ mod live_pg_tests {
             images_dir: images_dir.clone(),
             rauthy: None,
             livekit: None,
+            s3: None,
         };
 
         let state = match state::build_state_with_config(cfg).await {
@@ -1788,6 +1793,7 @@ mod live_pg_tests {
             images_dir: images_dir.clone(),
             rauthy: None,
             livekit: None,
+            s3: None,
         };
 
         let state = match state::build_state_with_config(cfg).await {

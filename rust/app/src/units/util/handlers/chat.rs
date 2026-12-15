@@ -3,9 +3,12 @@
 
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::path::{Component, Path as StdPath, PathBuf};
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::multipart::{Multipart, MultipartRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::header::HeaderName;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -15,6 +18,7 @@ use axum::routing::{get, post};
 use deadpool_postgres::GenericClient;
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
@@ -22,16 +26,20 @@ use super::super::db::PgPool;
 use super::super::error::{
     AppError, AppJson, CACHE_CONTROL_PRIVATE_NO_STORE, express_json, with_cache_control,
 };
-use super::super::middleware::auth::{AuthUser, extract_bearer_token, verify_jwt};
+use super::super::middleware::auth::{AuthUser, JwtUser, extract_bearer_token, verify_jwt};
 use super::super::models::chat::{
-    ChatConversationDoc, ChatConversationViewJson, ChatMessageDoc, ChatMessageViewJson,
-    ChatUserDirectoryJson, MAX_GROUP_MEMBERS, SharedPostInsert, make_message_preview,
-    sanitize_group_title, sanitize_message_content,
+    ChatAttachmentDoc, ChatAttachmentInsert, ChatAttachmentViewJson, ChatConversationDoc,
+    ChatConversationViewJson, ChatMessageDoc, ChatMessageViewJson, ChatReactionSummaryJson,
+    ChatUserDirectoryJson, MAX_GROUP_MEMBERS, SharedPostInsert, classify_attachment_kind,
+    list_reactions_for_messages_client, make_attachment_message_preview, make_message_preview,
+    personalize_reaction_summaries, sanitize_attachment_filename, sanitize_group_title,
+    sanitize_message_content, toggle_message_reaction_client, validate_reaction_emoji,
 };
 use super::super::models::post::PostDoc;
 use super::super::models::user::{UserDoc, sanitize_image_url};
-use super::super::models::{format_js_iso, parse_uuid_id};
+use super::super::models::{format_js_iso, generate_uuid, parse_uuid_id};
 use super::super::realtime::{ChatStreamEvent, SSE_RESYNC_DATA, SSE_RESYNC_EVENT};
+use super::super::s3::S3GetError;
 use super::super::state::AppState;
 
 const DEFAULT_USERS_LIMIT: i64 = 20;
@@ -42,6 +50,11 @@ const DEFAULT_MESSAGES_LIMIT: i64 = 50;
 const MAX_MESSAGES_LIMIT: i64 = 100;
 const MAX_FORWARD_TARGETS: usize = 50;
 const SSE_KEEPALIVE_SECS: u64 = 15;
+const MAX_CHAT_ATTACHMENTS_PER_MESSAGE: usize = 5;
+const MAX_CHAT_ATTACHMENT_FILE_BYTES: usize = 25 * 1024 * 1024;
+const MAX_CHAT_ATTACHMENT_TOTAL_BYTES: usize = 50 * 1024 * 1024;
+const MAX_CHAT_ATTACHMENT_CONTENT_PART_BYTES: usize = 32 * 1024;
+const LOCAL_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// JSON REST routes mounted under the standard JSON body-limit layer.
 pub fn json_routes() -> Router<AppState> {
@@ -62,7 +75,29 @@ pub fn json_routes() -> Router<AppState> {
             "/api/chat/conversations/{id}/read",
             post(mark_conversation_read),
         )
+        .route(
+            "/api/chat/messages/{id}/reactions",
+            post(toggle_message_reaction),
+        )
         .route("/api/chat/forward-post", post(forward_post))
+}
+
+/// Multipart chat attachment upload route mounted with `DefaultBodyLimit::disable()`
+/// and explicit streaming byte caps (25 MB/file, 50 MB total -> `413`).
+pub fn upload_routes() -> Router<AppState> {
+    Router::new().route(
+        "/api/chat/conversations/{id}/attachments",
+        post(upload_chat_attachments),
+    )
+}
+
+/// Authenticated streaming download proxy mounted outside `CompressionLayer` & `json_api_routes`
+/// so binary payloads are not re-compressed and `Content-Length` is preserved.
+pub fn download_routes() -> Router<AppState> {
+    Router::new().route(
+        "/api/chat/attachments/{id}/download",
+        get(download_chat_attachment),
+    )
 }
 
 /// Long-lived SSE chat stream mounted without JSON body-limit or decompression wrappers.
@@ -84,6 +119,19 @@ struct LimitQuery {
 #[derive(Debug, Default, Deserialize)]
 struct ChatStreamQuery {
     token: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AttachmentDownloadQuery {
+    token: Option<String>,
+    inline: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToggleReactionRequest {
+    #[serde(default)]
+    emoji: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -166,6 +214,24 @@ struct ConversationMessagesResponse {
 struct SendMessageResponse {
     message: ChatMessageViewJson,
     conversation: ChatConversationViewJson,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadChatAttachmentsResponse {
+    message: ChatMessageViewJson,
+    conversation: ChatConversationViewJson,
+    attachments: Vec<ChatAttachmentViewJson>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToggleReactionResponse {
+    conversation_id: Uuid,
+    message_id: Uuid,
+    emoji: String,
+    reacted: bool,
+    reactions: Vec<ChatReactionSummaryJson>,
 }
 
 #[derive(Debug, Serialize)]
@@ -414,6 +480,11 @@ pub(crate) async fn broadcast_and_load_conversation_with_client(
             reader_user_id: None,
             last_read_at: None,
             call: None,
+            message_id: None,
+            actor_user_id: None,
+            emoji: None,
+            reacted: None,
+            reactions: None,
         });
     }
 
@@ -481,7 +552,8 @@ async fn list_conversations(
     let conv_ids: Vec<Uuid> = rows.iter().map(|(c, _)| c.id).collect();
     let members_map =
         ChatConversationDoc::list_members_for_conversations_client(&client, &conv_ids).await?;
-    let total_unread = ChatConversationDoc::count_total_unread_client(&client, auth_user.id).await?;
+    let total_unread =
+        ChatConversationDoc::count_total_unread_client(&client, auth_user.id).await?;
 
     let conversations: Vec<ChatConversationViewJson> = rows
         .iter()
@@ -736,10 +808,19 @@ async fn list_messages(
     let conv = require_conversation_member_client(&client, conv_id, auth_user.id).await?;
     let conversation =
         load_conversation_view_for_viewer_client(&client, &conv, auth_user.id).await?;
-    let messages = ChatMessageDoc::list_recent_client(&client, conv_id, limit)
-        .await?
+    let message_docs = ChatMessageDoc::list_recent_client(&client, conv_id, limit).await?;
+    let message_ids: Vec<Uuid> = message_docs.iter().map(|m| m.id).collect();
+    let mut attachments_map =
+        ChatAttachmentDoc::list_for_messages_client(&client, &message_ids).await?;
+    let mut reactions_map =
+        list_reactions_for_messages_client(&client, &message_ids, auth_user.id).await?;
+    let messages = message_docs
         .iter()
-        .map(ChatMessageDoc::to_view_json)
+        .map(|doc| {
+            let attachments = attachments_map.remove(&doc.id).unwrap_or_default();
+            let reactions = reactions_map.remove(&doc.id).unwrap_or_default();
+            doc.to_view_json_with_extras(attachments, reactions)
+        })
         .collect();
 
     Ok(with_cache_control(
@@ -855,7 +936,8 @@ async fn forward_post(
         ));
     }
 
-    let Some(post) = PostDoc::find_active_summary_by_id_or_slug(&state.db, trimmed_ref).await? else {
+    let Some(post) = PostDoc::find_active_summary_by_id_or_slug(&state.db, trimmed_ref).await?
+    else {
         return Err(AppError::StatusMessage(
             StatusCode::NOT_FOUND,
             "Post not found".to_string(),
@@ -1022,6 +1104,11 @@ async fn mark_conversation_read(
         reader_user_id: Some(auth_user.id),
         last_read_at: Some(last_read_iso),
         call: None,
+        message_id: None,
+        actor_user_id: None,
+        emoji: None,
+        reacted: None,
+        reactions: None,
     });
 
     Ok(express_json(
@@ -1034,6 +1121,745 @@ async fn mark_conversation_read(
     ))
 }
 
+struct StagedChatFile {
+    id: Uuid,
+    file_name: String,
+    mime_type: String,
+    kind: String,
+    bytes: Vec<u8>,
+}
+
+enum UploadedObjectTarget {
+    S3 { bucket: String, key: String },
+    Local(PathBuf),
+}
+
+async fn rollback_uploaded_targets(state: &AppState, targets: &[UploadedObjectTarget]) {
+    for target in targets {
+        match target {
+            UploadedObjectTarget::S3 { bucket, key } => {
+                if let Some(ref s3) = state.s3
+                    && let Err(err) = s3.delete_object(bucket, key).await
+                {
+                    tracing::warn!(bucket = %bucket, key = %key, error = %err, "S3 rollback delete failed");
+                }
+            }
+            UploadedObjectTarget::Local(path) => {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+        }
+    }
+}
+
+fn looks_like_active_markup(bytes: &[u8]) -> Option<&'static str> {
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let prefix_end = trimmed.len().min(512);
+    let head = std::str::from_utf8(&trimmed[..prefix_end])
+        .ok()?
+        .trim_start()
+        .to_ascii_lowercase();
+    if head.starts_with("<svg") || (head.starts_with("<?xml") && head.contains("<svg")) {
+        return Some("image/svg+xml");
+    }
+    if head.starts_with("<!doctype html")
+        || head.starts_with("<html")
+        || head.starts_with("<script")
+    {
+        return Some("text/html");
+    }
+    None
+}
+
+/// Detect safe MIME type for a chat attachment using magic bytes, markup sniffing (blocks SVG/HTML
+/// masquerading as raster images), declared MIME, and filename extension fallback.
+fn detect_chat_attachment_mime(bytes: &[u8], declared: Option<&str>, file_name: &str) -> String {
+    if let Some(active) = looks_like_active_markup(bytes) {
+        return active.to_string();
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg".to_string();
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return "image/png".to_string();
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif".to_string();
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp".to_string();
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && matches!(&bytes[8..12], b"avif" | b"avis") {
+        return "image/avif".to_string();
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return "application/pdf".to_string();
+    }
+
+    if let Some(raw_ct) = declared {
+        let base = raw_ct.split(';').next().unwrap_or("").trim();
+        if !base.is_empty()
+            && base.contains('/')
+            && !base.eq_ignore_ascii_case("application/octet-stream")
+            && base
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'+' | b'.' | b'_'))
+        {
+            return base.to_ascii_lowercase();
+        }
+    }
+
+    let ext = file_name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "svg" => "image/svg+xml",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "pdf" => "application/pdf",
+        "txt" | "md" => "text/plain",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "zip" => "application/zip",
+        "html" | "htm" => "text/html",
+        "js" | "mjs" => "text/javascript",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+fn is_active_web_mime(base_mime: &str) -> bool {
+    matches!(
+        base_mime,
+        "text/html"
+            | "application/xhtml+xml"
+            | "image/svg+xml"
+            | "application/javascript"
+            | "text/javascript"
+            | "application/x-javascript"
+    )
+}
+
+fn is_inline_allowed_mime(base_mime: &str) -> bool {
+    matches!(
+        base_mime,
+        "image/jpeg"
+            | "image/png"
+            | "image/gif"
+            | "image/webp"
+            | "image/avif"
+            | "audio/mpeg"
+            | "audio/mp4"
+            | "audio/ogg"
+            | "audio/wav"
+            | "audio/webm"
+            | "video/mp4"
+            | "video/webm"
+            | "video/quicktime"
+            | "application/pdf"
+    )
+}
+
+fn encode_rfc5987_value(input: &str) -> String {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let is_attr_char = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            );
+        if is_attr_char {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX_UPPER[(b >> 4) as usize] as char);
+            out.push(HEX_UPPER[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn sanitize_ascii_disposition_filename(file_name: &str) -> String {
+    let mut out = String::with_capacity(file_name.len());
+    for ch in file_name.chars() {
+        if matches!(ch, '\r' | '\n' | '"' | '\\' | '\0') || ch.is_control() {
+            continue;
+        }
+        if ch.is_ascii_graphic() || ch == ' ' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "attachment".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn build_attachment_download_response(
+    body: Body,
+    raw_mime: &str,
+    raw_file_name: &str,
+    content_length: Option<u64>,
+    inline_requested: bool,
+) -> Response {
+    let base_mime = raw_mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let effective_inline = inline_requested && is_inline_allowed_mime(&base_mime);
+    let effective_content_type = if is_active_web_mime(&base_mime) || base_mime.is_empty() {
+        "application/octet-stream"
+    } else {
+        base_mime.as_str()
+    };
+
+    let clean_name = sanitize_attachment_filename(raw_file_name);
+    let ascii_fallback = sanitize_ascii_disposition_filename(&clean_name);
+    let utf8_encoded = encode_rfc5987_value(&clean_name);
+    let disposition_kind = if effective_inline {
+        "inline"
+    } else {
+        "attachment"
+    };
+    let disposition_value = format!(
+        "{disposition_kind}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{utf8_encoded}"
+    );
+
+    let mut res = (StatusCode::OK, body).into_response();
+    let headers = res.headers_mut();
+    if let Ok(ct) = HeaderValue::from_str(effective_content_type) {
+        headers.insert(header::CONTENT_TYPE, ct);
+    } else {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+    }
+    if let Ok(cd) = HeaderValue::from_str(&disposition_value) {
+        headers.insert(header::CONTENT_DISPOSITION, cd);
+    }
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=300"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("Content-Disposition, Content-Length"),
+    );
+    if let Some(len) = content_length
+        && let Ok(val) = HeaderValue::from_str(&len.to_string())
+    {
+        headers.insert(header::CONTENT_LENGTH, val);
+    }
+    if effective_inline {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox"),
+        );
+    }
+    res
+}
+
+fn resolve_safe_local_attachment_path(
+    images_dir: &StdPath,
+    storage_key: &str,
+) -> Result<PathBuf, AppError> {
+    let rel = StdPath::new(storage_key);
+    if rel.is_absolute()
+        || rel.as_os_str().is_empty()
+        || rel.components().any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err(AppError::StatusMessage(
+            StatusCode::NOT_FOUND,
+            "Attachment file not found".to_string(),
+        ));
+    }
+    Ok(images_dir.join(rel))
+}
+
+fn authenticate_header_or_query_token(
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+    secret: &str,
+) -> Result<JwtUser, AppError> {
+    let header_token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| extract_bearer_token(Some(raw)));
+    let trimmed_query = query_token.map(str::trim).filter(|tok| !tok.is_empty());
+
+    let Some(token) = header_token.or(trimmed_query) else {
+        return Err(AppError::StatusMessage(
+            StatusCode::UNAUTHORIZED,
+            "User is not authorized or token is missing".to_string(),
+        ));
+    };
+    verify_jwt(token, secret)
+}
+
+/// `POST /api/chat/conversations/{id}/attachments` — atomic upload & send (1..=5 `"file"` parts +
+/// optional `"content"` caption; 25 MB/file & 50 MB total cap -> `413`; S3 rollback on PG failure).
+async fn upload_chat_attachments(
+    State(state): State<AppState>,
+    AuthUser(auth_user): AuthUser,
+    Path(raw_id): Path<String>,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> Result<Response, AppError> {
+    let conv_id = parse_uuid_id(&raw_id, "Conversation")?;
+
+    // Check conversation membership & caller account BEFORE reading/uploading multipart payload.
+    let client = state.db.get().await?;
+    let _conv = require_conversation_member_client(&client, conv_id, auth_user.id).await?;
+    let sender = resolve_chat_user_client(&client, auth_user.id).await?;
+    // Release DB connection while reading multipart bytes and uploading to object storage.
+    drop(client);
+
+    let mut multipart = match multipart {
+        Ok(mp) => mp,
+        Err(_) => {
+            return Err(AppError::StatusMessage(
+                StatusCode::BAD_REQUEST,
+                "Multipart form-data with at least one file is required".to_string(),
+            ));
+        }
+    };
+
+    let mut content = String::new();
+    let mut staged: Vec<StagedChatFile> = Vec::new();
+    let mut total_bytes: usize = 0;
+
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|err| AppError::StatusMessage(err.status(), err.body_text()))?
+    {
+        let Some(field_name) = field.name().map(str::to_owned) else {
+            continue;
+        };
+
+        if field_name == "content" && field.file_name().is_none() {
+            let mut text_buf = Vec::new();
+            while let Some(chunk) = field
+                .chunk()
+                .await
+                .map_err(|err| AppError::StatusMessage(err.status(), err.body_text()))?
+            {
+                if text_buf.len().saturating_add(chunk.len())
+                    > MAX_CHAT_ATTACHMENT_CONTENT_PART_BYTES
+                {
+                    return Err(AppError::PayloadTooLarge(
+                        "Message caption exceeds maximum allowed size".to_string(),
+                    ));
+                }
+                text_buf.extend_from_slice(&chunk);
+            }
+            if let Ok(raw_text) = String::from_utf8(text_buf) {
+                content = sanitize_message_content(&raw_text);
+            }
+            continue;
+        }
+
+        if field_name != "file" {
+            continue;
+        }
+        let Some(raw_file_name) = field.file_name().map(str::to_owned) else {
+            continue;
+        };
+
+        if staged.len() >= MAX_CHAT_ATTACHMENTS_PER_MESSAGE {
+            return Err(AppError::StatusMessage(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "At most {MAX_CHAT_ATTACHMENTS_PER_MESSAGE} files can be uploaded per message"
+                ),
+            ));
+        }
+
+        let declared_ct = field.content_type().map(str::to_owned);
+        let mut file_bytes = Vec::new();
+        while let Some(chunk) = field
+            .chunk()
+            .await
+            .map_err(|err| AppError::StatusMessage(err.status(), err.body_text()))?
+        {
+            if file_bytes.len().saturating_add(chunk.len()) > MAX_CHAT_ATTACHMENT_FILE_BYTES {
+                return Err(AppError::PayloadTooLarge(
+                    "Attachment file exceeds 25 MB limit".to_string(),
+                ));
+            }
+            if total_bytes.saturating_add(chunk.len()) > MAX_CHAT_ATTACHMENT_TOTAL_BYTES {
+                return Err(AppError::PayloadTooLarge(
+                    "Total attachment upload exceeds 50 MB limit".to_string(),
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            file_bytes.extend_from_slice(&chunk);
+        }
+
+        if file_bytes.is_empty() {
+            return Err(AppError::StatusMessage(
+                StatusCode::BAD_REQUEST,
+                "Empty files are not allowed".to_string(),
+            ));
+        }
+
+        let file_name = sanitize_attachment_filename(&raw_file_name);
+        let mime_type =
+            detect_chat_attachment_mime(&file_bytes, declared_ct.as_deref(), &file_name);
+        let kind = classify_attachment_kind(&mime_type).to_string();
+
+        staged.push(StagedChatFile {
+            id: generate_uuid(),
+            file_name,
+            mime_type,
+            kind,
+            bytes: file_bytes,
+        });
+    }
+
+    if staged.is_empty() {
+        return Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            "At least one file is required".to_string(),
+        ));
+    }
+
+    let mut uploaded_targets: Vec<UploadedObjectTarget> = Vec::with_capacity(staged.len());
+    let mut inserts: Vec<ChatAttachmentInsert> = Vec::with_capacity(staged.len());
+
+    if let Some(ref s3) = state.s3 {
+        let bucket = s3.chat_bucket().to_string();
+        for file in staged {
+            let size_bytes = i64::try_from(file.bytes.len()).unwrap_or(i64::MAX);
+            let key = format!("chat/{conv_id}/{}/{}", file.id, file.file_name);
+            if let Err(err) = s3
+                .put_object(&bucket, &key, file.bytes, &file.mime_type)
+                .await
+            {
+                rollback_uploaded_targets(&state, &uploaded_targets).await;
+                return Err(AppError::Internal(err));
+            }
+            uploaded_targets.push(UploadedObjectTarget::S3 {
+                bucket: bucket.clone(),
+                key: key.clone(),
+            });
+            inserts.push(ChatAttachmentInsert {
+                id: file.id,
+                storage_backend: "s3".to_string(),
+                storage_bucket: bucket.clone(),
+                storage_key: key,
+                file_name: file.file_name,
+                mime_type: file.mime_type,
+                size_bytes,
+                kind: file.kind,
+            });
+        }
+    } else {
+        let conv_dir = state
+            .images_dir
+            .join("chat-attachments")
+            .join(conv_id.to_string());
+        tokio::fs::create_dir_all(&conv_dir)
+            .await
+            .map_err(|err| AppError::Internal(err.to_string()))?;
+        for file in staged {
+            let size_bytes = i64::try_from(file.bytes.len()).unwrap_or(i64::MAX);
+            let rel_key = format!("chat-attachments/{conv_id}/{}", file.id);
+            let dest_path = state.images_dir.join(&rel_key);
+            if let Err(err) = tokio::fs::write(&dest_path, &file.bytes).await {
+                rollback_uploaded_targets(&state, &uploaded_targets).await;
+                return Err(AppError::Internal(err.to_string()));
+            }
+            uploaded_targets.push(UploadedObjectTarget::Local(dest_path));
+            inserts.push(ChatAttachmentInsert {
+                id: file.id,
+                storage_backend: "local".to_string(),
+                storage_bucket: String::new(),
+                storage_key: rel_key,
+                file_name: file.file_name,
+                mime_type: file.mime_type,
+                size_bytes,
+                kind: file.kind,
+            });
+        }
+    }
+
+    let preview = make_attachment_message_preview(&content, &inserts);
+
+    let mut client = match state.db.get().await {
+        Ok(c) => c,
+        Err(err) => {
+            rollback_uploaded_targets(&state, &uploaded_targets).await;
+            return Err(err.into());
+        }
+    };
+
+    let (msg_doc, updated_conv, att_docs) =
+        match ChatMessageDoc::insert_with_attachments_and_touch_conversation_client(
+            &mut client,
+            conv_id,
+            &sender,
+            &content,
+            &preview,
+            &inserts,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                rollback_uploaded_targets(&state, &uploaded_targets).await;
+                return Err(err);
+            }
+        };
+
+    let attachments: Vec<ChatAttachmentViewJson> = att_docs
+        .iter()
+        .map(ChatAttachmentDoc::to_view_json)
+        .collect();
+    let msg_view = msg_doc.to_view_json_with_extras(attachments.clone(), Vec::new());
+
+    let conversation = match broadcast_and_load_conversation_with_client(
+        &state,
+        &client,
+        &updated_conv,
+        auth_user.id,
+        "message_created",
+        Some(msg_view.clone()),
+    )
+    .await
+    {
+        Ok(view) => view,
+        Err(err) => {
+            tracing::warn!(
+                conversation_id = %conv_id,
+                message_id = %msg_view.id,
+                error = ?err,
+                "Post-commit chat attachment broadcast/reload failed; returning committed message"
+            );
+            updated_conv.to_view_json(auth_user.id, &[], 0)
+        }
+    };
+
+    Ok(express_json(
+        StatusCode::CREATED,
+        &UploadChatAttachmentsResponse {
+            message: msg_view,
+            conversation,
+            attachments,
+        },
+    ))
+}
+
+/// `GET /api/chat/attachments/{id}/download` — authenticated streaming proxy (accepts Bearer or `?token=`).
+async fn download_chat_attachment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    Query(query): Query<AttachmentDownloadQuery>,
+) -> Result<Response, AppError> {
+    let auth_user = authenticate_header_or_query_token(
+        &headers,
+        query.token.as_deref(),
+        &state.config.access_token_secret,
+    )?;
+    let attachment_id = parse_uuid_id(&raw_id, "Attachment")?;
+
+    let client = state.db.get().await?;
+    let Some(att) = ChatAttachmentDoc::find_by_id_client(&client, attachment_id).await? else {
+        return Err(AppError::StatusMessage(
+            StatusCode::NOT_FOUND,
+            "Attachment not found".to_string(),
+        ));
+    };
+    if !ChatConversationDoc::is_member_client(&client, att.conversation_id, auth_user.id).await? {
+        return Err(AppError::StatusMessage(
+            StatusCode::FORBIDDEN,
+            "You are not a member of this conversation".to_string(),
+        ));
+    }
+    // Release DB connection before streaming file bytes.
+    drop(client);
+
+    let inline_requested = query
+        .inline
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let expected_len = u64::try_from(att.size_bytes).ok();
+
+    let (body, content_length) = match att.storage_backend.as_str() {
+        "s3" => {
+            let Some(ref s3) = state.s3 else {
+                return Err(AppError::StatusMessage(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Object storage is not configured".to_string(),
+                ));
+            };
+            let bucket = if att.storage_bucket.is_empty() {
+                s3.chat_bucket()
+            } else {
+                att.storage_bucket.as_str()
+            };
+            match s3.get_object_stream(bucket, &att.storage_key).await {
+                Ok(stream) => (stream.body, stream.content_length.or(expected_len)),
+                Err(S3GetError::NotFound) => {
+                    return Err(AppError::StatusMessage(
+                        StatusCode::NOT_FOUND,
+                        "Attachment file not found".to_string(),
+                    ));
+                }
+                Err(S3GetError::Upstream(err)) => return Err(AppError::Internal(err)),
+            }
+        }
+        "local" => {
+            let path = resolve_safe_local_attachment_path(&state.images_dir, &att.storage_key)?;
+            let file = match tokio::fs::File::open(&path).await {
+                Ok(f) => f,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(AppError::StatusMessage(
+                        StatusCode::NOT_FOUND,
+                        "Attachment file not found".to_string(),
+                    ));
+                }
+                Err(err) => return Err(AppError::Internal(err.to_string())),
+            };
+            let len = file.metadata().await.ok().map(|m| m.len()).or(expected_len);
+            let file_stream = stream::try_unfold(file, |mut f| async move {
+                let mut buf = vec![0u8; LOCAL_STREAM_CHUNK_BYTES];
+                match f.read(&mut buf).await {
+                    Ok(0) => Ok(None),
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Ok(Some((Bytes::from(buf), f)))
+                    }
+                    Err(err) => Err(err),
+                }
+            });
+            (Body::from_stream(file_stream), len)
+        }
+        _ => {
+            return Err(AppError::Internal(
+                "Unsupported attachment storage backend".to_string(),
+            ));
+        }
+    };
+
+    Ok(build_attachment_download_response(
+        body,
+        &att.mime_type,
+        &att.file_name,
+        content_length,
+        inline_requested,
+    ))
+}
+
+/// `POST /api/chat/messages/{id}/reactions` — toggle caller's emoji reaction on a chat message
+/// and broadcast per-recipient `message_reaction_updated` over SSE.
+async fn toggle_message_reaction(
+    State(state): State<AppState>,
+    AuthUser(auth_user): AuthUser,
+    Path(raw_id): Path<String>,
+    AppJson(body): AppJson<ToggleReactionRequest>,
+) -> Result<Response, AppError> {
+    let message_id = parse_uuid_id(&raw_id, "Message")?;
+    let emoji = validate_reaction_emoji(&body.emoji)?;
+
+    let mut client = state.db.get().await?;
+    let Some(msg) = ChatMessageDoc::find_by_id_client(&client, message_id).await? else {
+        return Err(AppError::StatusMessage(
+            StatusCode::NOT_FOUND,
+            "Message not found".to_string(),
+        ));
+    };
+    let _conv =
+        require_conversation_member_client(&client, msg.conversation_id, auth_user.id).await?;
+
+    let (reacted, caller_reactions) =
+        toggle_message_reaction_client(&mut client, message_id, auth_user.id, &emoji).await?;
+
+    // Post-commit SSE broadcast tailored per member (`reactedByMe` and `totalUnread`).
+    let broadcast_res: Result<(), AppError> = async {
+        let members_map = ChatConversationDoc::list_members_for_conversations_client(
+            &client,
+            &[msg.conversation_id],
+        )
+        .await?;
+        let members = members_map
+            .get(&msg.conversation_id)
+            .map_or(&[][..], Vec::as_slice);
+        let member_ids: Vec<Uuid> = members.iter().map(|m| m.id).collect();
+        let total_unread_map =
+            ChatConversationDoc::count_total_unread_for_users_client(&client, &member_ids).await?;
+
+        for member in members {
+            let total_unread = total_unread_map.get(&member.id).copied().unwrap_or(0);
+            let member_reactions = if member.id == auth_user.id {
+                caller_reactions.clone()
+            } else {
+                personalize_reaction_summaries(&caller_reactions, member.id)
+            };
+            state.realtime.publish_chat(ChatStreamEvent {
+                recipient_user_id: member.id,
+                kind: "message_reaction_updated",
+                total_unread,
+                conversation: None,
+                message: None,
+                conversation_id: Some(msg.conversation_id),
+                reader_user_id: None,
+                last_read_at: None,
+                call: None,
+                message_id: Some(message_id),
+                actor_user_id: Some(auth_user.id),
+                emoji: Some(emoji.clone()),
+                reacted: Some(reacted),
+                reactions: Some(member_reactions),
+            });
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = broadcast_res {
+        tracing::warn!(
+            conversation_id = %msg.conversation_id,
+            message_id = %message_id,
+            error = ?err,
+            "Post-commit reaction SSE broadcast failed; returning committed toggle"
+        );
+    }
+
+    Ok(express_json(
+        StatusCode::OK,
+        &ToggleReactionResponse {
+            conversation_id: msg.conversation_id,
+            message_id,
+            emoji,
+            reacted,
+            reactions: caller_reactions,
+        },
+    ))
+}
+
 /// `GET /api/chat/stream` — live SSE chat stream authenticated via `Authorization: Bearer <jwt>`
 /// OR `?token=<jwt>` query param (for browser `EventSource`).
 async fn stream_chat(
@@ -1041,24 +1867,11 @@ async fn stream_chat(
     headers: HeaderMap,
     Query(query): Query<ChatStreamQuery>,
 ) -> Result<Response, AppError> {
-    let header_token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| extract_bearer_token(Some(raw)));
-    let query_token = query
-        .token
-        .as_deref()
-        .map(str::trim)
-        .filter(|tok| !tok.is_empty());
-
-    let Some(token) = header_token.or(query_token) else {
-        return Err(AppError::StatusMessage(
-            StatusCode::UNAUTHORIZED,
-            "User is not authorized or token is missing".to_string(),
-        ));
-    };
-
-    let auth_user = verify_jwt(token, &state.config.access_token_secret)?;
+    let auth_user = authenticate_header_or_query_token(
+        &headers,
+        query.token.as_deref(),
+        &state.config.access_token_secret,
+    )?;
 
     let rx = state.realtime.subscribe_chat();
     let shutdown_rx = state.realtime.subscribe_shutdown();
@@ -1297,8 +2110,14 @@ mod tests {
             .and_then(Result::ok)
             .unwrap_or_default();
         let connected_txt = String::from_utf8_lossy(&connected);
-        assert!(connected_txt.contains("event: connected"), "{connected_txt}");
-        assert!(connected_txt.contains(r#"{"totalUnread":3}"#), "{connected_txt}");
+        assert!(
+            connected_txt.contains("event: connected"),
+            "{connected_txt}"
+        );
+        assert!(
+            connected_txt.contains(r#"{"totalUnread":3}"#),
+            "{connected_txt}"
+        );
 
         // 2. Overflow channel capacity -> SSE emits `event: resync` with `data: {"resync":true}`.
         for _ in 0..520 {
@@ -1312,6 +2131,11 @@ mod tests {
                 reader_user_id: None,
                 last_read_at: None,
                 call: None,
+                message_id: None,
+                actor_user_id: None,
+                emoji: None,
+                reacted: None,
+                reactions: None,
             });
         }
         let resync = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
@@ -1322,7 +2146,10 @@ mod tests {
             .unwrap_or_default();
         let resync_txt = String::from_utf8_lossy(&resync);
         assert!(resync_txt.contains("event: resync"), "{resync_txt}");
-        assert!(resync_txt.contains(r#"data: {"resync":true}"#), "{resync_txt}");
+        assert!(
+            resync_txt.contains(r#"data: {"resync":true}"#),
+            "{resync_txt}"
+        );
 
         // 3. Triggering graceful shutdown terminates the open stream immediately.
         hub.trigger_shutdown();
@@ -1333,5 +2160,215 @@ mod tests {
             next_after_shutdown.is_none(),
             "expected SSE stream to terminate on shutdown"
         );
+    }
+
+    #[test]
+    fn detect_chat_attachment_mime_blocks_svg_and_html_spoofing() {
+        // Real PNG magic bytes
+        let png_bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+        assert_eq!(
+            detect_chat_attachment_mime(&png_bytes, Some("application/octet-stream"), "photo.bin"),
+            "image/png"
+        );
+
+        // SVG spoofed as image/png must be sniffed as image/svg+xml -> classified as "file"!
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
+        let svg_mime = detect_chat_attachment_mime(svg, Some("image/png"), "innocent.png");
+        assert_eq!(svg_mime, "image/svg+xml");
+        assert_eq!(classify_attachment_kind(&svg_mime), "file");
+
+        // HTML spoofed as image/jpeg must be sniffed as text/html -> classified as "file"!
+        let html = b"  <!DOCTYPE html><html><script>alert(1)</script></html>";
+        let html_mime = detect_chat_attachment_mime(html, Some("image/jpeg"), "pic.jpg");
+        assert_eq!(html_mime, "text/html");
+        assert_eq!(classify_attachment_kind(&html_mime), "file");
+
+        // PDF magic bytes
+        assert_eq!(
+            detect_chat_attachment_mime(b"%PDF-1.7\n...", None, "doc.bin"),
+            "application/pdf"
+        );
+    }
+
+    #[test]
+    fn attachment_download_response_enforces_mime_disposition_and_csp_security_headers() {
+        let header_val = |res: &Response, name: &HeaderName| -> Option<String> {
+            res.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+
+        // 1. Inline allowed image with ?inline=1 -> inline + CSP sandbox + nosniff + expose headers
+        let img_res = build_attachment_download_response(
+            Body::from("img"),
+            "image/png",
+            "ảnh bìa.png",
+            Some(3),
+            true,
+        );
+        assert_eq!(
+            header_val(&img_res, &header::CONTENT_TYPE).as_deref(),
+            Some("image/png")
+        );
+        assert_eq!(
+            header_val(&img_res, &header::X_CONTENT_TYPE_OPTIONS).as_deref(),
+            Some("nosniff")
+        );
+        assert_eq!(
+            header_val(&img_res, &header::CACHE_CONTROL).as_deref(),
+            Some("private, max-age=300")
+        );
+        assert_eq!(
+            header_val(&img_res, &header::CONTENT_LENGTH).as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            header_val(&img_res, &header::ACCESS_CONTROL_EXPOSE_HEADERS).as_deref(),
+            Some("Content-Disposition, Content-Length")
+        );
+        assert_eq!(
+            header_val(&img_res, &header::CONTENT_SECURITY_POLICY).as_deref(),
+            Some("sandbox")
+        );
+        let img_cd = header_val(&img_res, &header::CONTENT_DISPOSITION).unwrap_or_default();
+        assert!(img_cd.starts_with("inline; filename=\""), "{img_cd}");
+        assert!(
+            img_cd.contains("filename*=UTF-8''%E1%BA%A3nh%20b%C3%ACa.png"),
+            "{img_cd}"
+        );
+
+        // 2. Same image WITHOUT ?inline=1 -> attachment and no CSP sandbox required
+        let dl_res = build_attachment_download_response(
+            Body::from("img"),
+            "image/png",
+            "photo.png",
+            Some(3),
+            false,
+        );
+        let dl_cd = header_val(&dl_res, &header::CONTENT_DISPOSITION).unwrap_or_default();
+        assert!(
+            dl_cd.starts_with("attachment; filename=\"photo.png\""),
+            "{dl_cd}"
+        );
+        assert!(header_val(&dl_res, &header::CONTENT_SECURITY_POLICY).is_none());
+
+        // 3. Active web types (SVG, HTML, JS, XHTML) ALWAYS forced to application/octet-stream + attachment even with ?inline=1!
+        for active_mime in [
+            "text/html",
+            "application/xhtml+xml",
+            "image/svg+xml",
+            "application/javascript",
+            "text/javascript",
+        ] {
+            let active_res = build_attachment_download_response(
+                Body::from("<svg/>"),
+                active_mime,
+                "evil\"\r\n.svg",
+                Some(6),
+                true,
+            );
+            assert_eq!(
+                header_val(&active_res, &header::CONTENT_TYPE).as_deref(),
+                Some("application/octet-stream"),
+                "expected octet-stream override for {active_mime}"
+            );
+            let cd = header_val(&active_res, &header::CONTENT_DISPOSITION).unwrap_or_default();
+            assert!(
+                cd.starts_with("attachment; "),
+                "expected attachment disposition for {active_mime}, got {cd}"
+            );
+            assert!(
+                !cd.contains('\r') && !cd.contains('\n'),
+                "CRLF leaked: {cd}"
+            );
+            assert!(header_val(&active_res, &header::CONTENT_SECURITY_POLICY).is_none());
+        }
+
+        // 4. PDF allowed inline with ?inline=1 + CSP sandbox
+        let pdf_res = build_attachment_download_response(
+            Body::from("%PDF-1.7"),
+            "application/pdf",
+            "spec.pdf",
+            Some(8),
+            true,
+        );
+        assert_eq!(
+            header_val(&pdf_res, &header::CONTENT_TYPE).as_deref(),
+            Some("application/pdf")
+        );
+        assert!(
+            header_val(&pdf_res, &header::CONTENT_DISPOSITION)
+                .unwrap_or_default()
+                .starts_with("inline; ")
+        );
+        assert_eq!(
+            header_val(&pdf_res, &header::CONTENT_SECURITY_POLICY).as_deref(),
+            Some("sandbox")
+        );
+    }
+
+    #[test]
+    fn resolve_safe_local_attachment_path_blocks_traversal_and_absolute_paths() {
+        let base = StdPath::new("/app/data/images");
+        assert!(resolve_safe_local_attachment_path(base, "chat-attachments/c1/a1").is_ok());
+        assert!(resolve_safe_local_attachment_path(base, "../secret.txt").is_err());
+        assert!(
+            resolve_safe_local_attachment_path(base, "chat-attachments/../../etc/passwd").is_err()
+        );
+        assert!(resolve_safe_local_attachment_path(base, "").is_err());
+    }
+
+    #[test]
+    fn reaction_sse_event_serializes_canonical_camel_case_fields_and_empty_array() {
+        let conv_id = Uuid::from_u128(10);
+        let msg_id = Uuid::from_u128(20);
+        let actor_id = Uuid::from_u128(30);
+        let peer_id = Uuid::from_u128(40);
+
+        let ev = ChatStreamEvent {
+            recipient_user_id: peer_id,
+            kind: "message_reaction_updated",
+            total_unread: 3,
+            conversation: None,
+            message: None,
+            conversation_id: Some(conv_id),
+            reader_user_id: None,
+            last_read_at: None,
+            call: None,
+            message_id: Some(msg_id),
+            actor_user_id: Some(actor_id),
+            emoji: Some("👍".to_string()),
+            reacted: Some(true),
+            reactions: Some(vec![ChatReactionSummaryJson {
+                emoji: "👍".to_string(),
+                count: 2,
+                user_ids: vec![actor_id, peer_id],
+                reacted_by_me: true,
+            }]),
+        };
+
+        let val = serde_json::to_value(&ev).expect("serialize reaction event");
+        assert_eq!(val["kind"], "message_reaction_updated");
+        assert_eq!(val["conversationId"], conv_id.to_string());
+        assert_eq!(val["totalUnread"], 3);
+        assert_eq!(val["messageId"], msg_id.to_string());
+        assert_eq!(val["actorUserId"], actor_id.to_string());
+        assert_eq!(val["emoji"], "👍");
+        assert_eq!(val["reacted"], true);
+        assert_eq!(val["reactions"][0]["emoji"], "👍");
+        assert_eq!(val["reactions"][0]["count"], 2);
+        assert_eq!(val["reactions"][0]["reactedByMe"], true);
+        assert!(val.get("recipientUserId").is_none());
+
+        // Empty reactions array is still serialized when `Some(vec![])` so clients clear removed pills.
+        let cleared = ChatStreamEvent {
+            reacted: Some(false),
+            reactions: Some(Vec::new()),
+            ..ev
+        };
+        let cleared_val = serde_json::to_value(&cleared).expect("serialize cleared event");
+        assert_eq!(cleared_val["reacted"], false);
+        assert_eq!(cleared_val["reactions"], serde_json::json!([]));
     }
 }

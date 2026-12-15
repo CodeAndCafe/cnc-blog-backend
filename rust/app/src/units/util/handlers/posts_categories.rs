@@ -779,63 +779,47 @@ fn parse_update_post_input(
     let existing_default_locale = existing.effective_default_locale();
     let default_locale = parse_default_locale(map, existing_default_locale)?;
 
-    let (title, description, content, translations) =
-        if let Some(translations_val) = map.get("translations").filter(|v| !v.is_null()) {
-            let mut parsed_translations = parse_translations_object(translations_val)?;
+    let (title, description, content, translations) = if let Some(translations_val) =
+        map.get("translations").filter(|v| !v.is_null())
+    {
+        let mut parsed_translations = parse_translations_object(translations_val)?;
 
-            if !parsed_translations.contains_key(&default_locale) {
-                let top_title = map.get("title").filter(|v| !v.is_null());
-                let top_desc = map.get("description").filter(|v| !v.is_null());
-                let top_content = map.get("content").filter(|v| !v.is_null());
+        if !parsed_translations.contains_key(&default_locale) {
+            let top_title = map.get("title").filter(|v| !v.is_null());
+            let top_desc = map.get("description").filter(|v| !v.is_null());
+            let top_content = map.get("content").filter(|v| !v.is_null());
 
-                if top_title.is_some() || top_desc.is_some() || top_content.is_some() {
-                    let (Some(title_val), Some(desc_val), Some(content_val)) =
-                        (top_title, top_desc, top_content)
-                    else {
-                        return Err(AppError::StatusMessage(
-                            StatusCode::BAD_REQUEST,
-                            format!(
-                                "Translation for '{default_locale}' requires title, description, and content"
-                            ),
-                        ));
-                    };
+            if top_title.is_some() || top_desc.is_some() || top_content.is_some() {
+                let (Some(title_val), Some(desc_val), Some(content_val)) =
+                    (top_title, top_desc, top_content)
+                else {
+                    return Err(AppError::StatusMessage(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "Translation for '{default_locale}' requires title, description, and content"
+                        ),
+                    ));
+                };
 
-                    let merged_title: String = cast_update_string(title_val, "title")?
-                        .trim()
-                        .chars()
-                        .take(MAX_POST_TITLE_CHARS)
-                        .collect();
-                    let merged_desc: String = cast_update_string(desc_val, "description")?
-                        .trim()
-                        .chars()
-                        .take(MAX_POST_DESCRIPTION_CHARS)
-                        .collect();
-                    let merged_content = sanitize_text_or_html(
-                        &cast_update_string(content_val, "content")?,
-                        MAX_POST_CONTENT_CHARS,
-                    );
+                let merged_title: String = cast_update_string(title_val, "title")?
+                    .trim()
+                    .chars()
+                    .take(MAX_POST_TITLE_CHARS)
+                    .collect();
+                let merged_desc: String = cast_update_string(desc_val, "description")?
+                    .trim()
+                    .chars()
+                    .take(MAX_POST_DESCRIPTION_CHARS)
+                    .collect();
+                let merged_content = sanitize_text_or_html(
+                    &cast_update_string(content_val, "content")?,
+                    MAX_POST_CONTENT_CHARS,
+                );
 
-                    if merged_title.is_empty()
-                        || merged_desc.is_empty()
-                        || is_blank_rich_html(&merged_content)
-                    {
-                        return Err(AppError::StatusMessage(
-                            StatusCode::BAD_REQUEST,
-                            format!(
-                                "Translation for '{default_locale}' requires title, description, and content"
-                            ),
-                        ));
-                    }
-
-                    parsed_translations.insert(
-                        default_locale.clone(),
-                        PostTranslation {
-                            title: merged_title,
-                            description: merged_desc,
-                            content: merged_content,
-                        },
-                    );
-                } else {
+                if merged_title.is_empty()
+                    || merged_desc.is_empty()
+                    || is_blank_rich_html(&merged_content)
+                {
                     return Err(AppError::StatusMessage(
                         StatusCode::BAD_REQUEST,
                         format!(
@@ -843,152 +827,169 @@ fn parse_update_post_input(
                         ),
                     ));
                 }
-            }
 
-            let Some(default_tr) = parsed_translations.get(&default_locale) else {
+                parsed_translations.insert(
+                    default_locale.clone(),
+                    PostTranslation {
+                        title: merged_title,
+                        description: merged_desc,
+                        content: merged_content,
+                    },
+                );
+            } else {
                 return Err(AppError::StatusMessage(
                     StatusCode::BAD_REQUEST,
                     format!(
                         "Translation for '{default_locale}' requires title, description, and content"
                     ),
                 ));
-            };
-            (
-                default_tr.title.clone(),
-                default_tr.description.clone(),
-                default_tr.content.clone(),
-                parsed_translations,
-            )
-        } else {
-            // Legacy update (no `translations` provided): preserve other existing locales and update
-            // `translations[default_locale]` from the updated top-level fields.
-            let mut preserved_translations = existing.effective_translations();
-            let same_default = default_locale == existing_default_locale;
-            let fallback_tr = if same_default {
-                Some((
-                    existing.title.as_str(),
-                    existing.description.as_str(),
-                    existing.content.as_str(),
-                ))
-            } else {
-                preserved_translations.get(&default_locale).map(|tr| {
-                    (
-                        tr.title.as_str(),
-                        tr.description.as_str(),
-                        tr.content.as_str(),
-                    )
-                })
-            };
+            }
+        }
 
-            let title = match map.get("title").filter(|v| !v.is_null()) {
-                Some(val) => {
-                    let trimmed: String = cast_update_string(val, "title")?
-                        .trim()
-                        .chars()
-                        .take(MAX_POST_TITLE_CHARS)
-                        .collect();
-                    if trimmed.is_empty() {
-                        return Err(AppError::StatusMessage(
-                            StatusCode::BAD_REQUEST,
-                            "Title is required!".to_string(),
-                        ));
-                    }
-                    trimmed
-                }
-                None if is_patch => match fallback_tr {
-                    Some((t, _, _)) => t.to_string(),
-                    None => {
-                        return Err(AppError::StatusMessage(
-                            StatusCode::BAD_REQUEST,
-                            format!(
-                                "Translation for '{default_locale}' requires title, description, and content"
-                            ),
-                        ));
-                    }
-                },
-                None => {
-                    return Err(AppError::StatusMessage(
-                        StatusCode::BAD_REQUEST,
-                        "Title, description, and content are required!".to_string(),
-                    ));
-                }
-            };
-
-            let description = match map.get("description").filter(|v| !v.is_null()) {
-                Some(val) => {
-                    let trimmed: String = cast_update_string(val, "description")?
-                        .trim()
-                        .chars()
-                        .take(MAX_POST_DESCRIPTION_CHARS)
-                        .collect();
-                    if trimmed.is_empty() {
-                        return Err(AppError::StatusMessage(
-                            StatusCode::BAD_REQUEST,
-                            "Description is required!".to_string(),
-                        ));
-                    }
-                    trimmed
-                }
-                None if is_patch => match fallback_tr {
-                    Some((_, d, _)) => d.to_string(),
-                    None => {
-                        return Err(AppError::StatusMessage(
-                            StatusCode::BAD_REQUEST,
-                            format!(
-                                "Translation for '{default_locale}' requires title, description, and content"
-                            ),
-                        ));
-                    }
-                },
-                None => {
-                    return Err(AppError::StatusMessage(
-                        StatusCode::BAD_REQUEST,
-                        "Title, description, and content are required!".to_string(),
-                    ));
-                }
-            };
-
-            let content = match map.get("content").filter(|v| !v.is_null()) {
-                Some(val) => {
-                    let raw = cast_update_string(val, "content")?;
-                    let sanitized = sanitize_text_or_html(&raw, MAX_POST_CONTENT_CHARS);
-                    if is_blank_rich_html(&sanitized) {
-                        return Err(AppError::StatusMessage(
-                            StatusCode::BAD_REQUEST,
-                            "Content is required!".to_string(),
-                        ));
-                    }
-                    sanitized
-                }
-                None if is_patch => match fallback_tr {
-                    Some((_, _, c)) => c.to_string(),
-                    None => {
-                        return Err(AppError::StatusMessage(
-                            StatusCode::BAD_REQUEST,
-                            format!(
-                                "Translation for '{default_locale}' requires title, description, and content"
-                            ),
-                        ));
-                    }
-                },
-                None => {
-                    return Err(AppError::StatusMessage(
-                        StatusCode::BAD_REQUEST,
-                        "Title, description, and content are required!".to_string(),
-                    ));
-                }
-            };
-
-            preserved_translations.insert(
-                default_locale.clone(),
-                PostTranslation {
-                    title: title.clone(),
-                    description: description.clone(),
-                    content: content.clone(),
-                },
-            );
-            (title, description, content, preserved_translations)
+        let Some(default_tr) = parsed_translations.get(&default_locale) else {
+            return Err(AppError::StatusMessage(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Translation for '{default_locale}' requires title, description, and content"
+                ),
+            ));
         };
+        (
+            default_tr.title.clone(),
+            default_tr.description.clone(),
+            default_tr.content.clone(),
+            parsed_translations,
+        )
+    } else {
+        // Legacy update (no `translations` provided): preserve other existing locales and update
+        // `translations[default_locale]` from the updated top-level fields.
+        let mut preserved_translations = existing.effective_translations();
+        let same_default = default_locale == existing_default_locale;
+        let fallback_tr = if same_default {
+            Some((
+                existing.title.as_str(),
+                existing.description.as_str(),
+                existing.content.as_str(),
+            ))
+        } else {
+            preserved_translations.get(&default_locale).map(|tr| {
+                (
+                    tr.title.as_str(),
+                    tr.description.as_str(),
+                    tr.content.as_str(),
+                )
+            })
+        };
+
+        let title = match map.get("title").filter(|v| !v.is_null()) {
+            Some(val) => {
+                let trimmed: String = cast_update_string(val, "title")?
+                    .trim()
+                    .chars()
+                    .take(MAX_POST_TITLE_CHARS)
+                    .collect();
+                if trimmed.is_empty() {
+                    return Err(AppError::StatusMessage(
+                        StatusCode::BAD_REQUEST,
+                        "Title is required!".to_string(),
+                    ));
+                }
+                trimmed
+            }
+            None if is_patch => match fallback_tr {
+                Some((t, _, _)) => t.to_string(),
+                None => {
+                    return Err(AppError::StatusMessage(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "Translation for '{default_locale}' requires title, description, and content"
+                        ),
+                    ));
+                }
+            },
+            None => {
+                return Err(AppError::StatusMessage(
+                    StatusCode::BAD_REQUEST,
+                    "Title, description, and content are required!".to_string(),
+                ));
+            }
+        };
+
+        let description = match map.get("description").filter(|v| !v.is_null()) {
+            Some(val) => {
+                let trimmed: String = cast_update_string(val, "description")?
+                    .trim()
+                    .chars()
+                    .take(MAX_POST_DESCRIPTION_CHARS)
+                    .collect();
+                if trimmed.is_empty() {
+                    return Err(AppError::StatusMessage(
+                        StatusCode::BAD_REQUEST,
+                        "Description is required!".to_string(),
+                    ));
+                }
+                trimmed
+            }
+            None if is_patch => match fallback_tr {
+                Some((_, d, _)) => d.to_string(),
+                None => {
+                    return Err(AppError::StatusMessage(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "Translation for '{default_locale}' requires title, description, and content"
+                        ),
+                    ));
+                }
+            },
+            None => {
+                return Err(AppError::StatusMessage(
+                    StatusCode::BAD_REQUEST,
+                    "Title, description, and content are required!".to_string(),
+                ));
+            }
+        };
+
+        let content = match map.get("content").filter(|v| !v.is_null()) {
+            Some(val) => {
+                let raw = cast_update_string(val, "content")?;
+                let sanitized = sanitize_text_or_html(&raw, MAX_POST_CONTENT_CHARS);
+                if is_blank_rich_html(&sanitized) {
+                    return Err(AppError::StatusMessage(
+                        StatusCode::BAD_REQUEST,
+                        "Content is required!".to_string(),
+                    ));
+                }
+                sanitized
+            }
+            None if is_patch => match fallback_tr {
+                Some((_, _, c)) => c.to_string(),
+                None => {
+                    return Err(AppError::StatusMessage(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "Translation for '{default_locale}' requires title, description, and content"
+                        ),
+                    ));
+                }
+            },
+            None => {
+                return Err(AppError::StatusMessage(
+                    StatusCode::BAD_REQUEST,
+                    "Title, description, and content are required!".to_string(),
+                ));
+            }
+        };
+
+        preserved_translations.insert(
+            default_locale.clone(),
+            PostTranslation {
+                title: title.clone(),
+                description: description.clone(),
+                content: content.clone(),
+            },
+        );
+        (title, description, content, preserved_translations)
+    };
 
     let image = match map.get("image").filter(|v| !v.is_null()) {
         Some(val) => {
@@ -1179,8 +1180,8 @@ async fn update_post(
         ));
     };
 
-    let enriched = enrich_posts_with_authors(&state.db, &[updated], Some(auth_user.id), true)
-        .await?;
+    let enriched =
+        enrich_posts_with_authors(&state.db, &[updated], Some(auth_user.id), true).await?;
     let post = enriched.into_iter().next().unwrap_or(Value::Null);
     Ok(express_json(
         StatusCode::OK,
@@ -2102,7 +2103,8 @@ mod tests {
 
         // 5. List vs detail author-enriched JSON: list omits translation content, detail includes full content.
         let authors = HashMap::new();
-        let list_json = attach_author_profile_to_json_with_options(&existing, &authors, None, false);
+        let list_json =
+            attach_author_profile_to_json_with_options(&existing, &authors, None, false);
         assert_eq!(
             list_json.get("availableLocales"),
             Some(&json!(["vi", "en", "ja"]))
@@ -2161,6 +2163,7 @@ mod tests {
             images_dir: PathBuf::from("src/images"),
             rauthy: None,
             livekit: None,
+            s3: None,
         });
         let state = AppState {
             cookie_key: derive_cookie_key(&config.session_secret),
@@ -2170,6 +2173,7 @@ mod tests {
             start_time: Instant::now(),
             images_dir: PathBuf::from("src/images"),
             realtime: RealtimeHub::new(),
+            s3: None,
         };
         let router = routes()
             .method_not_allowed_fallback(express_not_found_handler)
@@ -2257,6 +2261,7 @@ mod tests {
             images_dir: PathBuf::from("src/images"),
             rauthy: None,
             livekit: None,
+            s3: None,
         });
         let state = AppState {
             cookie_key: derive_cookie_key(&config.session_secret),
@@ -2266,6 +2271,7 @@ mod tests {
             start_time: Instant::now(),
             images_dir: PathBuf::from("src/images"),
             realtime: RealtimeHub::new(),
+            s3: None,
         };
 
         // Direct Axum router check (without Express fallback): unregistered method would return 405.

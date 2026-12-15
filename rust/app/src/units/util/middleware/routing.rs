@@ -84,9 +84,9 @@ pub fn normalize_express_path(path: &str) -> String {
                 }
             } else if second.eq_ignore_ascii_case("chat") {
                 segs[1].make_ascii_lowercase();
-                // Lowercase segs[2] (`users` / `conversations` / `direct` / `groups` / `stream` / `forward-post` / `calls`),
+                // Lowercase segs[2] (`users` / `conversations` / `direct` / `groups` / `stream` / `forward-post` / `calls` / `attachments` / `messages`),
                 // preserve segs[3] (`{id}` / `{callId}`) EXCEPT static `/api/chat/calls/config|active`,
-                // lowercase segs[4] (`messages` / `read` / `members` / `call` / `join` / `decline` / `leave` / `end`),
+                // lowercase segs[4] (`messages` / `attachments` / `download` / `reactions` / `read` / `members` / `call` / `join` / `decline` / `leave` / `end`),
                 // and lowercase segs[5] when segs[4] == `call` (`start` / `active`).
                 if let Some(sub) = segs.get_mut(2) {
                     sub.make_ascii_lowercase();
@@ -576,6 +576,30 @@ mod tests {
             "/api/chat/conversations/550E8400-E29B-41D4-A716-446655440000/members"
         );
         assert_eq!(
+            normalize_express_path(
+                "/api/Chat/Conversations/550E8400-E29B-41D4-A716-446655440000/Attachments/"
+            ),
+            "/api/chat/conversations/550E8400-E29B-41D4-A716-446655440000/attachments"
+        );
+        assert_eq!(
+            normalize_express_path(
+                "/api/Chat/Attachments/550E8400-E29B-41D4-A716-446655440000/Download/"
+            ),
+            "/api/chat/attachments/550E8400-E29B-41D4-A716-446655440000/download"
+        );
+        assert_eq!(
+            normalize_express_path(
+                "/api/Chat/Messages/550E8400-E29B-41D4-A716-446655440000/Reactions/"
+            ),
+            "/api/chat/messages/550E8400-E29B-41D4-A716-446655440000/reactions"
+        );
+        assert_eq!(
+            redact_uri_token(
+                "/api/chat/attachments/550E8400-E29B-41D4-A716-446655440000/download?inline=1&token=secret.jwt.token"
+            ),
+            "/api/chat/attachments/550E8400-E29B-41D4-A716-446655440000/download?inline=1&token=[REDACTED]"
+        );
+        assert_eq!(
             normalize_express_path("/api/Chat/Calls/Config/"),
             "/api/chat/calls/config"
         );
@@ -596,27 +620,19 @@ mod tests {
             "/api/chat/conversations/550E8400-E29B-41D4-A716-446655440000/call/active"
         );
         assert_eq!(
-            normalize_express_path(
-                "/api/Chat/Calls/550E8400-E29B-41D4-A716-446655440000/Join/"
-            ),
+            normalize_express_path("/api/Chat/Calls/550E8400-E29B-41D4-A716-446655440000/Join/"),
             "/api/chat/calls/550E8400-E29B-41D4-A716-446655440000/join"
         );
         assert_eq!(
-            normalize_express_path(
-                "/api/Chat/Calls/550E8400-E29B-41D4-A716-446655440000/Decline"
-            ),
+            normalize_express_path("/api/Chat/Calls/550E8400-E29B-41D4-A716-446655440000/Decline"),
             "/api/chat/calls/550E8400-E29B-41D4-A716-446655440000/decline"
         );
         assert_eq!(
-            normalize_express_path(
-                "/api/Chat/Calls/550E8400-E29B-41D4-A716-446655440000/Leave"
-            ),
+            normalize_express_path("/api/Chat/Calls/550E8400-E29B-41D4-A716-446655440000/Leave"),
             "/api/chat/calls/550E8400-E29B-41D4-A716-446655440000/leave"
         );
         assert_eq!(
-            normalize_express_path(
-                "/api/Chat/Calls/550E8400-E29B-41D4-A716-446655440000/End"
-            ),
+            normalize_express_path("/api/Chat/Calls/550E8400-E29B-41D4-A716-446655440000/End"),
             "/api/chat/calls/550E8400-E29B-41D4-A716-446655440000/end"
         );
         assert_eq!(

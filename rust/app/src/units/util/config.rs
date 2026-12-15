@@ -73,6 +73,89 @@ pub fn normalize_livekit_url(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+/// Normalize and validate an HTTP/HTTPS URL (`http://` or `https://` with host, no trailing `/`).
+pub fn normalize_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_matches(is_js_whitespace).trim_end_matches('/');
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// SeaweedFS / S3-compatible object storage configuration (path-style addressing).
+///
+/// The 6 core env vars (`S3_ENDPOINT`, `S3_PUBLIC_URL`, `S3_BUCKET`, `S3_REGION`,
+/// `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`) are required together when enabled.
+/// Optional `S3_CHAT_BUCKET` overrides the bucket used for private chat attachments
+/// and defaults to `S3_BUCKET` when unset or empty.
+#[derive(Clone)]
+pub struct S3Config {
+    /// S3 API origin without trailing `/` (e.g. `https://s3.codeandcafe.com`).
+    pub endpoint: String,
+    /// Full public URL prefix including bucket path without trailing `/`
+    /// (e.g. `https://s3.codeandcafe.com/cnc-blog`).
+    pub public_url: String,
+    /// Primary bucket for public blog/CV/avatar images (`blog/images/...`).
+    pub bucket: String,
+    /// Bucket for private chat attachments (`chat/{conversation_id}/{attachment_id}/...`);
+    /// defaults to `bucket` when `S3_CHAT_BUCKET` is unset or empty.
+    pub chat_bucket: String,
+    /// AWS SigV4 signing region (e.g. `us-east-1`).
+    pub region: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+}
+
+impl fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Config")
+            .field("endpoint", &self.endpoint)
+            .field("public_url", &self.public_url)
+            .field("bucket", &self.bucket)
+            .field("chat_bucket", &self.chat_bucket)
+            .field("region", &self.region)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Parse optional `S3Config` from a lookup closure. Returns `Some` only when all 6 core `S3_*`
+/// variables are present and valid; `S3_CHAT_BUCKET` defaults to `S3_BUCKET` when unset or empty.
+pub fn parse_s3_config<F>(lookup: F) -> Option<S3Config>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let trimmed_non_empty = |key: &str| {
+        lookup(key).and_then(|v| {
+            let t = v.trim_matches(is_js_whitespace);
+            (!t.is_empty()).then(|| t.to_string())
+        })
+    };
+
+    let endpoint = lookup("S3_ENDPOINT").and_then(|raw| normalize_http_url(&raw))?;
+    let public_url = lookup("S3_PUBLIC_URL").and_then(|raw| normalize_http_url(&raw))?;
+    let bucket = trimmed_non_empty("S3_BUCKET")?;
+    let chat_bucket = trimmed_non_empty("S3_CHAT_BUCKET").unwrap_or_else(|| bucket.clone());
+    let region = trimmed_non_empty("S3_REGION")?;
+    let access_key_id = trimmed_non_empty("S3_ACCESS_KEY_ID")?;
+    let secret_access_key = trimmed_non_empty("S3_SECRET_ACCESS_KEY")?;
+
+    Some(S3Config {
+        endpoint,
+        public_url,
+        bucket,
+        chat_bucket,
+        region,
+        access_key_id,
+        secret_access_key,
+    })
+}
+
 /// Runtime application configuration loaded from process env + non-overriding `.env`.
 #[derive(Clone)]
 pub struct AppConfig {
@@ -88,6 +171,7 @@ pub struct AppConfig {
     pub images_dir: PathBuf,
     pub rauthy: Option<RauthyConfig>,
     pub livekit: Option<LiveKitConfig>,
+    pub s3: Option<S3Config>,
 }
 
 impl fmt::Debug for AppConfig {
@@ -105,6 +189,7 @@ impl fmt::Debug for AppConfig {
             .field("images_dir", &self.images_dir)
             .field("rauthy", &self.rauthy)
             .field("livekit", &self.livekit)
+            .field("s3", &self.s3)
             .finish()
     }
 }
@@ -178,6 +263,8 @@ impl AppConfig {
             _ => None,
         };
 
+        let s3 = parse_s3_config(env_non_empty);
+
         Self {
             port,
             host_name,
@@ -191,6 +278,7 @@ impl AppConfig {
             images_dir,
             rauthy,
             livekit,
+            s3,
         }
     }
 
@@ -263,8 +351,36 @@ impl AppConfig {
             || lookup("LIVEKIT_API_SECRET").is_some();
         if has_any_livekit {
             for key in ["LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"] {
-                let present = lookup(key)
-                    .is_some_and(|v| !v.trim_matches(is_js_whitespace).is_empty());
+                let present =
+                    lookup(key).is_some_and(|v| !v.trim_matches(is_js_whitespace).is_empty());
+                if !present {
+                    missing.push(key);
+                }
+            }
+        }
+
+        let has_any_s3 = [
+            "S3_ENDPOINT",
+            "S3_PUBLIC_URL",
+            "S3_BUCKET",
+            "S3_CHAT_BUCKET",
+            "S3_REGION",
+            "S3_ACCESS_KEY_ID",
+            "S3_SECRET_ACCESS_KEY",
+        ]
+        .iter()
+        .any(|key| lookup(key).is_some());
+        if has_any_s3 {
+            for key in [
+                "S3_ENDPOINT",
+                "S3_PUBLIC_URL",
+                "S3_BUCKET",
+                "S3_REGION",
+                "S3_ACCESS_KEY_ID",
+                "S3_SECRET_ACCESS_KEY",
+            ] {
+                let present =
+                    lookup(key).is_some_and(|v| !v.trim_matches(is_js_whitespace).is_empty());
                 if !present {
                     missing.push(key);
                 }
@@ -283,6 +399,22 @@ impl AppConfig {
         {
             return Err(
                 "LIVEKIT_URL must be a valid ws:// or wss:// WebSocket URL with a host".to_string(),
+            );
+        }
+
+        if let Some(raw_s3_endpoint) = lookup("S3_ENDPOINT")
+            && normalize_http_url(&raw_s3_endpoint).is_none()
+        {
+            return Err(
+                "S3_ENDPOINT must be a valid http:// or https:// URL with a host".to_string(),
+            );
+        }
+
+        if let Some(raw_s3_public_url) = lookup("S3_PUBLIC_URL")
+            && normalize_http_url(&raw_s3_public_url).is_none()
+        {
+            return Err(
+                "S3_PUBLIC_URL must be a valid http:// or https:// URL with a host".to_string(),
             );
         }
 
@@ -388,6 +520,15 @@ mod tests {
                 api_key: "APILIVEKITKEY".to_string(),
                 api_secret: "livekit-super-secret-value".to_string(),
             }),
+            s3: Some(S3Config {
+                endpoint: "https://s3.example.com".to_string(),
+                public_url: "https://s3.example.com/cnc-blog".to_string(),
+                bucket: "cnc-blog".to_string(),
+                chat_bucket: "cnc-blog-chat".to_string(),
+                region: "us-east-1".to_string(),
+                access_key_id: "S3ACCESSKEY01".to_string(),
+                secret_access_key: "s3-super-secret-value".to_string(),
+            }),
         };
 
         let formatted = format!("{cfg:?}");
@@ -397,7 +538,10 @@ mod tests {
         assert!(!formatted.contains("session-top-secret-value"));
         assert!(!formatted.contains("oidc-client-super-secret"));
         assert!(!formatted.contains("livekit-super-secret-value"));
+        assert!(!formatted.contains("s3-super-secret-value"));
         assert!(formatted.contains("cnc-blog"));
+        assert!(formatted.contains("cnc-blog-chat"));
+        assert!(formatted.contains("S3ACCESSKEY01"));
         assert!(formatted.contains("wss://livekit.example.com"));
         assert!(formatted.contains("APILIVEKITKEY"));
     }
@@ -474,5 +618,99 @@ mod tests {
         );
         assert!(normalize_livekit_url("https://livekit.codeandcafe.com").is_none());
         assert!(normalize_livekit_url("ws://").is_none());
+    }
+
+    #[test]
+    fn production_validation_and_parsing_enforce_s3_contract_and_chat_bucket_default() {
+        let base = HashMap::from([
+            ("NODE_ENV", "production"),
+            ("PORT", "3001"),
+            ("HOST_NAME", "0.0.0.0"),
+            ("DATABASE_URL", "postgres://postgres:pw@db:5432/postgres"),
+            ("ACCESS_TOKEN_SECRET", "prod-jwt-secret"),
+            ("SESSION_SECRET", "prod-session-secret"),
+            ("CORS_ORIGIN", "https://codeandcafe.com"),
+            ("APP_URL", "https://codeandcafe.com"),
+            ("BACKEND_URL", "https://api.codeandcafe.com"),
+            ("IMAGES_DIR", "/app/data/images"),
+        ]);
+
+        // Omitting all S3_* vars is allowed in production.
+        assert!(
+            AppConfig::validate_production_lookup(|k| base.get(k).map(|v| (*v).to_string()))
+                .is_ok()
+        );
+        assert!(parse_s3_config(|k| base.get(k).map(|v| (*v).to_string())).is_none());
+
+        // Setting any subset of S3_* vars fails closed in production.
+        let mut partial = base.clone();
+        partial.insert("S3_ENDPOINT", "https://s3.codeandcafe.com/");
+        let partial_err =
+            AppConfig::validate_production_lookup(|k| partial.get(k).map(|v| (*v).to_string()))
+                .err()
+                .unwrap_or_default();
+        for key in [
+            "S3_PUBLIC_URL",
+            "S3_BUCKET",
+            "S3_REGION",
+            "S3_ACCESS_KEY_ID",
+            "S3_SECRET_ACCESS_KEY",
+        ] {
+            assert!(
+                partial_err.contains(key),
+                "expected missing {key} in {partial_err}"
+            );
+        }
+
+        // Complete 6 core vars without S3_CHAT_BUCKET passes and defaults chat_bucket to bucket.
+        let mut complete = base.clone();
+        complete.insert("S3_ENDPOINT", "  https://s3.codeandcafe.com///  ");
+        complete.insert("S3_PUBLIC_URL", "https://s3.codeandcafe.com/cnc-blog/");
+        complete.insert("S3_BUCKET", "cnc-blog");
+        complete.insert("S3_REGION", "us-east-1");
+        complete.insert("S3_ACCESS_KEY_ID", "access-key");
+        complete.insert("S3_SECRET_ACCESS_KEY", "secret-key");
+        assert!(
+            AppConfig::validate_production_lookup(|k| complete.get(k).map(|v| (*v).to_string()))
+                .is_ok()
+        );
+        let parsed = parse_s3_config(|k| complete.get(k).map(|v| (*v).to_string()))
+            .expect("expected valid S3Config");
+        assert_eq!(parsed.endpoint, "https://s3.codeandcafe.com");
+        assert_eq!(parsed.public_url, "https://s3.codeandcafe.com/cnc-blog");
+        assert_eq!(parsed.bucket, "cnc-blog");
+        assert_eq!(parsed.chat_bucket, "cnc-blog");
+
+        // Optional S3_CHAT_BUCKET overrides chat_bucket when set and non-empty.
+        let mut with_chat_bucket = complete.clone();
+        with_chat_bucket.insert("S3_CHAT_BUCKET", "  cnc-blog-chat  ");
+        assert!(
+            AppConfig::validate_production_lookup(|k| with_chat_bucket
+                .get(k)
+                .map(|v| (*v).to_string()))
+            .is_ok()
+        );
+        let parsed_split = parse_s3_config(|k| with_chat_bucket.get(k).map(|v| (*v).to_string()))
+            .expect("expected valid split-bucket S3Config");
+        assert_eq!(parsed_split.bucket, "cnc-blog");
+        assert_eq!(parsed_split.chat_bucket, "cnc-blog-chat");
+
+        // Invalid S3_ENDPOINT or S3_PUBLIC_URL schemes are rejected.
+        let mut bad_endpoint = complete.clone();
+        bad_endpoint.insert("S3_ENDPOINT", "ftp://s3.codeandcafe.com");
+        let ep_err = AppConfig::validate_production_lookup(|k| {
+            bad_endpoint.get(k).map(|v| (*v).to_string())
+        })
+        .err()
+        .unwrap_or_default();
+        assert!(ep_err.contains("S3_ENDPOINT"));
+
+        let mut bad_public = complete.clone();
+        bad_public.insert("S3_PUBLIC_URL", "https://");
+        let pub_err =
+            AppConfig::validate_production_lookup(|k| bad_public.get(k).map(|v| (*v).to_string()))
+                .err()
+                .unwrap_or_default();
+        assert!(pub_err.contains("S3_PUBLIC_URL"));
     }
 }

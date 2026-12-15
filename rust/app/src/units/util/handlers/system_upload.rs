@@ -24,6 +24,9 @@ use super::super::state::AppState;
 /// notation (e.g. `1e-5`), which would not match plain decimal replay normalizers (`[0-9]+(\.[0-9]+)?`).
 const MIN_DECIMAL_UPTIME_SECS: f64 = 0.0001;
 
+/// Maximum blog/CV/avatar image upload size when backed by S3 (20 MB).
+const MAX_BLOG_IMAGE_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
+
 #[derive(Serialize)]
 struct HealthResponse {
     status: &'static str,
@@ -47,6 +50,55 @@ struct UploadSuccessResponse {
 enum UploadWriteError {
     Io(std::io::Error),
     Multipart(MultipartError),
+}
+
+/// Sniff common image magic bytes, falling back to declared MIME or filename extension.
+pub(crate) fn sniff_or_fallback_content_type(
+    bytes: &[u8],
+    declared: Option<&str>,
+    filename: &str,
+) -> String {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg".to_string();
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return "image/png".to_string();
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif".to_string();
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp".to_string();
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && matches!(&bytes[8..12], b"avif" | b"avis") {
+        return "image/avif".to_string();
+    }
+
+    if let Some(raw_ct) = declared {
+        let base = raw_ct.split(';').next().unwrap_or("").trim();
+        if !base.is_empty()
+            && base.contains('/')
+            && !base.eq_ignore_ascii_case("application/octet-stream")
+        {
+            return base.to_ascii_lowercase();
+        }
+    }
+
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "svg" => "image/svg+xml",
+        "txt" => "text/plain",
+        _ => "application/octet-stream",
+    }
+    .to_string()
 }
 
 /// Logged JSON endpoints (`/health`, `ALL /api/About*`).
@@ -106,7 +158,8 @@ async fn about_index() -> Response {
     )
 }
 
-/// `POST /api/Upload/Images` (public): streams multipart `"file"` part to `state.images_dir`.
+/// `POST /api/Upload/Images` (public): uploads multipart `"file"` part to S3 (`blog/images/...`)
+/// when `state.s3` is configured (20 MB cap -> `413`), or falls back to local `state.images_dir`.
 async fn upload_image(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -122,6 +175,84 @@ async fn upload_image(
             ));
         }
     };
+
+    if let Some(ref s3) = state.s3 {
+        let mut uploaded_key: Option<String> = None;
+
+        while let Some(mut field) = match multipart.next_field().await {
+            Ok(field) => field,
+            Err(err) => {
+                if let Some(key) = uploaded_key.take() {
+                    let _ = s3.delete_object(s3.blog_bucket(), &key).await;
+                }
+                return Err(AppError::StatusMessage(err.status(), err.body_text()));
+            }
+        } {
+            let Some(field_name) = field.name().map(str::to_owned) else {
+                continue;
+            };
+            let Some(raw_file_name) = field.file_name().map(str::to_owned) else {
+                continue;
+            };
+
+            let original_name = sanitize_basename(&raw_file_name);
+            if original_name.is_empty() {
+                continue;
+            }
+
+            if field_name != "file" || uploaded_key.is_some() {
+                if let Some(key) = uploaded_key.take() {
+                    let _ = s3.delete_object(s3.blog_bucket(), &key).await;
+                }
+                return Err(AppError::Internal("Unexpected field".to_string()));
+            }
+
+            let declared_ct = field.content_type().map(str::to_owned);
+            let mut buf: Vec<u8> = Vec::new();
+            while let Some(chunk) = match field.chunk().await {
+                Ok(chunk) => chunk,
+                Err(mp_err) => {
+                    return Err(AppError::StatusMessage(mp_err.status(), mp_err.body_text()));
+                }
+            } {
+                if buf.len().saturating_add(chunk.len()) > MAX_BLOG_IMAGE_UPLOAD_BYTES {
+                    return Err(AppError::PayloadTooLarge(
+                        "Uploaded image exceeds 20 MB limit".to_string(),
+                    ));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+
+            let content_type =
+                sniff_or_fallback_content_type(&buf, declared_ct.as_deref(), original_name);
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let key = format!("blog/images/{now_ms}-{original_name}");
+
+            s3.put_object(s3.blog_bucket(), &key, buf, &content_type)
+                .await
+                .map_err(AppError::Internal)?;
+
+            uploaded_key = Some(key);
+        }
+
+        let Some(key) = uploaded_key else {
+            return Err(AppError::StatusMessage(
+                StatusCode::BAD_REQUEST,
+                "No file uploaded".to_string(),
+            ));
+        };
+
+        return Ok(express_json(
+            StatusCode::OK,
+            &UploadSuccessResponse {
+                message: "Upload success",
+                file_path: s3.public_blog_url(&key),
+            },
+        ));
+    }
 
     let mut saved_filename: Option<String> = None;
     let mut saved_path: Option<std::path::PathBuf> = None;
@@ -406,6 +537,7 @@ mod tests {
             images_dir: images_dir.clone(),
             rauthy: None,
             livekit: None,
+            s3: None,
         });
         let start_time = Instant::now()
             .checked_sub(Duration::from_millis(250))
@@ -418,6 +550,7 @@ mod tests {
             start_time,
             images_dir,
             realtime: crate::units::util::realtime::RealtimeHub::new(),
+            s3: None,
         };
         let router = build_app_router(state);
         Some(ExpressApp::new(router, "http://localhost:3000".to_string()))
@@ -1028,5 +1161,144 @@ mod tests {
                 "expected Vary to include Origin, got {vary:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn upload_image_uses_s3_blog_bucket_and_enforces_20mb_cap_when_configured() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use crate::units::util::config::S3Config;
+        use crate::units::util::s3::S3Client;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock s3");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.expect("read req");
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write resp");
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+
+        let tmp = TempDirGuard::new("upload-s3");
+        let database_url =
+            "postgres://cnc_blog:cnc_blog_pw@127.0.0.1:54329/cnc_blog_unit_test".to_string();
+        let db = create_lazy_pool(&database_url).expect("lazy pool");
+        let http_client = build_oidc_http_client().expect("oidc client");
+        let s3_cfg = S3Config {
+            endpoint: format!("http://{addr}"),
+            public_url: "https://s3.codeandcafe.com/cnc-blog".to_string(),
+            bucket: "cnc-blog".to_string(),
+            chat_bucket: "cnc-blog-chat".to_string(),
+            region: "us-east-1".to_string(),
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+        };
+        let s3_client = S3Client::new(s3_cfg.clone()).expect("build S3Client");
+        let config = Arc::new(AppConfig {
+            port: 3001,
+            host_name: "127.0.0.1".to_string(),
+            database_url,
+            access_token_secret: "test-recording-secret-key".to_string(),
+            session_secret: "test-session-secret".to_string(),
+            is_production: false,
+            cors_origin: "http://localhost:3000".to_string(),
+            backend_url: None,
+            app_url: "http://localhost:3000".to_string(),
+            images_dir: tmp.path.clone(),
+            rauthy: None,
+            livekit: None,
+            s3: Some(s3_cfg),
+        });
+        let state = AppState {
+            cookie_key: derive_cookie_key(&config.session_secret),
+            config,
+            db,
+            http_client,
+            start_time: Instant::now(),
+            images_dir: tmp.path.clone(),
+            realtime: crate::units::util::realtime::RealtimeHub::new(),
+            s3: Some(s3_client),
+        };
+        let app = ExpressApp::new(build_app_router(state), "http://localhost:3000".to_string());
+
+        let boundary = "----cncBlogS3UploadBoundary";
+        let mut png_part = Vec::new();
+        png_part.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"my cover.png\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        png_part.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3]);
+        png_part.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/upload/images")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(png_part))
+            .expect("build s3 upload req");
+        let res = app.call(req).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), 4096).await.expect("read body");
+        let parsed: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(parsed["message"], "Upload success");
+        let file_path = parsed["filePath"].as_str().unwrap_or("");
+        assert!(
+            file_path.starts_with("https://s3.codeandcafe.com/cnc-blog/blog/images/")
+                && file_path.ends_with("-my%20cover.png"),
+            "unexpected S3 filePath: {file_path}"
+        );
+
+        let captured = server.await.expect("mock s3 join");
+        assert!(
+            captured.starts_with("PUT /cnc-blog/blog/images/"),
+            "expected blog bucket path-style PUT, got:\n{captured}"
+        );
+        assert!(
+            captured
+                .to_ascii_lowercase()
+                .contains("content-type: image/png"),
+            "expected magic-byte sniffed image/png Content-Type, got:\n{captured}"
+        );
+        assert!(
+            captured
+                .to_ascii_lowercase()
+                .contains("user-agent: cnc-blog-api/1.0"),
+            "expected Cloudflare-safe User-Agent, got:\n{captured}"
+        );
+
+        // Oversized (> 20 MB) upload returns 413 Payload Too Large without hitting S3.
+        let mut big_part = Vec::with_capacity(MAX_BLOG_IMAGE_UPLOAD_BYTES + 1024);
+        big_part.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"huge.png\"\r\nContent-Type: image/png\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        big_part.resize(big_part.len() + MAX_BLOG_IMAGE_UPLOAD_BYTES + 1, b'A');
+        big_part.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let big_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/upload/images")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(big_part))
+            .expect("build oversized req");
+        let big_res = app.call(big_req).await;
+        assert_eq!(big_res.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

@@ -296,6 +296,7 @@ mod tests {
             images_dir: PathBuf::from("src/images"),
             rauthy: None,
             livekit: None,
+            s3: None,
         };
         let db = create_lazy_pool(&cfg.database_url).ok()?;
         let http_client = build_oidc_http_client().ok()?;
@@ -308,6 +309,7 @@ mod tests {
             start_time: Instant::now(),
             images_dir: PathBuf::from("src/images"),
             realtime: RealtimeHub::new(),
+            s3: None,
         })
     }
 

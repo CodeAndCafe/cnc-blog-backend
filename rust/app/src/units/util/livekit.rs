@@ -290,7 +290,10 @@ mod tests {
         assert!(Uuid::parse_str(&decoded.claims.jti).is_ok());
         assert_eq!(decoded.claims.name, "Hiếu Lương Minh");
         assert_eq!(decoded.claims.nbf, now.saturating_sub(5));
-        assert_eq!(decoded.claims.exp, now.saturating_add(LIVEKIT_TOKEN_TTL_SECS));
+        assert_eq!(
+            decoded.claims.exp,
+            now.saturating_add(LIVEKIT_TOKEN_TTL_SECS)
+        );
         assert_eq!(
             decoded.claims.video,
             LiveKitVideoGrant {
@@ -348,8 +351,13 @@ mod tests {
         }
 
         // 4. Wrong signing secret -> 401.
-        let bad_sig_jwt =
-            sign_test_webhook_jwt("completely-wrong-secret", &cfg.api_key, body, valid_exp, None);
+        let bad_sig_jwt = sign_test_webhook_jwt(
+            "completely-wrong-secret",
+            &cfg.api_key,
+            body,
+            valid_exp,
+            None,
+        );
         let bad_sig = verify_webhook_request(&cfg, Some(&bad_sig_jwt), body);
         assert!(bad_sig.is_err());
         if let Err(err) = bad_sig {

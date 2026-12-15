@@ -6,7 +6,7 @@ use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use super::models::call::ChatCallViewJson;
-use super::models::chat::{ChatConversationViewJson, ChatMessageViewJson};
+use super::models::chat::{ChatConversationViewJson, ChatMessageViewJson, ChatReactionSummaryJson};
 use super::models::comment::CommentViewJson;
 use super::models::notification::NotificationViewJson;
 
@@ -70,6 +70,16 @@ pub struct ChatStreamEvent {
     pub last_read_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call: Option<ChatCallViewJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor_user_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reacted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reactions: Option<Vec<ChatReactionSummaryJson>>,
 }
 
 /// Shared fan-out pub/sub hub injected into `AppState`.
@@ -217,6 +227,11 @@ mod tests {
             reader_user_id: Some(actor_id),
             last_read_at: Some("2026-12-04T08:00:00.000Z".to_string()),
             call: None,
+            message_id: None,
+            actor_user_id: None,
+            emoji: None,
+            reacted: None,
+            reactions: None,
         });
 
         let received_chat = chat_rx.try_recv().ok();
@@ -261,6 +276,11 @@ mod tests {
                 reader_user_id: None,
                 last_read_at: None,
                 call: None,
+                message_id: None,
+                actor_user_id: None,
+                emoji: None,
+                reacted: None,
+                reactions: None,
             });
         }
         assert!(matches!(
@@ -323,6 +343,11 @@ mod tests {
             reader_user_id: None,
             last_read_at: None,
             call: Some(call_view),
+            message_id: None,
+            actor_user_id: None,
+            emoji: None,
+            reacted: None,
+            reactions: None,
         });
 
         let ev = chat_rx.try_recv().expect("received call_started event");

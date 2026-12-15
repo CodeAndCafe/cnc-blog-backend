@@ -548,7 +548,10 @@ impl PostDoc {
     /// Count active (non-deleted) posts via the partial index.
     async fn count_active_client(client: &impl GenericClient) -> Result<usize, AppError> {
         let row = client
-            .query_one("SELECT COUNT(*)::BIGINT FROM posts WHERE deleted = FALSE", &[])
+            .query_one(
+                "SELECT COUNT(*)::BIGINT FROM posts WHERE deleted = FALSE",
+                &[],
+            )
             .await?;
         let count: i64 = row.try_get(0).unwrap_or(0);
         Ok(usize::try_from(count).unwrap_or(0))
@@ -684,7 +687,8 @@ impl PostDoc {
             return Ok(None);
         }
         let client = pool.get().await?;
-        let row = query_active_post_row_by_id_or_slug(&client, POST_SELECT_COLUMNS, trimmed).await?;
+        let row =
+            query_active_post_row_by_id_or_slug(&client, POST_SELECT_COLUMNS, trimmed).await?;
         Ok(row.as_ref().map(Self::from_row))
     }
 
