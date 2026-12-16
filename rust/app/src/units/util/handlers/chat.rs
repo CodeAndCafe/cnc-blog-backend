@@ -1,7 +1,7 @@
 //! Real-time Facebook-style 1-on-1 direct messaging, group chat, post forwarding,
 //! DM-author, unread counters, and live SSE chat stream (`/api/chat/*`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Component, Path as StdPath, PathBuf};
 use std::time::Duration;
@@ -15,7 +15,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use deadpool_postgres::GenericClient;
+use deadpool_postgres::{GenericClient, Object};
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -29,17 +29,17 @@ use super::super::error::{
 use super::super::middleware::auth::{AuthUser, JwtUser, extract_bearer_token, verify_jwt};
 use super::super::models::chat::{
     ChatAttachmentDoc, ChatAttachmentInsert, ChatAttachmentViewJson, ChatConversationDoc,
-    ChatConversationViewJson, ChatMessageDoc, ChatMessageViewJson, ChatReactionSummaryJson,
-    ChatUserDirectoryJson, MAX_GROUP_MEMBERS, SharedPostInsert, classify_attachment_kind,
-    list_reactions_for_messages_client, make_attachment_message_preview, make_message_preview,
-    make_message_preview_with_sticker, personalize_reaction_summaries,
+    ChatConversationViewJson, ChatMessageDoc, ChatMessageViewJson, ChatParticipantJson,
+    ChatReactionSummaryJson, ChatUserDirectoryJson, MAX_GROUP_MEMBERS, SharedPostInsert,
+    classify_attachment_kind, list_reactions_for_messages_client, make_attachment_message_preview,
+    make_message_preview, make_message_preview_with_sticker, personalize_reaction_summaries,
     sanitize_attachment_filename, sanitize_group_title, sanitize_message_content,
     toggle_message_reaction_client, validate_reaction_emoji,
 };
 use super::super::models::post::PostDoc;
 use super::super::models::user::{UserDoc, sanitize_image_url};
 use super::super::models::{format_js_iso, generate_uuid, parse_uuid_id};
-use super::super::realtime::{ChatStreamEvent, SSE_RESYNC_DATA, SSE_RESYNC_EVENT};
+use super::super::realtime::{ChatStreamEvent, RealtimeHub, SSE_RESYNC_DATA, SSE_RESYNC_EVENT};
 use super::super::s3::S3GetError;
 use super::super::state::AppState;
 use super::super::stickers::{StickerSpec, build_sticker_catalog_response, find_sticker};
@@ -457,38 +457,29 @@ async fn load_conversation_view_for_viewer(
     load_conversation_view_for_viewer_client(&client, conv, viewer_user_id).await
 }
 
-/// Broadcast a viewer-tailored SSE event (`kind`) to every member of `conv` and return the
-/// caller's tailored `ChatConversationViewJson`, reusing an already checked-out DB client.
-pub(crate) async fn broadcast_and_load_conversation_with_client(
-    state: &AppState,
-    client: &impl GenericClient,
+/// Publish a viewer-tailored SSE event (`kind`) for every member of `conv` and return the
+/// caller's tailored `ChatConversationViewJson`.
+fn publish_conversation_events(
+    realtime: &RealtimeHub,
     conv: &ChatConversationDoc,
+    members: &[ChatParticipantJson],
+    unread_map: &HashMap<Uuid, (u64, u64)>,
     caller_id: Uuid,
     kind: &'static str,
     message: Option<ChatMessageViewJson>,
-) -> Result<ChatConversationViewJson, AppError> {
+) -> ChatConversationViewJson {
     let conv_id = conv.id;
-    let members_map =
-        ChatConversationDoc::list_members_for_conversations_client(client, &[conv_id]).await?;
-    let members = members_map.get(&conv_id).map_or(&[][..], Vec::as_slice);
-    let unread_per_member =
-        ChatConversationDoc::count_unread_per_member_client(client, conv_id).await?;
-    let member_ids: Vec<Uuid> = members.iter().map(|m| m.id).collect();
-    let total_unread_map =
-        ChatConversationDoc::count_total_unread_for_users_client(client, &member_ids).await?;
-
     let mut caller_view: Option<ChatConversationViewJson> = None;
 
     for member in members {
-        let conv_unread = unread_per_member.get(&member.id).copied().unwrap_or(0);
-        let total_unread = total_unread_map.get(&member.id).copied().unwrap_or(0);
+        let (conv_unread, total_unread) = unread_map.get(&member.id).copied().unwrap_or((0, 0));
         let view = conv.to_view_json(member.id, members, conv_unread);
 
         if member.id == caller_id {
             caller_view = Some(view.clone());
         }
 
-        state.realtime.publish_chat(ChatStreamEvent {
+        realtime.publish_chat(ChatStreamEvent {
             recipient_user_id: member.id,
             kind,
             total_unread,
@@ -506,10 +497,92 @@ pub(crate) async fn broadcast_and_load_conversation_with_client(
         });
     }
 
-    Ok(caller_view.unwrap_or_else(|| {
-        let conv_unread = unread_per_member.get(&caller_id).copied().unwrap_or(0);
+    caller_view.unwrap_or_else(|| {
+        let (conv_unread, _) = unread_map.get(&caller_id).copied().unwrap_or((0, 0));
         conv.to_view_json(caller_id, members, conv_unread)
-    }))
+    })
+}
+
+/// Broadcast a viewer-tailored SSE event (`kind`) to every member of `conv` and return the
+/// caller's tailored `ChatConversationViewJson`, reusing an already checked-out DB client.
+pub(crate) async fn broadcast_and_load_conversation_with_client(
+    state: &AppState,
+    client: &impl GenericClient,
+    conv: &ChatConversationDoc,
+    caller_id: Uuid,
+    kind: &'static str,
+    message: Option<ChatMessageViewJson>,
+) -> Result<ChatConversationViewJson, AppError> {
+    let conv_id = conv.id;
+    let members_map =
+        ChatConversationDoc::list_members_for_conversations_client(client, &[conv_id]).await?;
+    let members = members_map.get(&conv_id).map_or(&[][..], Vec::as_slice);
+    let member_ids: Vec<Uuid> = members.iter().map(|m| m.id).collect();
+    let unread_map = ChatConversationDoc::count_conv_and_total_unread_for_users_client(
+        client,
+        conv_id,
+        &member_ids,
+    )
+    .await?;
+
+    Ok(publish_conversation_events(
+        &state.realtime,
+        conv,
+        members,
+        &unread_map,
+        caller_id,
+        kind,
+        message,
+    ))
+}
+
+/// Offload post-commit `message_created` unread aggregation and SSE fanout for all conversation
+/// members (sender + remote participants) onto a background task so `send_message` returns
+/// `201 Created` immediately after the write CTE commits.
+fn spawn_message_created_broadcast(
+    state: AppState,
+    client: Object,
+    conv: ChatConversationDoc,
+    members: Vec<ChatParticipantJson>,
+    caller_id: Uuid,
+    message: ChatMessageViewJson,
+) {
+    if !state.realtime.has_chat_subscribers() {
+        return;
+    }
+
+    tokio::spawn(async move {
+        let conv_id = conv.id;
+        let msg_id = message.id;
+        let member_ids: Vec<Uuid> = members.iter().map(|m| m.id).collect();
+        match ChatConversationDoc::count_conv_and_total_unread_for_users_client(
+            &client,
+            conv_id,
+            &member_ids,
+        )
+        .await
+        {
+            Ok(unread_map) => {
+                let _ = publish_conversation_events(
+                    &state.realtime,
+                    &conv,
+                    &members,
+                    &unread_map,
+                    caller_id,
+                    "message_created",
+                    Some(message),
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    conversation_id = %conv_id,
+                    message_id = %msg_id,
+                    error = ?err,
+                    "Background post-commit chat SSE broadcast failed"
+                );
+            }
+        }
+    });
 }
 
 /// Reload `conv_id`, broadcast a viewer-tailored SSE event (`kind`) to every member,
@@ -933,10 +1006,22 @@ async fn send_message(
         ));
     }
 
-    // Reuse a single checked-out connection across membership verification, lookup,
-    // transactional insert, and post-commit reload/broadcast.
-    let mut client = state.db.get().await?;
-    let _conv = require_conversation_member_client(&client, conv_id, auth_user.id).await?;
+    if content.is_empty() && shared_post_ref.is_none() && sticker.is_none() {
+        return Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            "Message content, sharedPostRef, or sticker is required".to_string(),
+        ));
+    }
+
+    // Reuse a single checked-out connection for the 2 critical-path DB roundtrips:
+    // 1) Verify conversation existence, membership, sender profile, and full participant list.
+    // 2) Atomically insert message, update conversation metadata, and bump sender `last_read_at`.
+    // Sender's unread count for this conversation is strictly 0 after commit; per-recipient
+    // unread queries and SSE `message_created` fanout run asynchronously off the HTTP critical path.
+    let client = state.db.get().await?;
+    let (members, sender) =
+        ChatConversationDoc::load_members_and_verify_sender_client(&client, conv_id, auth_user.id)
+            .await?;
 
     let shared_post = if let Some(post_ref) = shared_post_ref {
         let Some(post) =
@@ -951,15 +1036,6 @@ async fn send_message(
     } else {
         None
     };
-
-    if content.is_empty() && shared_post.is_none() && sticker.is_none() {
-        return Err(AppError::StatusMessage(
-            StatusCode::BAD_REQUEST,
-            "Message content, sharedPostRef, or sticker is required".to_string(),
-        ));
-    }
-
-    let sender = resolve_chat_user_client(&client, auth_user.id).await?;
 
     if sticker.is_some()
         && let Err(retry_after_ms) = state
@@ -976,7 +1052,7 @@ async fn send_message(
     );
 
     let (msg_doc, updated_conv) = ChatMessageDoc::insert_and_touch_conversation_client(
-        &mut client,
+        &client,
         conv_id,
         &sender,
         &content,
@@ -988,28 +1064,16 @@ async fn send_message(
 
     let sticker_base_url = state.config.sticker_base_url();
     let msg_view = msg_doc.to_view_json_with_sticker_base(&sticker_base_url);
-    // Once `tx.commit()` has succeeded, never return HTTP 500 for transient post-commit broadcast failures.
-    let conversation = match broadcast_and_load_conversation_with_client(
-        &state,
-        &client,
-        &updated_conv,
+    let conversation = updated_conv.to_view_json(auth_user.id, &members, 0);
+
+    spawn_message_created_broadcast(
+        state,
+        client,
+        updated_conv,
+        members,
         auth_user.id,
-        "message_created",
-        Some(msg_view.clone()),
-    )
-    .await
-    {
-        Ok(view) => view,
-        Err(err) => {
-            tracing::warn!(
-                conversation_id = %conv_id,
-                message_id = %msg_view.id,
-                error = ?err,
-                "Post-commit chat broadcast/reload failed; returning committed message"
-            );
-            updated_conv.to_view_json(auth_user.id, &[], 0)
-        }
-    };
+        msg_view.clone(),
+    );
 
     Ok(express_json(
         StatusCode::CREATED,
@@ -1121,11 +1185,11 @@ async fn forward_post(
     let mut conversations = Vec::with_capacity(target_conv_ids.len());
     let mut messages = Vec::with_capacity(target_conv_ids.len());
 
-    let mut client = state.db.get().await?;
+    let client = state.db.get().await?;
     let sticker_base_url = state.config.sticker_base_url();
     for conv_id in target_conv_ids {
         let (msg_doc, updated_conv) = ChatMessageDoc::insert_and_touch_conversation_client(
-            &mut client,
+            &client,
             conv_id,
             &sender,
             &content,
@@ -3130,6 +3194,8 @@ mod tests {
         let conv_id = Uuid::from_u128(0x550e_8400_e29b_41d4_a716_4466_5544_00aa);
 
         for invalid_body in [
+            r#"{}"#,
+            r#"{"content":"   "}"#,
             r#"{"stickerPackId":"capybara","stickerId":"does-not-exist"}"#,
             r#"{"stickerPackId":"fake","stickerId":"hi"}"#,
             r#"{"stickerPackId":"capybara"}"#,
@@ -3177,7 +3243,7 @@ mod tests {
         let msg = json["message"].as_str().unwrap_or("");
         assert!(!msg.contains('—') && !msg.contains('–'));
 
-        let res_sub_sec = sticker_rate_limited_response(450);
+        let res_sub_sec = sticker_rate_limited_response(400);
         assert_eq!(
             res_sub_sec
                 .headers()
@@ -3185,6 +3251,129 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("1")
         );
+        let sub_bytes = to_bytes(res_sub_sec.into_body(), 1024)
+            .await
+            .expect("read 400ms 429 body");
+        let sub_json: serde_json::Value =
+            serde_json::from_slice(&sub_bytes).expect("parse 400ms 429 json");
+        assert_eq!(sub_json["retryAfterMs"], 400);
+    }
+
+    #[test]
+    fn publish_conversation_events_broadcasts_tailored_message_created_to_all_members() {
+        let hub = RealtimeHub::new();
+        let mut rx = hub.subscribe_chat();
+        let conv_id = Uuid::from_u128(0x10);
+        let msg_id = Uuid::from_u128(0x20);
+        let sender_id = Uuid::from_u128(0x30);
+        let peer_id = Uuid::from_u128(0x40);
+        let dt = chrono::DateTime::from_timestamp_millis(1_764_694_766_000)
+            .unwrap_or(chrono::DateTime::UNIX_EPOCH);
+
+        let members = vec![
+            ChatParticipantJson {
+                id: sender_id,
+                username: "hieulm".to_string(),
+                full_name: "Hiếu Lương Minh".to_string(),
+                avatar_url: String::new(),
+                role: "member".to_string(),
+            },
+            ChatParticipantJson {
+                id: peer_id,
+                username: "minhnguyen".to_string(),
+                full_name: "Minh Nguyễn".to_string(),
+                avatar_url: String::new(),
+                role: "member".to_string(),
+            },
+        ];
+        let conv = ChatConversationDoc {
+            id: conv_id,
+            kind: "direct".to_string(),
+            title: String::new(),
+            last_message_preview: "Nhãn dán: Quẩy lên".to_string(),
+            last_message_sender_id: Some(sender_id),
+            last_message_at: dt,
+            created_at: dt,
+            updated_at: dt,
+        };
+        let msg_doc = ChatMessageDoc {
+            id: msg_id,
+            conversation_id: conv_id,
+            sender_id,
+            sender_username: "hieulm".to_string(),
+            sender_full_name: "Hiếu Lương Minh".to_string(),
+            sender_avatar_url: String::new(),
+            content: String::new(),
+            shared_post_id: None,
+            shared_post_slug: None,
+            shared_post_title: None,
+            shared_post_description: None,
+            shared_post_image: None,
+            shared_post_categories: Vec::new(),
+            shared_post_author_username: None,
+            shared_post_author_full_name: None,
+            sticker_pack_id: Some("capybara".to_string()),
+            sticker_id: Some("party".to_string()),
+            created_at: dt,
+        };
+        let msg_view =
+            msg_doc.to_view_json_with_sticker_base("https://s3.codeandcafe.com/cnc-blog");
+
+        let mut unread_map = HashMap::new();
+        unread_map.insert(sender_id, (0, 2));
+        unread_map.insert(peer_id, (1, 5));
+
+        let caller_view = publish_conversation_events(
+            &hub,
+            &conv,
+            &members,
+            &unread_map,
+            sender_id,
+            "message_created",
+            Some(msg_view.clone()),
+        );
+        assert_eq!(caller_view.unread_count, 0);
+        assert_eq!(caller_view.title, "Minh Nguyễn");
+        assert_eq!(caller_view.member_count, 2);
+        assert_eq!(caller_view.peer_user.as_ref().map(|u| u.id), Some(peer_id));
+        assert_eq!(caller_view.last_message_preview, "Nhãn dán: Quẩy lên");
+
+        let ev_sender = rx.try_recv().expect("sender SSE event");
+        assert_eq!(ev_sender.recipient_user_id, sender_id);
+        assert_eq!(ev_sender.kind, "message_created");
+        assert_eq!(ev_sender.total_unread, 2);
+        assert_eq!(
+            ev_sender.conversation.as_ref().map(|c| c.unread_count),
+            Some(0)
+        );
+        assert_eq!(
+            ev_sender
+                .conversation
+                .as_ref()
+                .and_then(|c| c.peer_user.as_ref())
+                .map(|u| u.id),
+            Some(peer_id)
+        );
+        assert_eq!(ev_sender.message.as_ref().map(|m| m.id), Some(msg_id));
+
+        let ev_peer = rx.try_recv().expect("peer SSE event");
+        assert_eq!(ev_peer.recipient_user_id, peer_id);
+        assert_eq!(ev_peer.kind, "message_created");
+        assert_eq!(ev_peer.total_unread, 5);
+        assert_eq!(
+            ev_peer.conversation.as_ref().map(|c| c.unread_count),
+            Some(1)
+        );
+        assert_eq!(
+            ev_peer
+                .conversation
+                .as_ref()
+                .and_then(|c| c.peer_user.as_ref())
+                .map(|u| u.id),
+            Some(sender_id)
+        );
+        assert_eq!(ev_peer.message.as_ref().map(|m| m.id), Some(msg_id));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

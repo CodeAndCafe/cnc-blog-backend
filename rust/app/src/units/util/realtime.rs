@@ -157,6 +157,11 @@ impl RealtimeHub {
     pub fn subscribe_chat(&self) -> broadcast::Receiver<ChatStreamEvent> {
         self.chat_tx.subscribe()
     }
+
+    /// Return `true` if at least one live chat SSE stream is subscribed.
+    pub fn has_chat_subscribers(&self) -> bool {
+        self.chat_tx.receiver_count() > 0
+    }
 }
 
 #[cfg(test)]
@@ -215,7 +220,9 @@ mod tests {
             assert!(val.get("recipientUserId").is_none());
         }
 
+        assert!(!hub.has_chat_subscribers());
         let mut chat_rx = hub.subscribe_chat();
+        assert!(hub.has_chat_subscribers());
         let conv_id = Uuid::new_v4();
         hub.publish_chat(ChatStreamEvent {
             recipient_user_id: recipient_id,

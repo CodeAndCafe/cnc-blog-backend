@@ -24,13 +24,13 @@ pub const STICKER_IMAGE_WIDTH: u32 = 512;
 pub const STICKER_IMAGE_HEIGHT: u32 = 512;
 
 /// Minimum interval between two consecutive stickers sent by the same user in the same conversation.
-pub const STICKER_COOLDOWN: Duration = Duration::from_millis(1_500);
+pub const STICKER_COOLDOWN: Duration = Duration::from_millis(400);
 
 /// Sliding window for burst rate limiting per `(user_id, conversation_id)`.
-pub const STICKER_BURST_WINDOW: Duration = Duration::from_secs(15);
+pub const STICKER_BURST_WINDOW: Duration = Duration::from_secs(10);
 
 /// Maximum stickers permitted within `STICKER_BURST_WINDOW`.
-pub const STICKER_BURST_MAX: usize = 4;
+pub const STICKER_BURST_MAX: usize = 8;
 
 /// Threshold above which stale keys are lazily swept from the in-memory rate-limiter map.
 const RATE_LIMITER_SWEEP_THRESHOLD: usize = 512;
@@ -348,8 +348,8 @@ type StickerRateLimitBuckets = HashMap<(String, String), VecDeque<Instant>>;
 /// Thread-safe, in-memory per-`(user_id, conversation_id)` sticker anti-spam rate limiter.
 ///
 /// Enforces:
-/// - Minimum interval between consecutive stickers: **1500 ms**
-/// - Sliding burst limit: max **4 stickers per 15 seconds**
+/// - Minimum interval between consecutive stickers: **400 ms**
+/// - Sliding burst limit: max **8 stickers per 10 seconds**
 ///
 /// Expired entries are pruned lazily on each check.
 #[derive(Debug, Clone, Default)]
@@ -411,7 +411,7 @@ impl StickerRateLimiter {
 
             let mut retry_wait: Option<Duration> = None;
 
-            // 1. Minimum interval (1500 ms) since last sticker.
+            // 1. Minimum interval (400 ms) since last sticker.
             if let Some(&last) = queue.back() {
                 let elapsed = now.saturating_duration_since(last);
                 if elapsed < STICKER_COOLDOWN {
@@ -420,7 +420,7 @@ impl StickerRateLimiter {
                 }
             }
 
-            // 2. Sliding burst cap (max 4 stickers per 15 seconds).
+            // 2. Sliding burst cap (max 8 stickers per 10 seconds).
             if queue.len() >= STICKER_BURST_MAX
                 && let Some(&oldest) = queue.front()
             {
@@ -550,81 +550,81 @@ mod tests {
     }
 
     #[test]
-    fn rate_limiter_enforces_1500ms_cooldown_and_4_per_15s_burst_with_exact_retry_after_ms() {
+    fn rate_limiter_enforces_400ms_cooldown_and_8_per_10s_burst_with_exact_retry_after_ms() {
         let limiter = StickerRateLimiter::new();
         let t0 = Instant::now();
 
         // 1st sticker at t = 0 ms -> allowed.
         assert_eq!(limiter.check_and_record_at("u1", "c1", t0), Ok(()));
 
-        // Attempt at t = 400 ms -> blocked by 1500 ms cooldown (retryAfterMs = 1100).
+        // Attempt at t = 100 ms -> blocked by 400 ms cooldown (retryAfterMs = 300).
         assert_eq!(
-            limiter.check_and_record_at("u1", "c1", t0 + Duration::from_millis(400)),
-            Err(1_100)
+            limiter.check_and_record_at("u1", "c1", t0 + Duration::from_millis(100)),
+            Err(300)
         );
 
-        // Attempt at t = 1499 ms -> still blocked (retryAfterMs = 1).
+        // Attempt at t = 399 ms -> still blocked (retryAfterMs = 1).
         assert_eq!(
-            limiter.check_and_record_at("u1", "c1", t0 + Duration::from_millis(1_499)),
+            limiter.check_and_record_at("u1", "c1", t0 + Duration::from_millis(399)),
             Err(1)
         );
 
-        // Attempt at t = 1500 ms -> allowed (2nd sticker).
-        assert_eq!(
-            limiter.check_and_record_at("u1", "c1", t0 + Duration::from_millis(1_500)),
-            Ok(())
-        );
+        // 2nd through 8th stickers spaced 400 ms apart (t = 400, 800, ..., 2800 ms) -> all allowed.
+        for idx in 1..STICKER_BURST_MAX {
+            let ts = t0 + Duration::from_millis(400 * idx as u64);
+            assert_eq!(
+                limiter.check_and_record_at("u1", "c1", ts),
+                Ok(()),
+                "expected sticker #{} at {} ms to be allowed",
+                idx + 1,
+                400 * idx
+            );
+        }
 
-        // 3rd sticker at t = 3000 ms -> allowed.
+        // 9th attempt at t = 3000 ms violates BOTH cooldown (200 ms) and burst (7000 ms).
+        // Must return the larger wait (7000 ms) so the client does not retry too early!
         assert_eq!(
             limiter.check_and_record_at("u1", "c1", t0 + Duration::from_millis(3_000)),
-            Ok(())
+            Err(7_000)
         );
 
-        // 4th sticker at t = 4500 ms -> allowed.
+        // 9th attempt at t = 3500 ms passes 400 ms cooldown, still blocked by 8 / 10s burst (10000 - 3500 = 6500 ms).
         assert_eq!(
-            limiter.check_and_record_at("u1", "c1", t0 + Duration::from_millis(4_500)),
-            Ok(())
-        );
-
-        // 5th attempt at t = 5000 ms violates BOTH cooldown (1000 ms) and burst (10000 ms).
-        // Must return the larger wait (10000 ms) so the client does not retry too early!
-        assert_eq!(
-            limiter.check_and_record_at("u1", "c1", t0 + Duration::from_millis(5_000)),
-            Err(10_000)
-        );
-
-        // 5th attempt at t = 6500 ms passes cooldown, still blocked by 4 / 15s burst (15000 - 6500 = 8500 ms).
-        assert_eq!(
-            limiter.check_and_record_at("u1", "c1", t0 + Duration::from_millis(6_500)),
-            Err(8_500)
+            limiter.check_and_record_at("u1", "c1", t0 + Duration::from_millis(3_500)),
+            Err(6_500)
         );
 
         // Different conversation for same user and different user in same conversation stay independent.
         assert_eq!(
-            limiter.check_and_record_at("u1", "c2", t0 + Duration::from_millis(6_500)),
+            limiter.check_and_record_at("u1", "c2", t0 + Duration::from_millis(3_500)),
             Ok(())
         );
         assert_eq!(
-            limiter.check_and_record_at("u2", "c1", t0 + Duration::from_millis(6_500)),
+            limiter.check_and_record_at("u2", "c1", t0 + Duration::from_millis(3_500)),
             Ok(())
         );
 
-        // At t = 14999 ms still blocked by 1 ms.
+        // At t = 9999 ms still blocked by 1 ms.
         assert_eq!(
-            limiter.check_and_record_at("u1", "c1", t0 + Duration::from_millis(14_999)),
+            limiter.check_and_record_at("u1", "c1", t0 + Duration::from_millis(9_999)),
             Err(1)
         );
 
-        // At t = 15000 ms the 1st sticker (t = 0) expires -> 5th sticker allowed!
+        // At t = 10000 ms the 1st sticker (t = 0) expires -> 9th sticker allowed!
         assert_eq!(
-            limiter.check_and_record_at("u1", "c1", t0 + Duration::from_millis(15_000)),
+            limiter.check_and_record_at("u1", "c1", t0 + Duration::from_millis(10_000)),
             Ok(())
         );
 
-        // Next attempt at t = 16500 ms -> 2nd sticker (t = 1500) also expired -> allowed!
+        // At t = 10399 ms both 400 ms cooldown and 2nd sticker (t = 400 ms) expiry have 1 ms left.
         assert_eq!(
-            limiter.check_and_record_at("u1", "c1", t0 + Duration::from_millis(16_500)),
+            limiter.check_and_record_at("u1", "c1", t0 + Duration::from_millis(10_399)),
+            Err(1)
+        );
+
+        // Next attempt at t = 10400 ms -> 2nd sticker (t = 400) expired and 400 ms cooldown passed -> allowed!
+        assert_eq!(
+            limiter.check_and_record_at("u1", "c1", t0 + Duration::from_millis(10_400)),
             Ok(())
         );
     }

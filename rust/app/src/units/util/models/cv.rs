@@ -31,6 +31,7 @@ pub const RESERVED_USERNAMES: &[&str] = &[
     "create-account",
     "forgot-password",
     "about",
+    "app",
     "new-post",
     "edit-post",
     "posts",

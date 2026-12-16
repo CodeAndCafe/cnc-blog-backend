@@ -512,6 +512,26 @@ impl ChatConversationDoc {
         }
     }
 
+    /// Decode a prefixed PostgreSQL `chat_conversations` row (`conv_*`) from a joined CTE without panicking.
+    fn from_prefixed_row(row: &Row) -> Self {
+        Self {
+            id: row.try_get("conv_id").unwrap_or_else(|_| Uuid::nil()),
+            kind: row.try_get("conv_kind").unwrap_or_default(),
+            title: row.try_get("conv_title").unwrap_or_default(),
+            last_message_preview: row.try_get("conv_last_message_preview").unwrap_or_default(),
+            last_message_sender_id: row.try_get("conv_last_message_sender_id").ok().flatten(),
+            last_message_at: row
+                .try_get("conv_last_message_at")
+                .unwrap_or(DateTime::UNIX_EPOCH),
+            created_at: row
+                .try_get("conv_created_at")
+                .unwrap_or(DateTime::UNIX_EPOCH),
+            updated_at: row
+                .try_get("conv_updated_at")
+                .unwrap_or(DateTime::UNIX_EPOCH),
+        }
+    }
+
     /// Build a viewer-tailored JSON DTO (`peerUser` and `title` resolved for `'direct'` threads).
     pub fn to_view_json(
         &self,
@@ -660,6 +680,118 @@ impl ChatConversationDoc {
         Ok(grouped)
     }
 
+    /// Verify that `conversation_id` exists (`404`) and `caller_id` is a member (`403`) with a
+    /// valid user profile (`401`), while returning the full ordered participant list and sender DTO
+    /// in a single roundtrip.
+    pub async fn load_members_and_verify_sender_client(
+        client: &impl GenericClient,
+        conversation_id: Uuid,
+        caller_id: Uuid,
+    ) -> Result<(Vec<ChatParticipantJson>, ChatUserDirectoryJson), AppError> {
+        let rows = client
+            .query(
+                "SELECT c.id AS conv_id, \
+                        cm.user_id, \
+                        cm.role, \
+                        u.id AS resolved_user_id, \
+                        u.username, \
+                        u.full_name, \
+                        u.avatar_image_url \
+                 FROM chat_conversations c \
+                 LEFT JOIN chat_members cm ON cm.conversation_id = c.id \
+                 LEFT JOIN users u ON u.id = cm.user_id \
+                 WHERE c.id = $1 \
+                 ORDER BY (cm.role = 'admin') DESC NULLS LAST, cm.joined_at ASC, cm.user_id ASC",
+                &[&conversation_id],
+            )
+            .await?;
+
+        if rows.is_empty() {
+            return Err(AppError::StatusMessage(
+                StatusCode::NOT_FOUND,
+                "Conversation not found".to_string(),
+            ));
+        }
+
+        let mut members = Vec::with_capacity(rows.len());
+        let mut caller_is_member = false;
+        let mut sender: Option<ChatUserDirectoryJson> = None;
+
+        for row in rows {
+            let Some(user_id) = row.try_get::<_, Option<Uuid>>("user_id").ok().flatten() else {
+                continue;
+            };
+            if user_id == caller_id {
+                caller_is_member = true;
+            }
+            if row
+                .try_get::<_, Option<Uuid>>("resolved_user_id")
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                continue;
+            }
+            let role = row
+                .try_get::<_, Option<String>>("role")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "member".to_string());
+            let username = row
+                .try_get::<_, Option<String>>("username")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let raw_full_name = row
+                .try_get::<_, Option<String>>("full_name")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let full_name = if raw_full_name.trim().is_empty() {
+                username.clone()
+            } else {
+                raw_full_name
+            };
+            let raw_avatar = row
+                .try_get::<_, Option<String>>("avatar_image_url")
+                .ok()
+                .flatten();
+            let avatar_url = sanitize_image_url(raw_avatar.as_deref().unwrap_or(""));
+
+            if user_id == caller_id {
+                sender = Some(ChatUserDirectoryJson {
+                    id: user_id,
+                    username: username.clone(),
+                    full_name: full_name.clone(),
+                    avatar_url: avatar_url.clone(),
+                });
+            }
+            members.push(ChatParticipantJson {
+                id: user_id,
+                username,
+                full_name,
+                avatar_url,
+                role,
+            });
+        }
+
+        if !caller_is_member {
+            return Err(AppError::StatusMessage(
+                StatusCode::FORBIDDEN,
+                "You are not a member of this conversation".to_string(),
+            ));
+        }
+
+        let Some(sender) = sender else {
+            return Err(AppError::StatusMessage(
+                StatusCode::UNAUTHORIZED,
+                "User account not found".to_string(),
+            ));
+        };
+
+        Ok((members, sender))
+    }
+
     /// Batch-fetch all members (joined with `users`) for a slice of conversation IDs.
     pub async fn list_members_for_conversations(
         pool: &PgPool,
@@ -790,6 +922,47 @@ impl ChatConversationDoc {
         }
         let client = pool.get().await?;
         Self::count_total_unread_for_users_client(&client, user_ids).await
+    }
+
+    /// Batch-compute `(conversation_unread, total_unread)` for each user in `user_ids` in a single
+    /// roundtrip (replacing separate per-conversation and cross-conversation unread queries).
+    pub async fn count_conv_and_total_unread_for_users_client(
+        client: &impl GenericClient,
+        conversation_id: Uuid,
+        user_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, (u64, u64)>, AppError> {
+        if user_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = client
+            .query(
+                "SELECT m.user_id, \
+                        COUNT(msg.id) FILTER (WHERE m.conversation_id = $1)::BIGINT AS conv_unread, \
+                        COUNT(msg.id)::BIGINT AS total_unread \
+                 FROM chat_members m \
+                 JOIN chat_messages msg \
+                   ON msg.conversation_id = m.conversation_id \
+                  AND msg.created_at > m.last_read_at \
+                  AND msg.sender_id <> m.user_id \
+                 WHERE m.user_id = ANY($2) \
+                 GROUP BY m.user_id",
+                &[&conversation_id, &user_ids],
+            )
+            .await?;
+        let mut counts = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let uid: Uuid = row.try_get("user_id").unwrap_or_else(|_| Uuid::nil());
+            let conv_cnt: i64 = row.try_get("conv_unread").unwrap_or(0);
+            let total_cnt: i64 = row.try_get("total_unread").unwrap_or(0);
+            counts.insert(
+                uid,
+                (
+                    u64::try_from(conv_cnt).unwrap_or(0),
+                    u64::try_from(total_cnt).unwrap_or(0),
+                ),
+            );
+        }
+        Ok(counts)
     }
 
     /// Compute unread message count within `conversation_id` for each member using an existing client.
@@ -1152,9 +1325,9 @@ impl ChatMessageDoc {
     }
 
     /// Insert a new chat message, lock and update `chat_conversations.last_message_*`, and bump
-    /// sender's `last_read_at` atomically inside a single transaction on an existing checked-out client.
+    /// sender's `last_read_at` atomically inside a single writable CTE statement (1 DB roundtrip).
     pub async fn insert_and_touch_conversation_client(
-        client: &mut Object,
+        client: &impl GenericClient,
         conversation_id: Uuid,
         sender: &ChatUserDirectoryJson,
         content: &str,
@@ -1176,46 +1349,76 @@ impl ChatMessageDoc {
         let sticker_pack_id = sticker.map(|s| s.pack_id);
         let sticker_id = sticker.map(|s| s.id);
 
-        let tx = client.transaction().await?;
-
-        // Lock the conversation row so concurrent sends serialize `MAX(created_at)` and `last_message_*`.
-        let locked = tx
-            .query_opt(
-                "SELECT id FROM chat_conversations WHERE id = $1 FOR UPDATE",
-                &[&conversation_id],
-            )
-            .await?;
-        if locked.is_none() {
-            return Err(AppError::StatusMessage(
-                StatusCode::NOT_FOUND,
-                "Conversation not found".to_string(),
-            ));
-        }
-
         let sql = format!(
-            "INSERT INTO chat_messages ( \
-                id, conversation_id, sender_id, sender_username, sender_full_name, sender_avatar_url, \
-                content, shared_post_id, shared_post_slug, shared_post_title, shared_post_description, \
-                shared_post_image, shared_post_categories, shared_post_author_username, \
-                shared_post_author_full_name, sticker_pack_id, sticker_id, created_at \
-             ) VALUES ( \
-                $1, $2, $3, $4, $5, $6, \
-                $7, $8, $9, $10, $11, \
-                $12, $13, $14, \
-                $15, $16, $17, \
-                GREATEST( \
-                    clock_timestamp(), \
-                    COALESCE( \
-                        (SELECT MAX(created_at) + INTERVAL '1 microsecond' FROM chat_messages WHERE conversation_id = $2), \
-                        clock_timestamp() \
+            "WITH prev_max AS ( \
+                SELECT MAX(created_at) AS max_created_at \
+                FROM chat_messages \
+                WHERE conversation_id = $2::uuid \
+             ), \
+             updated_conv AS ( \
+                UPDATE chat_conversations c \
+                SET last_message_id = $1::uuid, \
+                    last_message_preview = $18::text, \
+                    last_message_sender_id = $3::uuid, \
+                    last_message_at = GREATEST( \
+                        statement_timestamp(), \
+                        COALESCE(c.last_message_at + INTERVAL '1 microsecond', statement_timestamp()), \
+                        COALESCE(pm.max_created_at + INTERVAL '1 microsecond', statement_timestamp()) \
+                    ), \
+                    updated_at = GREATEST( \
+                        statement_timestamp(), \
+                        COALESCE(c.last_message_at + INTERVAL '1 microsecond', statement_timestamp()), \
+                        COALESCE(pm.max_created_at + INTERVAL '1 microsecond', statement_timestamp()) \
                     ) \
+                FROM prev_max pm \
+                WHERE c.id = $2::uuid \
+                RETURNING c.id AS conv_id, \
+                          c.kind AS conv_kind, \
+                          c.title AS conv_title, \
+                          c.last_message_preview AS conv_last_message_preview, \
+                          c.last_message_sender_id AS conv_last_message_sender_id, \
+                          c.last_message_at AS conv_last_message_at, \
+                          c.created_at AS conv_created_at, \
+                          c.updated_at AS conv_updated_at \
+             ), \
+             inserted_msg AS ( \
+                INSERT INTO chat_messages ( \
+                    id, conversation_id, sender_id, sender_username, sender_full_name, sender_avatar_url, \
+                    content, shared_post_id, shared_post_slug, shared_post_title, shared_post_description, \
+                    shared_post_image, shared_post_categories, shared_post_author_username, \
+                    shared_post_author_full_name, sticker_pack_id, sticker_id, created_at \
                 ) \
+                SELECT \
+                    $1::uuid, uc.conv_id, $3::uuid, $4::text, $5::text, $6::text, \
+                    $7::text, $8::uuid, $9::text, $10::text, $11::text, \
+                    $12::text, $13::text[], $14::text, \
+                    $15::text, $16::text, $17::text, \
+                    uc.conv_last_message_at \
+                FROM updated_conv uc \
+                RETURNING {MESSAGE_SELECT_COLUMNS} \
+             ), \
+             updated_member AS ( \
+                UPDATE chat_members cm \
+                SET last_read_at = GREATEST(cm.last_read_at, uc.conv_last_message_at) \
+                FROM updated_conv uc \
+                WHERE cm.conversation_id = uc.conv_id AND cm.user_id = $3::uuid \
+                RETURNING cm.last_read_at \
              ) \
-             RETURNING {MESSAGE_SELECT_COLUMNS}"
+             SELECT im.id, im.conversation_id, im.sender_id, im.sender_username, \
+                    im.sender_full_name, im.sender_avatar_url, im.content, \
+                    im.shared_post_id, im.shared_post_slug, im.shared_post_title, \
+                    im.shared_post_description, im.shared_post_image, im.shared_post_categories, \
+                    im.shared_post_author_username, im.shared_post_author_full_name, \
+                    im.sticker_pack_id, im.sticker_id, im.created_at, \
+                    uc.conv_id, uc.conv_kind, uc.conv_title, uc.conv_last_message_preview, \
+                    uc.conv_last_message_sender_id, uc.conv_last_message_at, \
+                    uc.conv_created_at, uc.conv_updated_at \
+             FROM inserted_msg im \
+             JOIN updated_conv uc ON uc.conv_id = im.conversation_id"
         );
 
-        let row = tx
-            .query_one(
+        let Some(row) = client
+            .query_opt(
                 &sql,
                 &[
                     &msg_id,
@@ -1235,45 +1438,19 @@ impl ChatMessageDoc {
                     &shared_post_author_full_name,
                     &sticker_pack_id,
                     &sticker_id,
+                    &preview,
                 ],
             )
-            .await?;
+            .await?
+        else {
+            return Err(AppError::StatusMessage(
+                StatusCode::NOT_FOUND,
+                "Conversation not found".to_string(),
+            ));
+        };
 
         let doc = Self::from_row(&row);
-
-        let update_conv_sql = format!(
-            "UPDATE chat_conversations \
-             SET last_message_id = $2, \
-                 last_message_preview = $3, \
-                 last_message_sender_id = $4, \
-                 last_message_at = $5, \
-                 updated_at = $5 \
-             WHERE id = $1 \
-             RETURNING {CONVERSATION_SELECT_COLUMNS}"
-        );
-        let conv_row = tx
-            .query_one(
-                &update_conv_sql,
-                &[
-                    &conversation_id,
-                    &doc.id,
-                    &preview,
-                    &sender.id,
-                    &doc.created_at,
-                ],
-            )
-            .await?;
-        let updated_conv = ChatConversationDoc::from_row(&conv_row);
-
-        tx.execute(
-            "UPDATE chat_members \
-             SET last_read_at = GREATEST(last_read_at, $3) \
-             WHERE conversation_id = $1 AND user_id = $2",
-            &[&conversation_id, &sender.id, &doc.created_at],
-        )
-        .await?;
-
-        tx.commit().await?;
+        let updated_conv = ChatConversationDoc::from_prefixed_row(&row);
         Ok((doc, updated_conv))
     }
 
@@ -1432,9 +1609,9 @@ impl ChatMessageDoc {
         shared_post: Option<&SharedPostInsert>,
         preview: &str,
     ) -> Result<Self, AppError> {
-        let mut client = pool.get().await?;
+        let client = pool.get().await?;
         let (doc, _) = Self::insert_and_touch_conversation_client(
-            &mut client,
+            &client,
             conversation_id,
             sender,
             content,
