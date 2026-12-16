@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::config::AppConfig;
 use super::db::{self, PgPool};
+use super::presence::PresenceHub;
 use super::realtime::RealtimeHub;
 use super::s3::S3Client;
 use super::stickers::StickerRateLimiter;
@@ -24,6 +25,7 @@ pub struct AppState {
     pub start_time: Instant,
     pub images_dir: PathBuf,
     pub realtime: RealtimeHub,
+    pub presence: PresenceHub,
     pub s3: Option<S3Client>,
     pub sticker_rate_limiter: StickerRateLimiter,
 }
@@ -90,6 +92,7 @@ pub async fn build_state_with_config(config: AppConfig) -> Result<AppState, Stri
         start_time: Instant::now(),
         images_dir,
         realtime: RealtimeHub::new(),
+        presence: PresenceHub::new(),
         s3,
         sticker_rate_limiter: StickerRateLimiter::new(),
     })

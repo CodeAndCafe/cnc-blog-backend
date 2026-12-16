@@ -1169,6 +1169,7 @@ mod tests {
             auth_provider: Some("local".to_string()),
             auth_provider_id: None,
             is_sso_user: false,
+            last_seen_at: None,
             created_at: ts,
             updated_at: ts,
             version: 0,

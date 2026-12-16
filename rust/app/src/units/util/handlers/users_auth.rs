@@ -158,6 +158,7 @@ async fn register(
         auth_provider: Some("local".to_string()),
         auth_provider_id: None,
         is_sso_user: false,
+        last_seen_at: None,
         created_at: now,
         updated_at: now,
         version: 0,
@@ -808,6 +809,7 @@ async fn rauthy_callback(
                 auth_provider: Some("rauthy".to_string()),
                 auth_provider_id: Some(profile.profile_id),
                 is_sso_user: true,
+                last_seen_at: None,
                 created_at: now,
                 updated_at: now,
                 version: 0,
@@ -987,6 +989,7 @@ mod tests {
             start_time: Instant::now(),
             images_dir: PathBuf::from("src/images"),
             realtime: crate::units::util::realtime::RealtimeHub::new(),
+            presence: crate::units::util::presence::PresenceHub::new(),
             s3: None,
             sticker_rate_limiter: crate::units::util::stickers::StickerRateLimiter::new(),
         })

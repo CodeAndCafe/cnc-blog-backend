@@ -84,8 +84,8 @@ pub fn normalize_express_path(path: &str) -> String {
                 }
             } else if second.eq_ignore_ascii_case("chat") {
                 segs[1].make_ascii_lowercase();
-                // Lowercase segs[2] (`users` / `conversations` / `direct` / `groups` / `stream` / `forward-post` / `stickers` / `calls` / `attachments` / `messages`),
-                // preserve segs[3] (`{id}` / `{callId}`) EXCEPT static `/api/chat/calls/config|active`,
+                // Lowercase segs[2] (`users` / `conversations` / `direct` / `groups` / `stream` / `events` / `presence` / `forward-post` / `stickers` / `calls` / `attachments` / `messages`),
+                // preserve segs[3] (`{id}` / `{callId}`) EXCEPT static `/api/chat/calls/config|active` and `/api/chat/presence/heartbeat`,
                 // lowercase segs[4] (`messages` / `attachments` / `avatar` / `download` / `reactions` / `read` / `members` / `call` / `join` / `decline` / `leave` / `end`),
                 // lowercase segs[5] when segs[4] == `call` (`start` / `active`),
                 // and lowercase segs[6] when segs[4] == `members` (`nickname`), preserving `{memberId}` in segs[5].
@@ -93,9 +93,10 @@ pub fn normalize_express_path(path: &str) -> String {
                     sub.make_ascii_lowercase();
                 }
                 if segs.len() == 4
-                    && segs[2] == "calls"
-                    && (segs[3].eq_ignore_ascii_case("config")
-                        || segs[3].eq_ignore_ascii_case("active"))
+                    && ((segs[2] == "calls"
+                        && (segs[3].eq_ignore_ascii_case("config")
+                            || segs[3].eq_ignore_ascii_case("active")))
+                        || (segs[2] == "presence" && segs[3].eq_ignore_ascii_case("heartbeat")))
                 {
                     segs[3].make_ascii_lowercase();
                 }
@@ -558,6 +559,18 @@ mod tests {
         assert_eq!(
             normalize_express_path("/api/Chat/Stream/"),
             "/api/chat/stream"
+        );
+        assert_eq!(
+            normalize_express_path("/api/Chat/Events/"),
+            "/api/chat/events"
+        );
+        assert_eq!(
+            normalize_express_path("/api/Chat/Presence/"),
+            "/api/chat/presence"
+        );
+        assert_eq!(
+            normalize_express_path("/api/Chat/Presence/Heartbeat/"),
+            "/api/chat/presence/heartbeat"
         );
         assert_eq!(
             normalize_express_path("/api/Chat/Forward-Post/"),

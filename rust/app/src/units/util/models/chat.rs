@@ -50,6 +50,9 @@ pub struct ChatParticipantJson {
     pub avatar_url: String,
     pub role: String,
     pub nickname: Option<String>,
+    pub is_online: bool,
+    pub last_seen_at: Option<String>,
+    pub online_clients: Vec<String>,
 }
 
 /// Sender profile embedded inside a `ChatMessageViewJson` (hydrated with conversation-scoped `nickname`).
@@ -71,6 +74,9 @@ pub struct ChatUserDirectoryJson {
     pub username: String,
     pub full_name: String,
     pub avatar_url: String,
+    pub is_online: bool,
+    pub last_seen_at: Option<String>,
+    pub online_clients: Vec<String>,
 }
 
 impl ChatUserDirectoryJson {
@@ -86,6 +92,9 @@ impl ChatUserDirectoryJson {
             username: user.username.clone(),
             full_name,
             avatar_url: sanitize_image_url(user.avatar_image_url.as_deref().unwrap_or("")),
+            is_online: false,
+            last_seen_at: user.last_seen_at.map(format_js_iso),
+            online_clients: Vec::new(),
         }
     }
 }
@@ -591,6 +600,9 @@ impl ChatConversationDoc {
                     username: m.username.clone(),
                     full_name: m.full_name.clone(),
                     avatar_url: sanitize_image_url(&m.avatar_url),
+                    is_online: m.is_online,
+                    last_seen_at: m.last_seen_at.clone(),
+                    online_clients: m.online_clients.clone(),
                 })
         } else {
             None
@@ -697,7 +709,7 @@ impl ChatConversationDoc {
         let rows = client
             .query(
                 "SELECT cm.conversation_id, cm.user_id, cm.role, cm.nickname, \
-                        u.username, u.full_name, u.avatar_image_url \
+                        u.username, u.full_name, u.avatar_image_url, u.last_seen_at \
                  FROM chat_members cm \
                  JOIN users u ON u.id = cm.user_id \
                  WHERE cm.conversation_id = ANY($1) \
@@ -723,6 +735,7 @@ impl ChatConversationDoc {
                 raw_full_name
             };
             let raw_avatar: Option<String> = row.try_get("avatar_image_url").ok().flatten();
+            let last_seen_at: Option<DateTime<Utc>> = row.try_get("last_seen_at").ok().flatten();
             grouped
                 .entry(conv_id)
                 .or_default()
@@ -733,6 +746,9 @@ impl ChatConversationDoc {
                     avatar_url: sanitize_image_url(raw_avatar.as_deref().unwrap_or("")),
                     role,
                     nickname,
+                    is_online: false,
+                    last_seen_at: last_seen_at.map(format_js_iso),
+                    online_clients: Vec::new(),
                 });
         }
         Ok(grouped)
@@ -755,7 +771,8 @@ impl ChatConversationDoc {
                         u.id AS resolved_user_id, \
                         u.username, \
                         u.full_name, \
-                        u.avatar_image_url \
+                        u.avatar_image_url, \
+                        u.last_seen_at \
                  FROM chat_conversations c \
                  LEFT JOIN chat_members cm ON cm.conversation_id = c.id \
                  LEFT JOIN users u ON u.id = cm.user_id \
@@ -822,6 +839,11 @@ impl ChatConversationDoc {
                 .ok()
                 .flatten();
             let avatar_url = sanitize_image_url(raw_avatar.as_deref().unwrap_or(""));
+            let last_seen_at = row
+                .try_get::<_, Option<DateTime<Utc>>>("last_seen_at")
+                .ok()
+                .flatten()
+                .map(format_js_iso);
 
             if user_id == caller_id {
                 sender = Some(ChatUserDirectoryJson {
@@ -829,6 +851,9 @@ impl ChatConversationDoc {
                     username: username.clone(),
                     full_name: full_name.clone(),
                     avatar_url: avatar_url.clone(),
+                    is_online: false,
+                    last_seen_at: last_seen_at.clone(),
+                    online_clients: Vec::new(),
                 });
             }
             members.push(ChatParticipantJson {
@@ -838,6 +863,9 @@ impl ChatConversationDoc {
                 avatar_url,
                 role,
                 nickname,
+                is_online: false,
+                last_seen_at,
+                online_clients: Vec::new(),
             });
         }
 
@@ -868,6 +896,47 @@ impl ChatConversationDoc {
         }
         let client = pool.get().await?;
         Self::list_members_for_conversations_client(&client, conversation_ids).await
+    }
+
+    /// Return every distinct user ID that shares at least one chat conversation with `user_id`
+    /// (always including `user_id` itself for multi-device fan-out and self-presence queries).
+    pub async fn list_conversation_peer_ids_client(
+        client: &impl GenericClient,
+        user_id: Uuid,
+    ) -> Result<Vec<Uuid>, AppError> {
+        let rows = client
+            .query(
+                "SELECT DISTINCT cm2.user_id \
+                 FROM chat_members cm1 \
+                 JOIN chat_members cm2 ON cm2.conversation_id = cm1.conversation_id \
+                 WHERE cm1.user_id = $1",
+                &[&user_id],
+            )
+            .await?;
+        let mut ids: Vec<Uuid> = Vec::with_capacity(rows.len() + 1);
+        let mut has_self = false;
+        for row in rows {
+            if let Ok(uid) = row.try_get::<_, Uuid>("user_id") {
+                if uid == user_id {
+                    has_self = true;
+                }
+                ids.push(uid);
+            }
+        }
+        if !has_self {
+            ids.push(user_id);
+        }
+        Ok(ids)
+    }
+
+    /// Return every distinct user ID that shares at least one chat conversation with `user_id`
+    /// (plus `user_id` itself) using the pool.
+    pub async fn list_conversation_peer_ids(
+        pool: &PgPool,
+        user_id: Uuid,
+    ) -> Result<Vec<Uuid>, AppError> {
+        let client = pool.get().await?;
+        Self::list_conversation_peer_ids_client(&client, user_id).await
     }
 
     /// List up to `limit` conversations for `user_id` sorted newest-activity-first using an existing client.
@@ -2040,6 +2109,9 @@ mod tests {
                 avatar_url: "https://example.com/hieu.png".to_string(),
                 role: "member".to_string(),
                 nickname: None,
+                is_online: true,
+                last_seen_at: Some("2026-12-16T16:48:00.000Z".to_string()),
+                online_clients: vec!["web".to_string()],
             },
             ChatParticipantJson {
                 id: u_minh,
@@ -2048,6 +2120,9 @@ mod tests {
                 avatar_url: "javascript:alert(1)".to_string(),
                 role: "member".to_string(),
                 nickname: None,
+                is_online: false,
+                last_seen_at: None,
+                online_clients: Vec::new(),
             },
         ];
         let conv = ChatConversationDoc {
@@ -2403,6 +2478,9 @@ mod tests {
                 avatar_url: "https://s3.codeandcafe.com/cnc-blog/hieu.png".to_string(),
                 role: "admin".to_string(),
                 nickname: Some("Sếp Hiếu".to_string()),
+                is_online: true,
+                last_seen_at: Some("2026-12-16T16:48:00.000Z".to_string()),
+                online_clients: vec!["mobile".to_string(), "web".to_string()],
             },
             ChatParticipantJson {
                 id: u_minh,
@@ -2411,6 +2489,9 @@ mod tests {
                 avatar_url: String::new(),
                 role: "member".to_string(),
                 nickname: None,
+                is_online: false,
+                last_seen_at: None,
+                online_clients: Vec::new(),
             },
         ];
 
@@ -2491,5 +2572,64 @@ mod tests {
         ))
         .expect("serialize message without nickname");
         assert!(msg_no_nick["sender"]["nickname"].is_null());
+    }
+
+    #[test]
+    fn presence_fields_serialize_on_participants_peer_user_and_directory_dtos() {
+        let dt = DateTime::from_timestamp_millis(1_764_694_766_000).unwrap_or(DateTime::UNIX_EPOCH);
+        let u_hieu = Uuid::from_u128(1);
+        let u_minh = Uuid::from_u128(2);
+        let members = vec![
+            ChatParticipantJson {
+                id: u_hieu,
+                username: "hieulm".to_string(),
+                full_name: "Hiếu Lương Minh".to_string(),
+                avatar_url: String::new(),
+                role: "member".to_string(),
+                nickname: None,
+                is_online: true,
+                last_seen_at: Some("2026-12-16T16:48:00.000Z".to_string()),
+                online_clients: vec!["mobile".to_string(), "web".to_string()],
+            },
+            ChatParticipantJson {
+                id: u_minh,
+                username: "minhnguyen".to_string(),
+                full_name: "Minh Nguyễn".to_string(),
+                avatar_url: String::new(),
+                role: "member".to_string(),
+                nickname: None,
+                is_online: false,
+                last_seen_at: Some("2026-12-16T15:00:00.000Z".to_string()),
+                online_clients: Vec::new(),
+            },
+        ];
+        let conv = ChatConversationDoc {
+            id: Uuid::from_u128(10),
+            kind: "direct".to_string(),
+            title: String::new(),
+            avatar_url: String::new(),
+            last_message_preview: String::new(),
+            last_message_sender_id: None,
+            last_message_at: dt,
+            created_at: dt,
+            updated_at: dt,
+        };
+
+        let val = serde_json::to_value(conv.to_view_json(u_minh, &members, 0))
+            .expect("serialize direct conversation with presence");
+        assert_eq!(val["peerUser"]["isOnline"], true);
+        assert_eq!(val["peerUser"]["lastSeenAt"], "2026-12-16T16:48:00.000Z");
+        assert_eq!(
+            val["peerUser"]["onlineClients"],
+            serde_json::json!(["mobile", "web"])
+        );
+        assert_eq!(val["members"][0]["isOnline"], true);
+        assert_eq!(
+            val["members"][0]["onlineClients"],
+            serde_json::json!(["mobile", "web"])
+        );
+        assert_eq!(val["members"][1]["isOnline"], false);
+        assert_eq!(val["members"][1]["lastSeenAt"], "2026-12-16T15:00:00.000Z");
+        assert_eq!(val["members"][1]["onlineClients"], serde_json::json!([]));
     }
 }

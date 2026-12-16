@@ -466,6 +466,9 @@ impl ChatCallDoc {
                 username: m.username.clone(),
                 full_name: m.full_name.clone(),
                 avatar_url: sanitize_image_url(&m.avatar_url),
+                is_online: m.is_online,
+                last_seen_at: m.last_seen_at.clone(),
+                online_clients: m.online_clients.clone(),
             })
             .or_else(|| {
                 participants
@@ -476,6 +479,9 @@ impl ChatCallDoc {
                         username: p.username.clone(),
                         full_name: p.full_name.clone(),
                         avatar_url: sanitize_image_url(&p.avatar_url),
+                        is_online: false,
+                        last_seen_at: None,
+                        online_clients: Vec::new(),
                     })
             })
             .or_else(|| initiator_fallback.cloned())
@@ -484,6 +490,9 @@ impl ChatCallDoc {
                 username: String::new(),
                 full_name: String::new(),
                 avatar_url: String::new(),
+                is_online: false,
+                last_seen_at: None,
+                online_clients: Vec::new(),
             });
 
         let active_participant_count = participants.iter().filter(|p| p.state == "joined").count();
@@ -1466,6 +1475,9 @@ mod tests {
                 avatar_url: "https://example.com/hieu.png".to_string(),
                 role: "member".to_string(),
                 nickname: None,
+                is_online: false,
+                last_seen_at: None,
+                online_clients: Vec::new(),
             },
             ChatParticipantJson {
                 id: u_minh,
@@ -1474,6 +1486,9 @@ mod tests {
                 avatar_url: "javascript:alert(1)".to_string(),
                 role: "member".to_string(),
                 nickname: None,
+                is_online: false,
+                last_seen_at: None,
+                online_clients: Vec::new(),
             },
         ];
         let participants = vec![

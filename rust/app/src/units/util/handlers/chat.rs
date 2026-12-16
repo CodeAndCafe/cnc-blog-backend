@@ -15,6 +15,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
+use chrono::Utc;
 use deadpool_postgres::{GenericClient, Object};
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
@@ -39,7 +40,12 @@ use super::super::models::chat::{
 use super::super::models::post::PostDoc;
 use super::super::models::user::{UserDoc, sanitize_image_url};
 use super::super::models::{format_js_iso, generate_uuid, parse_uuid_id};
-use super::super::realtime::{ChatStreamEvent, RealtimeHub, SSE_RESYNC_DATA, SSE_RESYNC_EVENT};
+use super::super::presence::{
+    PRESENCE_SWEEP_INTERVAL_SECS, PresenceHub, parse_presence_client, validate_session_id,
+};
+use super::super::realtime::{
+    ChatStreamEvent, PresenceStreamEvent, RealtimeHub, SSE_RESYNC_DATA, SSE_RESYNC_EVENT,
+};
 use super::super::s3::S3GetError;
 use super::super::state::AppState;
 use super::super::stickers::{StickerSpec, build_sticker_catalog_response, find_sticker};
@@ -52,6 +58,7 @@ const MAX_CONVERSATIONS_LIMIT: i64 = 100;
 const DEFAULT_MESSAGES_LIMIT: i64 = 50;
 const MAX_MESSAGES_LIMIT: i64 = 100;
 const MAX_FORWARD_TARGETS: usize = 50;
+const MAX_PRESENCE_QUERY_USER_IDS: usize = 100;
 const SSE_KEEPALIVE_SECS: u64 = 15;
 const MAX_CHAT_ATTACHMENTS_PER_MESSAGE: usize = 5;
 const MAX_CHAT_ATTACHMENT_FILE_BYTES: usize = 50 * 1024 * 1024;
@@ -68,6 +75,8 @@ pub fn json_routes() -> Router<AppState> {
     Router::new()
         .route("/api/chat/stickers", get(list_stickers))
         .route("/api/chat/users", get(search_users))
+        .route("/api/chat/presence", get(get_presence))
+        .route("/api/chat/presence/heartbeat", post(presence_heartbeat))
         .route("/api/chat/conversations", get(list_conversations))
         .route("/api/chat/direct", post(create_or_get_direct))
         .route("/api/chat/groups", post(create_group))
@@ -118,8 +127,11 @@ pub fn download_routes() -> Router<AppState> {
 }
 
 /// Long-lived SSE chat stream mounted without JSON body-limit or decompression wrappers.
+/// Mounted on both `/api/chat/stream` (canonical) and `/api/chat/events` (compatibility alias).
 pub fn sse_routes() -> Router<AppState> {
-    Router::new().route("/api/chat/stream", get(stream_chat))
+    Router::new()
+        .route("/api/chat/stream", get(stream_chat))
+        .route("/api/chat/events", get(stream_chat))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -136,6 +148,73 @@ struct LimitQuery {
 #[derive(Debug, Default, Deserialize)]
 struct ChatStreamQuery {
     token: Option<String>,
+    presence: Option<String>,
+    #[serde(rename = "sessionId", alias = "session_id")]
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PresenceHeartbeatRequest {
+    session_id: String,
+    client: String,
+    active: bool,
+}
+
+/// Runs before `AppJson` body extraction so unauthenticated heartbeat calls always return `401`.
+struct HeaderOrQueryAuth(JwtUser);
+
+impl axum::extract::FromRequestParts<AppState> for HeaderOrQueryAuth {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let query_token = parts.uri.query().and_then(|q| {
+            url::form_urlencoded::parse(q.as_bytes())
+                .find(|(k, _)| k == "token")
+                .map(|(_, v)| v.into_owned())
+        });
+        let user = authenticate_header_or_query_token(
+            &parts.headers,
+            query_token.as_deref(),
+            &state.config.access_token_secret,
+        )?;
+        Ok(Self(user))
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PresenceHeartbeatResponse {
+    ok: bool,
+    user_id: Uuid,
+    is_online: bool,
+    online_clients: Vec<String>,
+    last_seen_at: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PresenceQuery {
+    #[serde(alias = "user_ids")]
+    user_ids: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PresenceItemJson {
+    user_id: Uuid,
+    is_online: bool,
+    online_clients: Vec<String>,
+    last_seen_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PresenceMapResponse {
+    presence: HashMap<String, PresenceItemJson>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -292,17 +371,76 @@ struct ChatConnectedEvent {
     total_unread: u64,
 }
 
+struct PresenceStreamGuard {
+    state: AppState,
+    user_id: Uuid,
+    session_id: String,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+impl Drop for PresenceStreamGuard {
+    fn drop(&mut self) {
+        if *self.shutdown_rx.borrow() {
+            return;
+        }
+        let transition = self
+            .state
+            .presence
+            .remove_session(self.user_id, &self.session_id);
+        if !transition.changed {
+            return;
+        }
+        let state = self.state.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let last_seen_at = if transition.went_offline {
+                    let ts = match UserDoc::touch_last_seen_at(&state.db, transition.user_id).await
+                    {
+                        Ok(Some(ts)) => ts,
+                        Ok(None) => Utc::now(),
+                        Err(err) => {
+                            tracing::warn!(
+                                user_id = %transition.user_id,
+                                error = ?err,
+                                "Failed updating users.last_seen_at after SSE drop"
+                            );
+                            Utc::now()
+                        }
+                    };
+                    Some(format_js_iso(ts))
+                } else if transition.next.is_online {
+                    Some(format_js_iso(Utc::now()))
+                } else {
+                    None
+                };
+                broadcast_presence_update(
+                    &state,
+                    transition.user_id,
+                    transition.next.is_online,
+                    transition.next.online_clients,
+                    last_seen_at,
+                )
+                .await;
+            });
+        }
+    }
+}
+
 enum ChatSseState {
     Initial {
         user_id: Uuid,
         total_unread: u64,
         rx: broadcast::Receiver<ChatStreamEvent>,
+        presence_rx: broadcast::Receiver<PresenceStreamEvent>,
         shutdown_rx: watch::Receiver<bool>,
+        _presence_guard: Option<PresenceStreamGuard>,
     },
     Subscribed {
         user_id: Uuid,
         rx: broadcast::Receiver<ChatStreamEvent>,
+        presence_rx: broadcast::Receiver<PresenceStreamEvent>,
         shutdown_rx: watch::Receiver<bool>,
+        _presence_guard: Option<PresenceStreamGuard>,
     },
 }
 
@@ -455,11 +593,13 @@ async fn build_shared_post_insert(
 
 async fn load_conversation_view_for_viewer_client(
     client: &impl GenericClient,
+    presence: &PresenceHub,
     conv: &ChatConversationDoc,
     viewer_user_id: Uuid,
 ) -> Result<ChatConversationViewJson, AppError> {
-    let members_map =
+    let mut members_map =
         ChatConversationDoc::list_members_for_conversations_client(client, &[conv.id]).await?;
+    presence.hydrate_participants_map(&mut members_map);
     let members = members_map.get(&conv.id).map_or(&[][..], Vec::as_slice);
     let unread_map = ChatConversationDoc::count_unread_per_member_client(client, conv.id).await?;
     let unread = unread_map.get(&viewer_user_id).copied().unwrap_or(0);
@@ -468,11 +608,12 @@ async fn load_conversation_view_for_viewer_client(
 
 async fn load_conversation_view_for_viewer(
     pool: &PgPool,
+    presence: &PresenceHub,
     conv: &ChatConversationDoc,
     viewer_user_id: Uuid,
 ) -> Result<ChatConversationViewJson, AppError> {
     let client = pool.get().await?;
-    load_conversation_view_for_viewer_client(&client, conv, viewer_user_id).await
+    load_conversation_view_for_viewer_client(&client, presence, conv, viewer_user_id).await
 }
 
 /// Publish a viewer-tailored SSE event (`kind`) for every member of `conv` and return the
@@ -532,8 +673,9 @@ pub(crate) async fn broadcast_and_load_conversation_with_client(
     message: Option<ChatMessageViewJson>,
 ) -> Result<ChatConversationViewJson, AppError> {
     let conv_id = conv.id;
-    let members_map =
+    let mut members_map =
         ChatConversationDoc::list_members_for_conversations_client(client, &[conv_id]).await?;
+    state.presence.hydrate_participants_map(&mut members_map);
     let members = members_map.get(&conv_id).map_or(&[][..], Vec::as_slice);
     let member_ids: Vec<Uuid> = members.iter().map(|m| m.id).collect();
     let unread_map = ChatConversationDoc::count_conv_and_total_unread_for_users_client(
@@ -566,12 +708,14 @@ fn ensure_group_conversation(conv: &ChatConversationDoc) -> Result<(), AppError>
 
 async fn load_conversation_and_members_for_caller_client(
     client: &impl GenericClient,
+    presence: &PresenceHub,
     conv: &ChatConversationDoc,
     caller_id: Uuid,
 ) -> Result<(Vec<ChatParticipantJson>, ChatConversationViewJson), AppError> {
     let mut members_map =
         ChatConversationDoc::list_members_for_conversations_client(client, &[conv.id]).await?;
-    let members = members_map.remove(&conv.id).unwrap_or_default();
+    let mut members = members_map.remove(&conv.id).unwrap_or_default();
+    presence.hydrate_participants(&mut members);
     let unread_map = ChatConversationDoc::count_unread_per_member_client(client, conv.id).await?;
     let caller_unread = unread_map.get(&caller_id).copied().unwrap_or(0);
     let view = conv.to_view_json(caller_id, &members, caller_unread);
@@ -757,14 +901,322 @@ async fn search_users(
         .limit
         .unwrap_or(DEFAULT_USERS_LIMIT)
         .clamp(1, MAX_USERS_LIMIT);
-    let users = UserDoc::search_directory(&state.db, auth_user.id, query.q.as_deref(), limit)
-        .await?
-        .iter()
-        .map(ChatUserDirectoryJson::from_user)
-        .collect();
+    let mut users: Vec<ChatUserDirectoryJson> =
+        UserDoc::search_directory(&state.db, auth_user.id, query.q.as_deref(), limit)
+            .await?
+            .iter()
+            .map(ChatUserDirectoryJson::from_user)
+            .collect();
+    state.presence.hydrate_directory_users(&mut users);
 
     Ok(with_cache_control(
         express_json(StatusCode::OK, &ChatUsersResponse { users }),
+        CACHE_CONTROL_PRIVATE_NO_STORE,
+    ))
+}
+
+/// Parse comma-separated UUIDs for `GET /api/chat/presence?userIds=...`, deduplicating and
+/// capping at `MAX_PRESENCE_QUERY_USER_IDS` (100).
+fn parse_presence_user_ids(raw: &str) -> Result<Vec<Uuid>, AppError> {
+    let mut seen: HashSet<Uuid> = HashSet::new();
+    let mut parsed = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if parsed.len() >= MAX_PRESENCE_QUERY_USER_IDS {
+            break;
+        }
+        let uid = parse_uuid_id(part, "User")?;
+        if seen.insert(uid) {
+            parsed.push(uid);
+        }
+    }
+    Ok(parsed)
+}
+
+fn publish_presence_to_recipients(
+    realtime: &RealtimeHub,
+    recipients: &[Uuid],
+    subject_user_id: Uuid,
+    is_online: bool,
+    online_clients: &[String],
+    last_seen_at: Option<&str>,
+) {
+    let mut delivered: HashSet<Uuid> = HashSet::with_capacity(recipients.len() + 1);
+    for &recipient_id in recipients.iter().chain(std::iter::once(&subject_user_id)) {
+        if !delivered.insert(recipient_id) {
+            continue;
+        }
+        realtime.publish_presence(PresenceStreamEvent {
+            recipient_user_id: recipient_id,
+            kind: "presence_updated",
+            user_id: subject_user_id,
+            is_online,
+            online_clients: online_clients.to_vec(),
+            last_seen_at: last_seen_at.map(str::to_string),
+        });
+    }
+}
+
+async fn broadcast_presence_update(
+    state: &AppState,
+    subject_user_id: Uuid,
+    is_online: bool,
+    online_clients: Vec<String>,
+    last_seen_at: Option<String>,
+) {
+    if !state.realtime.has_presence_subscribers() {
+        return;
+    }
+    let recipients =
+        match ChatConversationDoc::list_conversation_peer_ids(&state.db, subject_user_id).await {
+            Ok(ids) => ids,
+            Err(err) => {
+                tracing::warn!(
+                    user_id = %subject_user_id,
+                    error = ?err,
+                    "Failed resolving conversation peers for presence_updated broadcast"
+                );
+                vec![subject_user_id]
+            }
+        };
+    publish_presence_to_recipients(
+        &state.realtime,
+        &recipients,
+        subject_user_id,
+        is_online,
+        &online_clients,
+        last_seen_at.as_deref(),
+    );
+}
+
+/// Expire stale foreground presence sessions (> 45s), persist `users.last_seen_at = NOW()` for
+/// accounts transitioning offline, and broadcast SSE `presence_updated` to conversation peers.
+async fn sweep_expired_presence(state: &AppState) {
+    let transitions = state.presence.sweep_expired();
+    if transitions.is_empty() {
+        return;
+    }
+
+    let offline_ids: Vec<Uuid> = transitions
+        .iter()
+        .filter(|t| t.went_offline)
+        .map(|t| t.user_id)
+        .collect();
+
+    let persisted_last_seen = if offline_ids.is_empty() {
+        HashMap::new()
+    } else {
+        match state.db.get().await {
+            Ok(client) => {
+                match UserDoc::touch_last_seen_at_batch_client(&client, &offline_ids).await {
+                    Ok(map) => map,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = ?err,
+                            "Presence sweeper failed batch updating users.last_seen_at"
+                        );
+                        HashMap::new()
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Presence sweeper failed to acquire DB connection"
+                );
+                HashMap::new()
+            }
+        }
+    };
+
+    if !state.realtime.has_presence_subscribers() {
+        return;
+    }
+
+    let fallback_now = Utc::now();
+    for t in transitions {
+        let last_seen_at = if t.went_offline {
+            let ts = persisted_last_seen
+                .get(&t.user_id)
+                .copied()
+                .unwrap_or(fallback_now);
+            Some(format_js_iso(ts))
+        } else if t.next.is_online {
+            Some(format_js_iso(fallback_now))
+        } else {
+            None
+        };
+        broadcast_presence_update(
+            state,
+            t.user_id,
+            t.next.is_online,
+            t.next.online_clients,
+            last_seen_at,
+        )
+        .await;
+    }
+}
+
+/// Spawn the shutdown-aware background presence sweeper task (15s cadence, 45s TTL).
+pub fn spawn_presence_sweeper(state: AppState) -> tokio::task::JoinHandle<()> {
+    let mut shutdown_rx = state.realtime.subscribe_shutdown();
+    tokio::spawn(async move {
+        if *shutdown_rx.borrow_and_update() {
+            return;
+        }
+        let interval_dur = Duration::from_secs(PRESENCE_SWEEP_INTERVAL_SECS);
+        let mut ticker =
+            tokio::time::interval_at(tokio::time::Instant::now() + interval_dur, interval_dur);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow_and_update() || changed.is_err() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    if *shutdown_rx.borrow_and_update() {
+                        break;
+                    }
+                    sweep_expired_presence(&state).await;
+                }
+            }
+        }
+    })
+}
+
+/// `POST /api/chat/presence/heartbeat` — register/refresh an active foreground web/mobile session
+/// (`active: true`) or immediately unregister it (`active: false`).
+async fn presence_heartbeat(
+    State(state): State<AppState>,
+    HeaderOrQueryAuth(auth_user): HeaderOrQueryAuth,
+    AppJson(body): AppJson<PresenceHeartbeatRequest>,
+) -> Result<Response, AppError> {
+    let session_id = validate_session_id(&body.session_id)?;
+    let client = parse_presence_client(&body.client)?;
+
+    let transition = state
+        .presence
+        .heartbeat(auth_user.id, session_id, client, body.active);
+
+    let last_seen_at = if transition.went_offline {
+        let ts = match UserDoc::touch_last_seen_at(&state.db, auth_user.id).await {
+            Ok(Some(ts)) => ts,
+            Ok(None) => Utc::now(),
+            Err(err) => {
+                tracing::warn!(
+                    user_id = %auth_user.id,
+                    error = ?err,
+                    "Failed updating users.last_seen_at on presence offline heartbeat"
+                );
+                Utc::now()
+            }
+        };
+        Some(format_js_iso(ts))
+    } else if transition.next.is_online {
+        Some(format_js_iso(Utc::now()))
+    } else {
+        UserDoc::find_last_seen_at(&state.db, auth_user.id)
+            .await
+            .ok()
+            .flatten()
+            .map(format_js_iso)
+    };
+
+    if transition.changed {
+        let bg_state = state.clone();
+        let bg_uid = auth_user.id;
+        let bg_online = transition.next.is_online;
+        let bg_clients = transition.next.online_clients.clone();
+        let bg_last_seen = last_seen_at.clone();
+        tokio::spawn(async move {
+            broadcast_presence_update(&bg_state, bg_uid, bg_online, bg_clients, bg_last_seen).await;
+        });
+    }
+
+    Ok(with_cache_control(
+        express_json(
+            StatusCode::OK,
+            &PresenceHeartbeatResponse {
+                ok: true,
+                user_id: auth_user.id,
+                is_online: transition.next.is_online,
+                online_clients: transition.next.online_clients,
+                last_seen_at,
+            },
+        ),
+        CACHE_CONTROL_PRIVATE_NO_STORE,
+    ))
+}
+
+/// `GET /api/chat/presence` — fetch current online status and `lastSeenAt` for requested
+/// `?userIds=id1,id2` (max 100) or all users sharing a chat conversation with caller (+ caller).
+async fn get_presence(
+    State(state): State<AppState>,
+    AuthUser(auth_user): AuthUser,
+    Query(query): Query<PresenceQuery>,
+) -> Result<Response, AppError> {
+    let explicit_ids = match query
+        .user_ids
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(parse_presence_user_ids(raw)?),
+        None => None,
+    };
+
+    if let Some(ref ids) = explicit_ids
+        && ids.is_empty()
+    {
+        return Ok(with_cache_control(
+            express_json(
+                StatusCode::OK,
+                &PresenceMapResponse {
+                    presence: HashMap::new(),
+                },
+            ),
+            CACHE_CONTROL_PRIVATE_NO_STORE,
+        ));
+    }
+
+    let client = state.db.get().await?;
+    let target_ids = match explicit_ids {
+        Some(ids) => ids,
+        None => {
+            ChatConversationDoc::list_conversation_peer_ids_client(&client, auth_user.id).await?
+        }
+    };
+    let last_seen_map = UserDoc::list_last_seen_at_client(&client, &target_ids).await?;
+    let now_iso = format_js_iso(Utc::now());
+
+    let mut presence = HashMap::with_capacity(target_ids.len());
+    for uid in target_ids {
+        let snap = state.presence.snapshot(uid);
+        let last_seen_at = if snap.is_online {
+            Some(now_iso.clone())
+        } else {
+            last_seen_map
+                .get(&uid)
+                .copied()
+                .flatten()
+                .map(format_js_iso)
+        };
+        presence.insert(
+            uid.to_string(),
+            PresenceItemJson {
+                user_id: uid,
+                is_online: snap.is_online,
+                online_clients: snap.online_clients,
+                last_seen_at,
+            },
+        );
+    }
+
+    Ok(with_cache_control(
+        express_json(StatusCode::OK, &PresenceMapResponse { presence }),
         CACHE_CONTROL_PRIVATE_NO_STORE,
     ))
 }
@@ -783,8 +1235,9 @@ async fn list_conversations(
     let client = state.db.get().await?;
     let rows = ChatConversationDoc::list_for_user_client(&client, auth_user.id, limit).await?;
     let conv_ids: Vec<Uuid> = rows.iter().map(|(c, _)| c.id).collect();
-    let members_map =
+    let mut members_map =
         ChatConversationDoc::list_members_for_conversations_client(&client, &conv_ids).await?;
+    state.presence.hydrate_participants_map(&mut members_map);
     let total_unread =
         ChatConversationDoc::count_total_unread_client(&client, auth_user.id).await?;
 
@@ -873,7 +1326,7 @@ async fn create_or_get_direct(
                 "Conversation not found".to_string(),
             ));
         };
-        load_conversation_view_for_viewer(&state.db, &conv, auth_user.id).await?
+        load_conversation_view_for_viewer(&state.db, &state.presence, &conv, auth_user.id).await?
     };
 
     let status = if created {
@@ -1253,9 +1706,13 @@ async fn upload_group_avatar(
         }
     };
 
-    let (members, conversation) =
-        load_conversation_and_members_for_caller_client(&client, &updated_conv, auth_user.id)
-            .await?;
+    let (members, conversation) = load_conversation_and_members_for_caller_client(
+        &client,
+        &state.presence,
+        &updated_conv,
+        auth_user.id,
+    )
+    .await?;
 
     spawn_conversation_updated_broadcast(state, client, updated_conv, members, auth_user.id);
 
@@ -1285,9 +1742,13 @@ async fn delete_group_avatar(
         ));
     };
 
-    let (members, conversation) =
-        load_conversation_and_members_for_caller_client(&client, &updated_conv, auth_user.id)
-            .await?;
+    let (members, conversation) = load_conversation_and_members_for_caller_client(
+        &client,
+        &state.presence,
+        &updated_conv,
+        auth_user.id,
+    )
+    .await?;
 
     spawn_conversation_updated_broadcast(state, client, updated_conv, members, auth_user.id);
 
@@ -1327,9 +1788,13 @@ async fn update_member_nickname(
         ));
     };
 
-    let (members, conversation) =
-        load_conversation_and_members_for_caller_client(&client, &updated_conv, auth_user.id)
-            .await?;
+    let (members, conversation) = load_conversation_and_members_for_caller_client(
+        &client,
+        &state.presence,
+        &updated_conv,
+        auth_user.id,
+    )
+    .await?;
 
     spawn_conversation_updated_broadcast(state, client, updated_conv, members, auth_user.id);
 
@@ -1355,7 +1820,8 @@ async fn list_messages(
     let client = state.db.get().await?;
     let conv = require_conversation_member_client(&client, conv_id, auth_user.id).await?;
     let conversation =
-        load_conversation_view_for_viewer_client(&client, &conv, auth_user.id).await?;
+        load_conversation_view_for_viewer_client(&client, &state.presence, &conv, auth_user.id)
+            .await?;
     let message_docs = ChatMessageDoc::list_recent_client(&client, conv_id, limit).await?;
     let message_ids: Vec<Uuid> = message_docs.iter().map(|m| m.id).collect();
     let mut attachments_map =
@@ -1427,9 +1893,10 @@ async fn send_message(
     // Sender's unread count for this conversation is strictly 0 after commit; per-recipient
     // unread queries and SSE `message_created` fanout run asynchronously off the HTTP critical path.
     let client = state.db.get().await?;
-    let (members, sender) =
+    let (mut members, sender) =
         ChatConversationDoc::load_members_and_verify_sender_client(&client, conv_id, auth_user.id)
             .await?;
+    state.presence.hydrate_participants(&mut members);
 
     let shared_post = if let Some(post_ref) = shared_post_ref {
         let Some(post) =
@@ -2698,8 +3165,13 @@ async fn toggle_message_reaction(
     ))
 }
 
-/// `GET /api/chat/stream` — live SSE chat stream authenticated via `Authorization: Bearer <jwt>`
-/// OR `?token=<jwt>` query param (for browser `EventSource`).
+/// `GET /api/chat/stream` (and alias `GET /api/chat/events`) — live SSE chat & presence stream
+/// authenticated via `Authorization: Bearer <jwt>` OR `?token=<jwt>` query param.
+///
+/// Accepts optional `?presence=active|background` and `?sessionId=<1..=64>`.
+/// Connecting NEVER passively marks a user online (preventing Android `ChatBubbleSseService`
+/// background streams from falsely marking users online); for non-background streams with a
+/// valid `sessionId`, dropping the SSE stream unregisters that foreground session immediately.
 async fn stream_chat(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2711,11 +3183,39 @@ async fn stream_chat(
         &state.config.access_token_secret,
     )?;
 
+    let is_background = query
+        .presence
+        .as_deref()
+        .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("background"));
+
     let rx = state.realtime.subscribe_chat();
+    let presence_rx = state.realtime.subscribe_presence();
     let shutdown_rx = state.realtime.subscribe_shutdown();
     let total_unread = ChatConversationDoc::count_total_unread(&state.db, auth_user.id).await?;
 
-    let event_stream = build_chat_sse_stream(auth_user.id, total_unread, rx, shutdown_rx);
+    let presence_guard = if is_background {
+        None
+    } else {
+        query
+            .session_id
+            .as_deref()
+            .and_then(|raw| validate_session_id(raw).ok())
+            .map(|session_id| PresenceStreamGuard {
+                state: state.clone(),
+                user_id: auth_user.id,
+                session_id,
+                shutdown_rx: state.realtime.subscribe_shutdown(),
+            })
+    };
+
+    let event_stream = build_chat_sse_stream(
+        auth_user.id,
+        total_unread,
+        rx,
+        presence_rx,
+        shutdown_rx,
+        presence_guard,
+    );
 
     let mut res = Sse::new(event_stream)
         .keep_alive(
@@ -2741,13 +3241,17 @@ fn build_chat_sse_stream(
     user_id: Uuid,
     total_unread: u64,
     rx: broadcast::Receiver<ChatStreamEvent>,
+    presence_rx: broadcast::Receiver<PresenceStreamEvent>,
     shutdown_rx: watch::Receiver<bool>,
+    presence_guard: Option<PresenceStreamGuard>,
 ) -> impl futures_util::Stream<Item = Result<Event, Infallible>> {
     let initial_state = ChatSseState::Initial {
         user_id,
         total_unread,
         rx,
+        presence_rx,
         shutdown_rx,
+        _presence_guard: presence_guard,
     };
 
     stream::unfold(initial_state, |state| async move {
@@ -2756,7 +3260,9 @@ fn build_chat_sse_stream(
                 user_id,
                 total_unread,
                 rx,
+                presence_rx,
                 shutdown_rx,
+                _presence_guard,
             } => {
                 if *shutdown_rx.borrow() {
                     return None;
@@ -2769,14 +3275,18 @@ fn build_chat_sse_stream(
                     ChatSseState::Subscribed {
                         user_id,
                         rx,
+                        presence_rx,
                         shutdown_rx,
+                        _presence_guard,
                     },
                 ))
             }
             ChatSseState::Subscribed {
                 user_id,
                 mut rx,
+                mut presence_rx,
                 mut shutdown_rx,
+                _presence_guard,
             } => loop {
                 if *shutdown_rx.borrow() {
                     return None;
@@ -2800,7 +3310,9 @@ fn build_chat_sse_stream(
                                         ChatSseState::Subscribed {
                                             user_id,
                                             rx,
+                                            presence_rx,
                                             shutdown_rx,
+                                            _presence_guard,
                                         },
                                     ));
                                 }
@@ -2815,7 +3327,47 @@ fn build_chat_sse_stream(
                                     ChatSseState::Subscribed {
                                         user_id,
                                         rx,
+                                        presence_rx,
                                         shutdown_rx,
+                                        _presence_guard,
+                                    },
+                                ));
+                            }
+                            Err(broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                    pres = presence_rx.recv() => {
+                        match pres {
+                            Ok(ev) if ev.recipient_user_id == user_id => {
+                                if let Ok(payload) = serde_json::to_string(&ev) {
+                                    let event = Event::default()
+                                        .event("presence_updated")
+                                        .data(payload);
+                                    return Some((
+                                        Ok::<Event, Infallible>(event),
+                                        ChatSseState::Subscribed {
+                                            user_id,
+                                            rx,
+                                            presence_rx,
+                                            shutdown_rx,
+                                            _presence_guard,
+                                        },
+                                    ));
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                let event = Event::default()
+                                    .event(SSE_RESYNC_EVENT)
+                                    .data(SSE_RESYNC_DATA);
+                                return Some((
+                                    Ok::<Event, Infallible>(event),
+                                    ChatSseState::Subscribed {
+                                        user_id,
+                                        rx,
+                                        presence_rx,
+                                        shutdown_rx,
+                                        _presence_guard,
                                     },
                                 ));
                             }
@@ -2936,8 +3488,17 @@ mod tests {
         let hub = crate::units::util::realtime::RealtimeHub::new();
         let uid = Uuid::from_u128(0x9999);
         let rx = hub.subscribe_chat();
+        let presence_rx = hub.subscribe_presence();
         let shutdown_rx = hub.subscribe_shutdown();
-        let sse = Sse::new(build_chat_sse_stream(uid, 3, rx, shutdown_rx)).into_response();
+        let sse = Sse::new(build_chat_sse_stream(
+            uid,
+            3,
+            rx,
+            presence_rx,
+            shutdown_rx,
+            None,
+        ))
+        .into_response();
         let mut body_stream = sse.into_body().into_data_stream();
 
         // 1. First frame is `event: connected` with totalUnread=3.
@@ -3429,9 +3990,12 @@ mod tests {
         assert_eq!(cleared_val["reactions"], serde_json::json!([]));
     }
 
-    fn build_chat_test_app(
+    fn build_chat_test_app_with_state(
         s3_public_url: Option<&str>,
-    ) -> crate::units::util::middleware::routing::ExpressApp {
+    ) -> (
+        crate::units::util::middleware::routing::ExpressApp,
+        AppState,
+    ) {
         use std::sync::Arc;
         use std::time::Instant;
 
@@ -3478,16 +4042,27 @@ mod tests {
             start_time: Instant::now(),
             images_dir: PathBuf::from("src/images"),
             realtime: RealtimeHub::new(),
+            presence: PresenceHub::new(),
             s3: None,
             sticker_rate_limiter: StickerRateLimiter::new(),
         };
         let router = json_routes()
+            .merge(sse_routes())
             .merge(upload_routes())
             .merge(download_routes())
             .method_not_allowed_fallback(express_not_found_handler)
             .fallback(express_not_found_handler)
-            .with_state(state);
-        ExpressApp::new(router, "http://localhost:3000".to_string())
+            .with_state(state.clone());
+        (
+            ExpressApp::new(router, "http://localhost:3000".to_string()),
+            state,
+        )
+    }
+
+    fn build_chat_test_app(
+        s3_public_url: Option<&str>,
+    ) -> crate::units::util::middleware::routing::ExpressApp {
+        build_chat_test_app_with_state(s3_public_url).0
     }
 
     #[tokio::test]
@@ -3718,6 +4293,9 @@ mod tests {
                 avatar_url: String::new(),
                 role: "member".to_string(),
                 nickname: None,
+                is_online: true,
+                last_seen_at: Some("2026-12-16T16:48:00.000Z".to_string()),
+                online_clients: vec!["web".to_string()],
             },
             ChatParticipantJson {
                 id: peer_id,
@@ -3726,6 +4304,9 @@ mod tests {
                 avatar_url: String::new(),
                 role: "member".to_string(),
                 nickname: None,
+                is_online: false,
+                last_seen_at: None,
+                online_clients: Vec::new(),
             },
         ];
         let conv = ChatConversationDoc {
@@ -4006,6 +4587,9 @@ mod tests {
                 avatar_url: "https://s3.codeandcafe.com/cnc-blog/hieu.png".to_string(),
                 role: "admin".to_string(),
                 nickname: Some("Trưởng nhóm".to_string()),
+                is_online: true,
+                last_seen_at: Some("2026-12-16T16:48:00.000Z".to_string()),
+                online_clients: vec!["mobile".to_string()],
             },
             ChatParticipantJson {
                 id: u2,
@@ -4014,6 +4598,9 @@ mod tests {
                 avatar_url: String::new(),
                 role: "member".to_string(),
                 nickname: None,
+                is_online: false,
+                last_seen_at: None,
+                online_clients: Vec::new(),
             },
         ];
         let conv = ChatConversationDoc {
@@ -4155,5 +4742,296 @@ mod tests {
                 StatusCode::BAD_REQUEST
             );
         }
+    }
+
+    #[test]
+    fn parse_presence_user_ids_deduplicates_caps_at_100_and_rejects_malformed() {
+        let u1 = Uuid::from_u128(1);
+        let u2 = Uuid::from_u128(2);
+        let parsed = parse_presence_user_ids(&format!(" {u1} , , {u2}, {u1} ")).expect("parse ok");
+        assert_eq!(parsed, vec![u1, u2]);
+
+        let over_100: String = (1_u128..=120_u128)
+            .map(|n| Uuid::from_u128(n).to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let capped = parse_presence_user_ids(&over_100).expect("cap ok");
+        assert_eq!(capped.len(), MAX_PRESENCE_QUERY_USER_IDS);
+        assert_eq!(capped[0], Uuid::from_u128(1));
+        assert_eq!(capped[99], Uuid::from_u128(100));
+
+        let err = parse_presence_user_ids(&format!("{u1},not-a-uuid"));
+        assert!(err.is_err());
+        if let Err(e) = err {
+            assert_eq!(e.into_response().status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn presence_endpoints_enforce_auth_validation_cors_and_live_heartbeat_transitions() {
+        use axum::body::to_bytes;
+        use axum::http::{Method, Request};
+
+        let (app, state) = build_chat_test_app_with_state(None);
+        let user_id = Uuid::from_u128(0x550e_8400_e29b_41d4_a716_4466_5544_0077);
+        let token = crate::units::util::middleware::auth::sign_jwt(
+            JwtUser {
+                id: user_id,
+                username: "presence_tester".to_string(),
+                email: "presence@example.test".to_string(),
+            },
+            "chat-sticker-test-secret",
+        )
+        .expect("sign jwt");
+
+        // 1. Unauthenticated requests -> 401 on heartbeat, presence query, and both SSE stream paths.
+        for (method, uri) in [
+            (Method::POST, "/api/Chat/Presence/Heartbeat/"),
+            (Method::GET, "/api/Chat/Presence/"),
+            (Method::GET, "/api/Chat/Stream/?presence=background"),
+            (Method::GET, "/api/Chat/Events/?presence=background"),
+        ] {
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(uri)
+                .body(Body::empty())
+                .expect("req");
+            assert_eq!(
+                app.call(req).await.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for {method} {uri}"
+            );
+        }
+
+        // 2. CORS preflight for keepalive browser fetch succeeds with credentials & echoed headers.
+        let preflight = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/api/chat/presence/heartbeat")
+            .header(header::ORIGIN, "http://localhost:3000")
+            .header(
+                header::ACCESS_CONTROL_REQUEST_HEADERS,
+                "authorization,content-type",
+            )
+            .body(Body::empty())
+            .expect("preflight");
+        let preflight_res = app.call(preflight).await;
+        assert_eq!(preflight_res.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight_res
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+
+        // 3. Invalid client / sessionId rejected with 400 before touching hub or DB.
+        let long_sid = "x".repeat(65);
+        for bad_body in [
+            r#"{"sessionId":"","client":"web","active":true}"#.to_string(),
+            format!(r#"{{"sessionId":"{long_sid}","client":"web","active":true}}"#),
+            r#"{"sessionId":"tab-1","client":"desktop","active":true}"#.to_string(),
+            r#"{"sessionId":"tab\n1","client":"mobile","active":true}"#.to_string(),
+        ] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/chat/presence/heartbeat")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(bad_body.clone()))
+                .expect("bad heartbeat req");
+            assert_eq!(
+                app.call(req).await.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {bad_body}"
+            );
+        }
+
+        // 4. Valid web + mobile heartbeats update PresenceHub and return exact 200 contract.
+        let req_web = Request::builder()
+            .method(Method::POST)
+            .uri("/api/Chat/Presence/Heartbeat/")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"sessionId":"web-tab-1","client":"web","active":true}"#,
+            ))
+            .expect("web heartbeat");
+        let res_web = app.call(req_web).await;
+        assert_eq!(res_web.status(), StatusCode::OK);
+        assert_eq!(
+            res_web
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some(CACHE_CONTROL_PRIVATE_NO_STORE)
+        );
+        let bytes_web = to_bytes(res_web.into_body(), 4096)
+            .await
+            .expect("read web heartbeat body");
+        let json_web: serde_json::Value =
+            serde_json::from_slice(&bytes_web).expect("parse web heartbeat");
+        assert_eq!(json_web["ok"], true);
+        assert_eq!(json_web["userId"], user_id.to_string());
+        assert_eq!(json_web["isOnline"], true);
+        assert_eq!(json_web["onlineClients"], serde_json::json!(["web"]));
+        assert!(json_web["lastSeenAt"].is_string());
+
+        let req_mob = Request::builder()
+            .method(Method::POST)
+            .uri("/api/chat/presence/heartbeat")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"sessionId":"mob-app-1","client":"mobile","active":true}"#,
+            ))
+            .expect("mob heartbeat");
+        let res_mob = app.call(req_mob).await;
+        assert_eq!(res_mob.status(), StatusCode::OK);
+        let bytes_mob = to_bytes(res_mob.into_body(), 4096).await.expect("body");
+        let json_mob: serde_json::Value = serde_json::from_slice(&bytes_mob).expect("json");
+        assert_eq!(
+            json_mob["onlineClients"],
+            serde_json::json!(["mobile", "web"])
+        );
+
+        // Web closes -> still online on mobile (no DB offline write needed).
+        let req_web_off = Request::builder()
+            .method(Method::POST)
+            .uri("/api/chat/presence/heartbeat")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"sessionId":"web-tab-1","client":"web","active":false}"#,
+            ))
+            .expect("web off heartbeat");
+        let res_web_off = app.call(req_web_off).await;
+        assert_eq!(res_web_off.status(), StatusCode::OK);
+        let bytes_web_off = to_bytes(res_web_off.into_body(), 4096).await.expect("body");
+        let json_web_off: serde_json::Value = serde_json::from_slice(&bytes_web_off).expect("json");
+        assert_eq!(json_web_off["isOnline"], true);
+        assert_eq!(json_web_off["onlineClients"], serde_json::json!(["mobile"]));
+        assert!(state.presence.snapshot(user_id).is_online);
+
+        // 5. GET /api/chat/presence rejects bad userIds with 400 before DB.
+        let bad_query_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/chat/presence?userIds=not-a-uuid")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .expect("bad presence query");
+        assert_eq!(
+            app.call(bad_query_req).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_sse_stream_emits_presence_updated_and_unregisters_session_on_drop() {
+        use futures_util::StreamExt;
+
+        use crate::units::util::presence::PresenceClient;
+
+        let (_, state) = build_chat_test_app_with_state(None);
+        let peer_id = Uuid::from_u128(0x7001);
+        let subject_id = Uuid::from_u128(0x7002);
+
+        // Register a foreground session for subject_id.
+        state.presence.heartbeat(
+            subject_id,
+            "tab-live".to_string(),
+            PresenceClient::Web,
+            true,
+        );
+        assert!(state.presence.snapshot(subject_id).is_online);
+
+        // Open peer's SSE stream and subject's guarded SSE stream.
+        let peer_sse = Sse::new(build_chat_sse_stream(
+            peer_id,
+            0,
+            state.realtime.subscribe_chat(),
+            state.realtime.subscribe_presence(),
+            state.realtime.subscribe_shutdown(),
+            None,
+        ))
+        .into_response();
+        let mut peer_stream = peer_sse.into_body().into_data_stream();
+
+        // Drain initial `event: connected` frame.
+        let _ = tokio::time::timeout(Duration::from_secs(2), peer_stream.next())
+            .await
+            .expect("connected frame");
+
+        // Publish presence_updated to peer_id and verify exact SSE event name & camelCase JSON.
+        publish_presence_to_recipients(
+            &state.realtime,
+            &[peer_id],
+            subject_id,
+            true,
+            &["web".to_string()],
+            Some("2026-12-16T16:48:00.000Z"),
+        );
+
+        let pres_frame = tokio::time::timeout(Duration::from_secs(2), peer_stream.next())
+            .await
+            .expect("presence frame timeout")
+            .expect("presence frame item")
+            .expect("presence frame bytes");
+        let pres_txt = String::from_utf8_lossy(&pres_frame);
+        assert!(
+            pres_txt.contains("event: presence_updated"),
+            "expected presence_updated event, got: {pres_txt}"
+        );
+        assert!(
+            pres_txt.contains(&format!(r#""userId":"{subject_id}""#)),
+            "{pres_txt}"
+        );
+        assert!(pres_txt.contains(r#""isOnline":true"#), "{pres_txt}");
+        assert!(
+            pres_txt.contains(r#""onlineClients":["web"]"#),
+            "{pres_txt}"
+        );
+        assert!(
+            pres_txt.contains(r#""lastSeenAt":"2026-12-16T16:48:00.000Z""#),
+            "{pres_txt}"
+        );
+
+        // Dropping a guarded foreground SSE stream immediately unregisters its sessionId.
+        let guard = PresenceStreamGuard {
+            state: state.clone(),
+            user_id: subject_id,
+            session_id: "tab-live".to_string(),
+            shutdown_rx: state.realtime.subscribe_shutdown(),
+        };
+        drop(guard);
+        assert!(
+            !state.presence.snapshot(subject_id).is_online,
+            "expected SSE drop guard to flip session offline immediately"
+        );
+
+        state.realtime.trigger_shutdown();
+    }
+
+    #[tokio::test]
+    async fn presence_sweeper_exits_promptly_on_shutdown() {
+        let (_, state_immediate) = build_chat_test_app_with_state(None);
+        let h1 = spawn_presence_sweeper(state_immediate.clone());
+        state_immediate.realtime.trigger_shutdown();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), h1)
+                .await
+                .is_ok(),
+            "presence sweeper hung on immediate shutdown"
+        );
+
+        let (_, state_parked) = build_chat_test_app_with_state(None);
+        let h2 = spawn_presence_sweeper(state_parked.clone());
+        tokio::task::yield_now().await;
+        state_parked.realtime.trigger_shutdown();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), h2)
+                .await
+                .is_ok(),
+            "presence sweeper hung after parking"
+        );
     }
 }

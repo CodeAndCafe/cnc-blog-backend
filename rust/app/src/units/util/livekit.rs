@@ -273,6 +273,9 @@ mod tests {
             username: "hieulm".to_string(),
             full_name: "Hiếu Lương Minh".to_string(),
             avatar_url: "https://codeandcafe.com/avatar.png".to_string(),
+            is_online: false,
+            last_seen_at: None,
+            online_clients: Vec::new(),
         };
 
         let now = unix_now_secs();
@@ -318,6 +321,9 @@ mod tests {
             username: "minhnguyen".to_string(),
             full_name: "   ".to_string(),
             avatar_url: String::new(),
+            is_online: false,
+            last_seen_at: None,
+            online_clients: Vec::new(),
         };
         let fallback_tok = mint_access_token_at(&cfg, &fallback_user, &room, now).expect("mint");
         let fallback_decoded =

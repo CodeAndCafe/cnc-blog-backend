@@ -9,6 +9,7 @@ pub mod handlers;
 pub mod livekit;
 pub mod middleware;
 pub mod models;
+pub mod presence;
 pub mod realtime;
 pub mod s3;
 pub mod state;
@@ -103,6 +104,7 @@ pub async fn init_express_app() -> Result<(ExpressApp, realtime::RealtimeHub), S
     let realtime = app_state.realtime.clone();
     let cors_origin = app_state.config.cors_origin.clone();
     let _reaper = handlers::calls::spawn_call_reaper(app_state.clone());
+    let _presence_sweeper = handlers::chat::spawn_presence_sweeper(app_state.clone());
     let router = build_app_router(app_state);
     Ok((ExpressApp::new(router, cors_origin), realtime))
 }

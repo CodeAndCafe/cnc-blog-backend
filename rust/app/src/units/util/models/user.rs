@@ -1,5 +1,7 @@
 //! PostgreSQL `users` table model and parameterized query helpers.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use deadpool_postgres::GenericClient;
 use serde::{Deserialize, Serialize};
@@ -10,7 +12,7 @@ use super::super::db::PgPool;
 use super::super::error::AppError;
 
 const USER_SELECT_COLUMNS: &str = "id, username, email, password, full_name, date_of_birth, \
-    avatar_image_url, auth_provider, auth_provider_id, is_sso_user, created_at, updated_at, version";
+    avatar_image_url, auth_provider, auth_provider_id, is_sso_user, last_seen_at, created_at, updated_at, version";
 
 const MAX_IMAGE_URL_CHARS: usize = 2_048;
 
@@ -85,6 +87,12 @@ pub struct UserDoc {
     pub auth_provider_id: Option<String>,
     #[serde(rename = "isSSOUser", default)]
     pub is_sso_user: bool,
+    #[serde(
+        rename = "lastSeenAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_seen_at: Option<DateTime<Utc>>,
     #[serde(rename = "createdAt", default)]
     pub created_at: DateTime<Utc>,
     #[serde(rename = "updatedAt", default)]
@@ -119,6 +127,10 @@ impl UserDoc {
                 .ok()
                 .flatten(),
             is_sso_user: row.try_get::<_, bool>("is_sso_user").unwrap_or(false),
+            last_seen_at: row
+                .try_get::<_, Option<DateTime<Utc>>>("last_seen_at")
+                .ok()
+                .flatten(),
             created_at: row
                 .try_get::<_, DateTime<Utc>>("created_at")
                 .unwrap_or(DateTime::UNIX_EPOCH),
@@ -392,6 +404,97 @@ impl UserDoc {
     ) -> Result<(), AppError> {
         let client = pool.get().await?;
         Self::update_profile_sync_client(&client, id, full_name, avatar_url).await
+    }
+
+    /// Update `users.last_seen_at = NOW()` for a single user and return the persisted timestamp.
+    pub async fn touch_last_seen_at_client(
+        client: &impl GenericClient,
+        user_id: Uuid,
+    ) -> Result<Option<DateTime<Utc>>, AppError> {
+        let row = client
+            .query_opt(
+                "UPDATE users SET last_seen_at = NOW() WHERE id = $1 RETURNING last_seen_at",
+                &[&user_id],
+            )
+            .await?;
+        Ok(row.and_then(|r| r.try_get::<_, Option<DateTime<Utc>>>(0).ok().flatten()))
+    }
+
+    /// Update `users.last_seen_at = NOW()` for a single user using the pool.
+    pub async fn touch_last_seen_at(
+        pool: &PgPool,
+        user_id: Uuid,
+    ) -> Result<Option<DateTime<Utc>>, AppError> {
+        let client = pool.get().await?;
+        Self::touch_last_seen_at_client(&client, user_id).await
+    }
+
+    /// Batch-update `users.last_seen_at = NOW()` for multiple users (used by the presence sweeper).
+    pub async fn touch_last_seen_at_batch_client(
+        client: &impl GenericClient,
+        user_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, DateTime<Utc>>, AppError> {
+        if user_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = client
+            .query(
+                "UPDATE users SET last_seen_at = NOW() WHERE id = ANY($1) RETURNING id, last_seen_at",
+                &[&user_ids],
+            )
+            .await?;
+        let mut updated = HashMap::with_capacity(rows.len());
+        for row in rows {
+            if let (Ok(id), Ok(Some(ts))) = (
+                row.try_get::<_, Uuid>("id"),
+                row.try_get::<_, Option<DateTime<Utc>>>("last_seen_at"),
+            ) {
+                updated.insert(id, ts);
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Fetch `users.last_seen_at` for a single user.
+    pub async fn find_last_seen_at(
+        pool: &PgPool,
+        user_id: Uuid,
+    ) -> Result<Option<DateTime<Utc>>, AppError> {
+        let client = pool.get().await?;
+        let row = client
+            .query_opt(
+                "SELECT last_seen_at FROM users WHERE id = $1 LIMIT 1",
+                &[&user_id],
+            )
+            .await?;
+        Ok(row.and_then(|r| r.try_get::<_, Option<DateTime<Utc>>>(0).ok().flatten()))
+    }
+
+    /// Batch-fetch `users.last_seen_at` for a slice of user UUIDs.
+    pub async fn list_last_seen_at_client(
+        client: &impl GenericClient,
+        user_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Option<DateTime<Utc>>>, AppError> {
+        if user_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = client
+            .query(
+                "SELECT id, last_seen_at FROM users WHERE id = ANY($1)",
+                &[&user_ids],
+            )
+            .await?;
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in rows {
+            if let Ok(id) = row.try_get::<_, Uuid>("id") {
+                let ts = row
+                    .try_get::<_, Option<DateTime<Utc>>>("last_seen_at")
+                    .ok()
+                    .flatten();
+                out.insert(id, ts);
+            }
+        }
+        Ok(out)
     }
 }
 

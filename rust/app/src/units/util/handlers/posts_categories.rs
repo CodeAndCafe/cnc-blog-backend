@@ -2173,6 +2173,7 @@ mod tests {
             start_time: Instant::now(),
             images_dir: PathBuf::from("src/images"),
             realtime: RealtimeHub::new(),
+            presence: crate::units::util::presence::PresenceHub::new(),
             s3: None,
             sticker_rate_limiter: crate::units::util::stickers::StickerRateLimiter::new(),
         };
@@ -2272,6 +2273,7 @@ mod tests {
             start_time: Instant::now(),
             images_dir: PathBuf::from("src/images"),
             realtime: RealtimeHub::new(),
+            presence: crate::units::util::presence::PresenceHub::new(),
             s3: None,
             sticker_rate_limiter: crate::units::util::stickers::StickerRateLimiter::new(),
         };

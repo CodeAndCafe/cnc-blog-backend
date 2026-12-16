@@ -173,13 +173,15 @@ async fn resolve_initiator_fallback_if_missing(
 }
 
 async fn load_call_view_for_viewer_client(
+    state: &AppState,
     client: &impl GenericClient,
     conv: &ChatConversationDoc,
     call: &ChatCallDoc,
     viewer_user_id: Uuid,
 ) -> Result<ChatCallViewJson, AppError> {
-    let members_map =
+    let mut members_map =
         ChatConversationDoc::list_members_for_conversations_client(client, &[conv.id]).await?;
+    state.presence.hydrate_participants_map(&mut members_map);
     let conv_members = members_map.get(&conv.id).map_or(&[][..], Vec::as_slice);
     let participants_map =
         ChatCallDoc::list_participants_for_calls_client(client, &[call.id]).await?;
@@ -212,8 +214,9 @@ async fn broadcast_call_event_with_client(
     caller_id: Option<Uuid>,
     kind: &'static str,
 ) -> Result<ChatCallViewJson, AppError> {
-    let members_map =
+    let mut members_map =
         ChatConversationDoc::list_members_for_conversations_client(client, &[conv.id]).await?;
+    state.presence.hydrate_participants_map(&mut members_map);
     let conv_members = members_map.get(&conv.id).map_or(&[][..], Vec::as_slice);
     let participants_map =
         ChatCallDoc::list_participants_for_calls_client(client, &[call.id]).await?;
@@ -424,8 +427,9 @@ async fn list_active_calls(
 
     let conv_ids: Vec<Uuid> = live_rows.iter().map(|(_, conv)| conv.id).collect();
     let call_ids: Vec<Uuid> = live_rows.iter().map(|(call, _)| call.id).collect();
-    let members_map =
+    let mut members_map =
         ChatConversationDoc::list_members_for_conversations_client(&client, &conv_ids).await?;
+    state.presence.hydrate_participants_map(&mut members_map);
     let participants_map =
         ChatCallDoc::list_participants_for_calls_client(&client, &call_ids).await?;
 
@@ -482,9 +486,9 @@ async fn get_conversation_active_call(
     let conv = require_conversation_member_client(&client, conv_id, auth_user.id).await?;
 
     let call_view = match ChatCallDoc::find_live_for_conversation_client(&client, conv_id).await? {
-        Some(call) => {
-            Some(load_call_view_for_viewer_client(&client, &conv, &call, auth_user.id).await?)
-        }
+        Some(call) => Some(
+            load_call_view_for_viewer_client(&state, &client, &conv, &call, auth_user.id).await?,
+        ),
         None => None,
     };
 
@@ -672,7 +676,7 @@ async fn decline_call(
             ));
         }
         CallMutationOutcome::AlreadyTerminal(call) | CallMutationOutcome::NoOp(call) => {
-            load_call_view_for_viewer_client(&client, &conv, &call, auth_user.id).await?
+            load_call_view_for_viewer_client(&state, &client, &conv, &call, auth_user.id).await?
         }
         CallMutationOutcome::Updated(call) => match broadcast_call_event_with_client(
             &state,
@@ -737,7 +741,7 @@ async fn leave_call(
             ));
         }
         CallMutationOutcome::AlreadyTerminal(call) | CallMutationOutcome::NoOp(call) => {
-            load_call_view_for_viewer_client(&client, &conv, &call, auth_user.id).await?
+            load_call_view_for_viewer_client(&state, &client, &conv, &call, auth_user.id).await?
         }
         CallMutationOutcome::Updated(call) => match broadcast_call_event_with_client(
             &state,
@@ -817,7 +821,7 @@ async fn end_call(
         CallMutationOutcome::AlreadyTerminal(call)
         | CallMutationOutcome::NoOp(call)
         | CallMutationOutcome::Updated(call) => {
-            load_call_view_for_viewer_client(&client, &conv, &call, auth_user.id).await?
+            load_call_view_for_viewer_client(&state, &client, &conv, &call, auth_user.id).await?
         }
         CallMutationOutcome::Finalized(call) => {
             finalize_and_broadcast_call(&state, &mut client, &conv, &call, Some(auth_user.id)).await
@@ -1152,6 +1156,7 @@ mod tests {
             start_time: Instant::now(),
             images_dir: PathBuf::from("src/images"),
             realtime: RealtimeHub::new(),
+            presence: crate::units::util::presence::PresenceHub::new(),
             s3: None,
             sticker_rate_limiter: crate::units::util::stickers::StickerRateLimiter::new(),
         };
