@@ -3102,6 +3102,7 @@ mod tests {
             .expect("read stickers body");
         let json: serde_json::Value =
             serde_json::from_slice(&bytes).expect("parse stickers response");
+        assert_eq!(json["packs"].as_array().map(Vec::len), Some(3));
         assert_eq!(json["packs"][0]["id"], "capybara");
         assert_eq!(json["packs"][0]["name"], "Capybara Chill");
         assert_eq!(
@@ -3110,6 +3111,16 @@ mod tests {
         );
         assert_eq!(
             json["packs"][0]["stickers"].as_array().map(Vec::len),
+            Some(20)
+        );
+        assert_eq!(json["packs"][1]["id"], "cat_meme");
+        assert_eq!(
+            json["packs"][1]["stickers"].as_array().map(Vec::len),
+            Some(12)
+        );
+        assert_eq!(json["packs"][2]["id"], "husky");
+        assert_eq!(
+            json["packs"][2]["stickers"].as_array().map(Vec::len),
             Some(12)
         );
 

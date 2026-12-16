@@ -19,6 +19,24 @@ pub const CAPYBARA_PACK_NAME: &str = "Capybara Chill";
 /// Default icon sticker ID for the Capybara Chill pack.
 pub const CAPYBARA_PACK_ICON_ID: &str = "hi";
 
+/// Canonical pack ID for the Internet Cat Meme sticker pack.
+pub const CAT_MEME_PACK_ID: &str = "cat_meme";
+
+/// Canonical pack display name for Cat Meme pack.
+pub const CAT_MEME_PACK_NAME: &str = "Mèo Meme";
+
+/// Default icon sticker ID for the Cat Meme pack.
+pub const CAT_MEME_PACK_ICON_ID: &str = "huh";
+
+/// Canonical pack ID for the Siberian Husky sticker pack.
+pub const HUSKY_PACK_ID: &str = "husky";
+
+/// Canonical pack display name for Husky pack.
+pub const HUSKY_PACK_NAME: &str = "Husky Ngáo";
+
+/// Default icon sticker ID for the Husky pack.
+pub const HUSKY_PACK_ICON_ID: &str = "derp";
+
 /// Intrinsic sticker image dimensions (square 512x512 WebP).
 pub const STICKER_IMAGE_WIDTH: u32 = 512;
 pub const STICKER_IMAGE_HEIGHT: u32 = 512;
@@ -230,15 +248,372 @@ pub const CAPYBARA_STICKERS: &[StickerSpec] = &[
         width: STICKER_IMAGE_WIDTH,
         height: STICKER_IMAGE_HEIGHT,
     },
+    StickerSpec {
+        pack_id: CAPYBARA_PACK_ID,
+        id: "thumbs_down",
+        label_vi: "Không ổn",
+        label_en: "Nope",
+        label_ja: "ムリ",
+        keywords: &["no", "nope", "khong", "khong on", "reject", "thumbs down"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: CAPYBARA_PACK_ID,
+        id: "thinking",
+        label_vi: "Để xem...",
+        label_en: "Hmm...",
+        label_ja: "うーん",
+        keywords: &["think", "hmm", "de xem", "suy nghi", "wonder"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: CAPYBARA_PACK_ID,
+        id: "cool",
+        label_vi: "Quá đỉnh",
+        label_en: "Cool",
+        label_ja: "イケてる",
+        keywords: &["cool", "sunglasses", "dinh", "ngau", "pro", "swag"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: CAPYBARA_PACK_ID,
+        id: "hungry",
+        label_vi: "Đói quá",
+        label_en: "Hungry",
+        label_ja: "お腹すいた",
+        keywords: &["hungry", "eat", "food", "doi", "an", "com"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: CAPYBARA_PACK_ID,
+        id: "sorry",
+        label_vi: "Xin lỗi nha",
+        label_en: "Sorry",
+        label_ja: "ごめんね",
+        keywords: &["sorry", "apologize", "xin loi", "forgive", "bow"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: CAPYBARA_PACK_ID,
+        id: "working",
+        label_vi: "Chạy deadline",
+        label_en: "Grinding",
+        label_ja: "残業中",
+        keywords: &["work", "deadline", "code", "busy", "laptop", "panic"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: CAPYBARA_PACK_ID,
+        id: "money",
+        label_vi: "Lương về!",
+        label_en: "Payday!",
+        label_ja: "給料日！",
+        keywords: &["money", "rich", "payday", "luong", "tien", "cash"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: CAPYBARA_PACK_ID,
+        id: "mindblown",
+        label_vi: "Ủa alo?!",
+        label_en: "Mind Blown",
+        label_ja: "頭パンク",
+        keywords: &["mindblown", "wow", "ua alo", "soc", "explode", "brain"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+];
+
+/// Exact 12 Internet Cat Meme stickers matching shared SeaweedFS S3 assets 1:1.
+pub const CAT_MEME_STICKERS: &[StickerSpec] = &[
+    StickerSpec {
+        pack_id: CAT_MEME_PACK_ID,
+        id: "huh",
+        label_vi: "Hả??",
+        label_en: "Huh?!",
+        label_ja: "はぁ？",
+        keywords: &["huh", "cat", "meo", "ha", "confused", "meme"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: CAT_MEME_PACK_ID,
+        id: "crying_thumbs_up",
+        label_vi: "Ổn mà...",
+        label_en: "I'm Fine",
+        label_ja: "大丈夫...",
+        keywords: &["cry", "fine", "on ma", "khoc", "thumbs up", "sad", "meo"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: CAT_MEME_PACK_ID,
+        id: "smug",
+        label_vi: "Chắc chưa?",
+        label_en: "Smug",
+        label_ja: "ドヤ顔",
+        keywords: &["smug", "chac chua", "salad", "cat", "meme", "smirk"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: CAT_MEME_PACK_ID,
+        id: "side_eye",
+        label_vi: "Nhìn gì?",
+        label_en: "Side Eye",
+        label_ja: "ジト目",
+        keywords: &["side eye", "sus", "nhin gi", "lieu", "judge", "meo"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: CAT_MEME_PACK_ID,
+        id: "scream",
+        label_vi: "Á á á!",
+        label_en: "AAAA!",
+        label_ja: "ぎゃー！",
+        keywords: &["scream", "panic", "het", "so", "aaa", "cat", "meme"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: CAT_MEME_PACK_ID,
+        id: "pop_cat",
+        label_vi: "Măm măm",
+        label_en: "Pop!",
+        label_ja: "パクッ",
+        keywords: &["pop", "popcat", "mam mam", "eat", "mouth", "meo"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: CAT_MEME_PACK_ID,
+        id: "polite",
+        label_vi: "Dạ vâng",
+        label_en: "Polite",
+        label_ja: "かしこまり",
+        keywords: &["polite", "da vang", "awkward", "smile", "beluga", "meo"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: CAT_MEME_PACK_ID,
+        id: "ban_hammer",
+        label_vi: "Gõ đầu!",
+        label_en: "Bonk!",
+        label_ja: "ボンク！",
+        keywords: &["bonk", "hammer", "go dau", "ban", "angry", "meo"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: CAT_MEME_PACK_ID,
+        id: "vibing",
+        label_vi: "Quẩy nhạc",
+        label_en: "Vibing",
+        label_ja: "ノリノリ",
+        keywords: &[
+            "vibe",
+            "vibing",
+            "music",
+            "nhac",
+            "chill",
+            "headphone",
+            "meo",
+        ],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: CAT_MEME_PACK_ID,
+        id: "loading",
+        label_vi: "Đang load...",
+        label_en: "Loading...",
+        label_ja: "処理中...",
+        keywords: &["loading", "lag", "blank", "brain", "dang load", "meo"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: CAT_MEME_PACK_ID,
+        id: "rich",
+        label_vi: "Đại gia",
+        label_en: "Rich Cat",
+        label_ja: "お金持ち",
+        keywords: &["rich", "cash", "dai gia", "tien", "boss", "cool", "meo"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: CAT_MEME_PACK_ID,
+        id: "dead_inside",
+        label_vi: "Hết cứu",
+        label_en: "Done",
+        label_ja: "もう無理",
+        keywords: &["dead", "tired", "het cuu", "met", "done", "ghost", "meo"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+];
+
+/// Exact 12 Siberian Husky stickers matching shared SeaweedFS S3 assets 1:1.
+pub const HUSKY_STICKERS: &[StickerSpec] = &[
+    StickerSpec {
+        pack_id: HUSKY_PACK_ID,
+        id: "derp",
+        label_vi: "Ngáo ngơ",
+        label_en: "Derp",
+        label_ja: "アホ顔",
+        keywords: &["derp", "husky", "ngao", "dog", "silly", "tongue"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: HUSKY_PACK_ID,
+        id: "awoo",
+        label_vi: "Gâu ù ù!",
+        label_en: "Awoo!",
+        label_ja: "アオーン！",
+        keywords: &["awoo", "howl", "gau", "sing", "husky", "dog"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: HUSKY_PACK_ID,
+        id: "judge",
+        label_vi: "Chê nha",
+        label_en: "Judging",
+        label_ja: "ジト目",
+        keywords: &["judge", "che", "deadpan", "bruh", "husky", "dog"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: HUSKY_PACK_ID,
+        id: "happy",
+        label_vi: "Mừng quá!",
+        label_en: "Yay!",
+        label_ja: "うれしい！",
+        keywords: &["happy", "yay", "mung", "vui", "excited", "husky"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: HUSKY_PACK_ID,
+        id: "shock",
+        label_vi: "Cái gì cơ?!",
+        label_en: "Whaaat?!",
+        label_ja: "マジで！？",
+        keywords: &["shock", "what", "cai gi co", "wow", "surprised", "husky"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: HUSKY_PACK_ID,
+        id: "dramatic",
+        label_vi: "Ôi trời ơi!",
+        label_en: "Dramatic",
+        label_ja: "オーマイガー",
+        keywords: &["dramatic", "faint", "oi troi oi", "drama", "omg", "husky"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: HUSKY_PACK_ID,
+        id: "beg",
+        label_vi: "Cho miếng đi",
+        label_en: "Please!",
+        label_ja: "ちょうだい",
+        keywords: &[
+            "beg",
+            "please",
+            "xin",
+            "cho mieng di",
+            "puppy eyes",
+            "husky",
+        ],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: HUSKY_PACK_ID,
+        id: "sleep",
+        label_vi: "Khò khò",
+        label_en: "Zzz...",
+        label_ja: "ぐーぐー",
+        keywords: &["sleep", "zzz", "kho kho", "ngu", "nap", "husky"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: HUSKY_PACK_ID,
+        id: "rage",
+        label_vi: "Cọc rồi nha",
+        label_en: "Spicy!",
+        label_ja: "おこ！",
+        keywords: &["rage", "angry", "coc", "gian", "mad", "husky"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: HUSKY_PACK_ID,
+        id: "love",
+        label_vi: "Yêu lắm",
+        label_en: "Love u!",
+        label_ja: "だいすき",
+        keywords: &["love", "heart", "yeu", "tim", "hug", "husky"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: HUSKY_PACK_ID,
+        id: "zoomies",
+        label_vi: "Chạy lẹ!",
+        label_en: "Zoomies!",
+        label_ja: "爆走！",
+        keywords: &["zoomies", "run", "chay le", "fast", "speed", "husky"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
+    StickerSpec {
+        pack_id: HUSKY_PACK_ID,
+        id: "ok_boss",
+        label_vi: "Rõ thưa sếp",
+        label_en: "Roger!",
+        label_ja: "了解！",
+        keywords: &["ok", "roger", "salute", "ro thua sep", "yes", "husky"],
+        width: STICKER_IMAGE_WIDTH,
+        height: STICKER_IMAGE_HEIGHT,
+    },
 ];
 
 /// All static sticker packs served by the backend.
-pub const STICKER_PACKS: &[StickerPackSpec] = &[StickerPackSpec {
-    id: CAPYBARA_PACK_ID,
-    name: CAPYBARA_PACK_NAME,
-    icon_sticker_id: CAPYBARA_PACK_ICON_ID,
-    stickers: CAPYBARA_STICKERS,
-}];
+pub const STICKER_PACKS: &[StickerPackSpec] = &[
+    StickerPackSpec {
+        id: CAPYBARA_PACK_ID,
+        name: CAPYBARA_PACK_NAME,
+        icon_sticker_id: CAPYBARA_PACK_ICON_ID,
+        stickers: CAPYBARA_STICKERS,
+    },
+    StickerPackSpec {
+        id: CAT_MEME_PACK_ID,
+        name: CAT_MEME_PACK_NAME,
+        icon_sticker_id: CAT_MEME_PACK_ICON_ID,
+        stickers: CAT_MEME_STICKERS,
+    },
+    StickerPackSpec {
+        id: HUSKY_PACK_ID,
+        name: HUSKY_PACK_NAME,
+        icon_sticker_id: HUSKY_PACK_ICON_ID,
+        stickers: HUSKY_STICKERS,
+    },
+];
 
 /// Resolve the canonical sticker CDN base URL (no trailing `/`), falling back to
 /// `DEFAULT_STICKER_BASE_URL` when `s3_public_url` is unset or blank.
@@ -464,44 +839,105 @@ mod tests {
         );
 
         let catalog = build_sticker_catalog_response(&base);
-        assert_eq!(catalog.packs.len(), 1);
-        let pack = &catalog.packs[0];
-        assert_eq!(pack.id, "capybara");
-        assert_eq!(pack.name, "Capybara Chill");
-        assert_eq!(
-            pack.icon_url,
-            "https://s3.codeandcafe.com/cnc-blog/stickers/capybara/hi.webp"
-        );
+        assert_eq!(catalog.packs.len(), 3);
 
-        let expected_ids = [
-            "hi", "love", "haha", "coffee", "ok", "cry", "shocked", "sleepy", "angry", "chill",
-            "party", "shy",
+        let expected_packs: [(&str, &str, &str, &[&str]); 3] = [
+            (
+                "capybara",
+                "Capybara Chill",
+                "hi",
+                &[
+                    "hi",
+                    "love",
+                    "haha",
+                    "coffee",
+                    "ok",
+                    "cry",
+                    "shocked",
+                    "sleepy",
+                    "angry",
+                    "chill",
+                    "party",
+                    "shy",
+                    "thumbs_down",
+                    "thinking",
+                    "cool",
+                    "hungry",
+                    "sorry",
+                    "working",
+                    "money",
+                    "mindblown",
+                ],
+            ),
+            (
+                "cat_meme",
+                "Mèo Meme",
+                "huh",
+                &[
+                    "huh",
+                    "crying_thumbs_up",
+                    "smug",
+                    "side_eye",
+                    "scream",
+                    "pop_cat",
+                    "polite",
+                    "ban_hammer",
+                    "vibing",
+                    "loading",
+                    "rich",
+                    "dead_inside",
+                ],
+            ),
+            (
+                "husky",
+                "Husky Ngáo",
+                "derp",
+                &[
+                    "derp", "awoo", "judge", "happy", "shock", "dramatic", "beg", "sleep", "rage",
+                    "love", "zoomies", "ok_boss",
+                ],
+            ),
         ];
-        assert_eq!(pack.stickers.len(), expected_ids.len());
 
-        for (sticker, expected_id) in pack.stickers.iter().zip(expected_ids.iter()) {
-            assert_eq!(sticker.id, *expected_id);
-            assert_eq!(sticker.pack_id, "capybara");
+        for (pack, (exp_id, exp_name, exp_icon, exp_ids)) in
+            catalog.packs.iter().zip(expected_packs.iter())
+        {
+            assert_eq!(pack.id, *exp_id);
+            assert_eq!(pack.name, *exp_name);
             assert_eq!(
-                sticker.url,
-                format!("https://s3.codeandcafe.com/cnc-blog/stickers/capybara/{expected_id}.webp")
+                pack.icon_url,
+                format!("https://s3.codeandcafe.com/cnc-blog/stickers/{exp_id}/{exp_icon}.webp")
             );
-            assert_eq!(sticker.width, 512);
-            assert_eq!(sticker.height, 512);
-            assert!(!sticker.label.vi.is_empty());
-            assert!(!sticker.label.en.is_empty());
-            assert!(!sticker.label.ja.is_empty());
-            assert!(
-                !sticker.label.vi.contains('—') && !sticker.label.vi.contains('–'),
-                "Vietnamese label must not contain em/en dashes: {}",
-                sticker.label.vi
-            );
-            assert!(!sticker.keywords.is_empty());
+            assert_eq!(pack.stickers.len(), exp_ids.len());
+
+            for (sticker, expected_id) in pack.stickers.iter().zip(exp_ids.iter()) {
+                assert_eq!(sticker.id, *expected_id);
+                assert_eq!(sticker.pack_id, *exp_id);
+                assert_eq!(
+                    sticker.url,
+                    format!(
+                        "https://s3.codeandcafe.com/cnc-blog/stickers/{exp_id}/{expected_id}.webp"
+                    )
+                );
+                assert_eq!(sticker.width, 512);
+                assert_eq!(sticker.height, 512);
+                assert!(!sticker.label.vi.is_empty());
+                assert!(!sticker.label.en.is_empty());
+                assert!(!sticker.label.ja.is_empty());
+                assert!(
+                    !sticker.label.vi.contains('—') && !sticker.label.vi.contains('–'),
+                    "Vietnamese label must not contain em/en dashes: {}",
+                    sticker.label.vi
+                );
+                assert!(!sticker.keywords.is_empty());
+            }
         }
 
         // Verify JSON casing matches frontend & mobile contract.
         let json_val = serde_json::to_value(&catalog).expect("serialize catalog");
         assert_eq!(json_val["packs"][0]["id"], "capybara");
+        assert_eq!(json_val["packs"][1]["id"], "cat_meme");
+        assert_eq!(json_val["packs"][2]["id"], "husky");
         assert_eq!(
             json_val["packs"][0]["iconUrl"],
             "https://s3.codeandcafe.com/cnc-blog/stickers/capybara/hi.webp"
@@ -518,6 +954,9 @@ mod tests {
     #[test]
     fn find_and_hydrate_sticker_rejects_unknown_pack_or_id() {
         assert!(find_sticker("capybara", "coffee").is_some());
+        assert!(find_sticker("capybara", "working").is_some());
+        assert!(find_sticker("cat_meme", "huh").is_some());
+        assert!(find_sticker("husky", "derp").is_some());
         assert!(find_sticker("capybara", "unknown").is_none());
         assert!(find_sticker("other-pack", "hi").is_none());
         assert!(find_sticker("CAPYBARA", "hi").is_none());
