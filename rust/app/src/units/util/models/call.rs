@@ -554,6 +554,7 @@ impl ChatCallDoc {
                     cc.id, cc.conversation_id, cc.room_name, cc.call_type, cc.status, \
                     cc.initiator_id, cc.started_at, cc.answered_at, cc.ended_at, cc.end_reason, \
                     conv.kind AS conv_kind, conv.title AS conv_title, \
+                    conv.avatar_url AS conv_avatar_url, \
                     conv.last_message_preview AS conv_last_message_preview, \
                     conv.last_message_sender_id AS conv_last_message_sender_id, \
                     conv.last_message_at AS conv_last_message_at, \
@@ -575,6 +576,7 @@ impl ChatCallDoc {
                 id: call.conversation_id,
                 kind: row.try_get("conv_kind").unwrap_or_default(),
                 title: row.try_get("conv_title").unwrap_or_default(),
+                avatar_url: row.try_get("conv_avatar_url").unwrap_or_default(),
                 last_message_preview: row.try_get("conv_last_message_preview").unwrap_or_default(),
                 last_message_sender_id: row.try_get("conv_last_message_sender_id").ok().flatten(),
                 last_message_at: row
@@ -1449,6 +1451,7 @@ mod tests {
             id: Uuid::from_u128(10),
             kind: "direct".to_string(),
             title: String::new(),
+            avatar_url: String::new(),
             last_message_preview: String::new(),
             last_message_sender_id: None,
             last_message_at: dt,
@@ -1462,6 +1465,7 @@ mod tests {
                 full_name: "Hiếu Lương Minh".to_string(),
                 avatar_url: "https://example.com/hieu.png".to_string(),
                 role: "member".to_string(),
+                nickname: None,
             },
             ChatParticipantJson {
                 id: u_minh,
@@ -1469,6 +1473,7 @@ mod tests {
                 full_name: "Minh Nguyễn".to_string(),
                 avatar_url: "javascript:alert(1)".to_string(),
                 role: "member".to_string(),
+                nickname: None,
             },
         ];
         let participants = vec![

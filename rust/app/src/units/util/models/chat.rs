@@ -12,14 +12,15 @@ use uuid::Uuid;
 
 use super::super::db::PgPool;
 use super::super::error::AppError;
-use super::super::stickers::{
-    ChatStickerDto, DEFAULT_STICKER_BASE_URL, StickerSpec, hydrate_chat_sticker,
-};
+#[cfg(test)]
+use super::super::stickers::DEFAULT_STICKER_BASE_URL;
+use super::super::stickers::{ChatStickerDto, StickerSpec, hydrate_chat_sticker};
 use super::user::{UserDoc, sanitize_image_url};
 use super::{format_js_iso, generate_uuid};
 
 pub const MAX_CHAT_MESSAGE_CHARS: usize = 4_000;
 pub const MAX_GROUP_TITLE_CHARS: usize = 80;
+pub const MAX_MEMBER_NICKNAME_CHARS: usize = 64;
 pub const MAX_GROUP_MEMBERS: usize = 50;
 pub const MAX_EMOJI_SCALARS: usize = 16;
 pub const MAX_EMOJI_UTF8_BYTES: usize = 32;
@@ -27,7 +28,7 @@ pub const MAX_DISTINCT_REACTIONS_PER_MESSAGE: usize = 20;
 const MAX_ATTACHMENT_FILENAME_CHARS: usize = 180;
 const MAX_PREVIEW_CHARS: usize = 140;
 
-const CONVERSATION_SELECT_COLUMNS: &str = "id, kind, title, last_message_preview, \
+const CONVERSATION_SELECT_COLUMNS: &str = "id, kind, title, avatar_url, last_message_preview, \
     last_message_sender_id, last_message_at, created_at, updated_at";
 
 const MESSAGE_SELECT_COLUMNS: &str = "id, conversation_id, sender_id, sender_username, \
@@ -48,6 +49,18 @@ pub struct ChatParticipantJson {
     pub full_name: String,
     pub avatar_url: String,
     pub role: String,
+    pub nickname: Option<String>,
+}
+
+/// Sender profile embedded inside a `ChatMessageViewJson` (hydrated with conversation-scoped `nickname`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessageSenderJson {
+    pub id: Uuid,
+    pub username: String,
+    pub full_name: String,
+    pub avatar_url: String,
+    pub nickname: Option<String>,
 }
 
 /// Compact user profile for the chat directory, DM `peerUser`, and message `sender`.
@@ -119,7 +132,7 @@ pub struct ChatReactionSummaryJson {
 pub struct ChatMessageViewJson {
     pub id: Uuid,
     pub conversation_id: Uuid,
-    pub sender: ChatUserDirectoryJson,
+    pub sender: ChatMessageSenderJson,
     pub content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared_post: Option<SharedPostPreviewJson>,
@@ -139,6 +152,7 @@ pub struct ChatConversationViewJson {
     pub id: Uuid,
     pub kind: String,
     pub title: String,
+    pub avatar_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_user: Option<ChatUserDirectoryJson>,
     pub members: Vec<ChatParticipantJson>,
@@ -158,6 +172,7 @@ pub struct ChatConversationDoc {
     pub id: Uuid,
     pub kind: String,
     pub title: String,
+    pub avatar_url: String,
     pub last_message_preview: String,
     pub last_message_sender_id: Option<Uuid>,
     pub last_message_at: DateTime<Utc>,
@@ -240,6 +255,32 @@ pub fn direct_pair_key(a: Uuid, b: Uuid) -> String {
     } else {
         format!("{b}:{a}")
     }
+}
+
+/// Convert a stored DB text string into `None` when empty/whitespace-only or `Some(trimmed)`.
+fn non_empty_trimmed_option(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Sanitize a group chat member nickname: strip control characters, trim whitespace, treat
+/// `None` / empty as clear (`""`), and reject inputs exceeding `MAX_MEMBER_NICKNAME_CHARS` (64).
+pub fn sanitize_member_nickname(raw: Option<&str>) -> Result<String, AppError> {
+    let Some(raw_str) = raw else {
+        return Ok(String::new());
+    };
+    let cleaned: String = raw_str.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().count() > MAX_MEMBER_NICKNAME_CHARS {
+        return Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            format!("Member nickname must be at most {MAX_MEMBER_NICKNAME_CHARS} characters"),
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Sanitize a plain-text group chat title (strip control chars, collapse whitespace, `1..=80` chars).
@@ -502,6 +543,7 @@ impl ChatConversationDoc {
             id: row.try_get("id").unwrap_or_else(|_| Uuid::nil()),
             kind: row.try_get("kind").unwrap_or_default(),
             title: row.try_get("title").unwrap_or_default(),
+            avatar_url: row.try_get("avatar_url").unwrap_or_default(),
             last_message_preview: row.try_get("last_message_preview").unwrap_or_default(),
             last_message_sender_id: row.try_get("last_message_sender_id").ok().flatten(),
             last_message_at: row
@@ -518,6 +560,7 @@ impl ChatConversationDoc {
             id: row.try_get("conv_id").unwrap_or_else(|_| Uuid::nil()),
             kind: row.try_get("conv_kind").unwrap_or_default(),
             title: row.try_get("conv_title").unwrap_or_default(),
+            avatar_url: row.try_get("conv_avatar_url").unwrap_or_default(),
             last_message_preview: row.try_get("conv_last_message_preview").unwrap_or_default(),
             last_message_sender_id: row.try_get("conv_last_message_sender_id").ok().flatten(),
             last_message_at: row
@@ -568,10 +611,22 @@ impl ChatConversationDoc {
             self.title.clone()
         };
 
+        let avatar_url = if self.kind == "group" {
+            let sanitized = sanitize_image_url(&self.avatar_url);
+            if sanitized.is_empty() {
+                None
+            } else {
+                Some(sanitized)
+            }
+        } else {
+            None
+        };
+
         ChatConversationViewJson {
             id: self.id,
             kind: self.kind.clone(),
             title,
+            avatar_url,
             peer_user,
             members: members.to_vec(),
             member_count: members.len(),
@@ -641,7 +696,7 @@ impl ChatConversationDoc {
         }
         let rows = client
             .query(
-                "SELECT cm.conversation_id, cm.user_id, cm.role, \
+                "SELECT cm.conversation_id, cm.user_id, cm.role, cm.nickname, \
                         u.username, u.full_name, u.avatar_image_url \
                  FROM chat_members cm \
                  JOIN users u ON u.id = cm.user_id \
@@ -658,6 +713,8 @@ impl ChatConversationDoc {
                 .unwrap_or_else(|_| Uuid::nil());
             let user_id: Uuid = row.try_get("user_id").unwrap_or_else(|_| Uuid::nil());
             let role: String = row.try_get("role").unwrap_or_else(|_| "member".to_string());
+            let raw_nickname: String = row.try_get("nickname").unwrap_or_default();
+            let nickname = non_empty_trimmed_option(&raw_nickname);
             let username: String = row.try_get("username").unwrap_or_default();
             let raw_full_name: String = row.try_get("full_name").unwrap_or_default();
             let full_name = if raw_full_name.trim().is_empty() {
@@ -675,6 +732,7 @@ impl ChatConversationDoc {
                     full_name,
                     avatar_url: sanitize_image_url(raw_avatar.as_deref().unwrap_or("")),
                     role,
+                    nickname,
                 });
         }
         Ok(grouped)
@@ -693,6 +751,7 @@ impl ChatConversationDoc {
                 "SELECT c.id AS conv_id, \
                         cm.user_id, \
                         cm.role, \
+                        cm.nickname, \
                         u.id AS resolved_user_id, \
                         u.username, \
                         u.full_name, \
@@ -737,6 +796,12 @@ impl ChatConversationDoc {
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| "member".to_string());
+            let raw_nickname = row
+                .try_get::<_, Option<String>>("nickname")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let nickname = non_empty_trimmed_option(&raw_nickname);
             let username = row
                 .try_get::<_, Option<String>>("username")
                 .ok()
@@ -772,6 +837,7 @@ impl ChatConversationDoc {
                 full_name,
                 avatar_url,
                 role,
+                nickname,
             });
         }
 
@@ -813,7 +879,7 @@ impl ChatConversationDoc {
         let clamped_limit = limit.clamp(1, 100);
         let rows = client
             .query(
-                "SELECT c.id, c.kind, c.title, c.last_message_preview, c.last_message_sender_id, \
+                "SELECT c.id, c.kind, c.title, c.avatar_url, c.last_message_preview, c.last_message_sender_id, \
                         c.last_message_at, c.created_at, c.updated_at, \
                         ( \
                             SELECT COUNT(*)::BIGINT \
@@ -1134,6 +1200,77 @@ impl ChatConversationDoc {
         Ok(())
     }
 
+    /// Update a group conversation's `avatar_url` (use `""` to clear) and bump `updated_at = NOW()`.
+    /// Returns `Ok(None)` if the conversation does not exist or is not a `'group'`.
+    pub async fn update_group_avatar_client(
+        client: &impl GenericClient,
+        conversation_id: Uuid,
+        avatar_url: &str,
+    ) -> Result<Option<Self>, AppError> {
+        let sql = format!(
+            "UPDATE chat_conversations \
+             SET avatar_url = $2, updated_at = NOW() \
+             WHERE id = $1 AND kind = 'group' \
+             RETURNING {CONVERSATION_SELECT_COLUMNS}"
+        );
+        let row = client
+            .query_opt(&sql, &[&conversation_id, &avatar_url])
+            .await?;
+        Ok(row.as_ref().map(Self::from_row))
+    }
+
+    /// Atomically update `member_user_id`'s `nickname` inside a group conversation and bump
+    /// `chat_conversations.updated_at = NOW()`. Returns `Ok(None)` if `member_user_id` is not a
+    /// member of `conversation_id` (or the conversation is not a `'group'`).
+    pub async fn update_member_nickname_client(
+        client: &mut Object,
+        conversation_id: Uuid,
+        member_user_id: Uuid,
+        nickname: &str,
+    ) -> Result<Option<Self>, AppError> {
+        let tx = client.transaction().await?;
+        let updated_member = tx
+            .query_opt(
+                "UPDATE chat_members \
+                 SET nickname = $3 \
+                 WHERE conversation_id = $1 AND user_id = $2 \
+                 RETURNING user_id",
+                &[&conversation_id, &member_user_id, &nickname],
+            )
+            .await?;
+        if updated_member.is_none() {
+            return Ok(None);
+        }
+        let conv_sql = format!(
+            "UPDATE chat_conversations \
+             SET updated_at = NOW() \
+             WHERE id = $1 AND kind = 'group' \
+             RETURNING {CONVERSATION_SELECT_COLUMNS}"
+        );
+        let Some(conv_row) = tx.query_opt(&conv_sql, &[&conversation_id]).await? else {
+            return Ok(None);
+        };
+        tx.commit().await?;
+        Ok(Some(Self::from_row(&conv_row)))
+    }
+
+    /// Fetch a member's non-empty nickname within `conversation_id`, or `None` if unset / not a member.
+    pub async fn get_member_nickname_client(
+        client: &impl GenericClient,
+        conversation_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<String>, AppError> {
+        let row = client
+            .query_opt(
+                "SELECT nickname FROM chat_members WHERE conversation_id = $1 AND user_id = $2 LIMIT 1",
+                &[&conversation_id, &user_id],
+            )
+            .await?;
+        Ok(row
+            .and_then(|r| r.try_get::<_, String>("nickname").ok())
+            .and_then(|raw| non_empty_trimmed_option(&raw)))
+    }
+
     /// Mark all messages in `conversation_id` as read for `user_id` using an existing client.
     pub async fn mark_read_client(
         client: &impl GenericClient,
@@ -1201,19 +1338,34 @@ impl ChatMessageDoc {
     }
 
     /// Build the REST / SSE JSON DTO for this chat message (using default sticker CDN base URL).
+    #[cfg(test)]
     pub fn to_view_json(&self) -> ChatMessageViewJson {
         self.to_view_json_with_sticker_base(DEFAULT_STICKER_BASE_URL)
     }
 
     /// Build the REST / SSE JSON DTO for this chat message with an explicit sticker CDN base URL.
+    #[cfg(test)]
     pub fn to_view_json_with_sticker_base(&self, sticker_base_url: &str) -> ChatMessageViewJson {
         self.to_view_json_with_extras(Vec::new(), Vec::new(), sticker_base_url)
     }
 
     /// Build the REST / SSE JSON DTO for this chat message with attached files, reaction summaries,
     /// and in-memory sticker hydration (zero extra SQL joins).
+    #[cfg(test)]
     pub fn to_view_json_with_extras(
         &self,
+        attachments: Vec<ChatAttachmentViewJson>,
+        reactions: Vec<ChatReactionSummaryJson>,
+        sticker_base_url: &str,
+    ) -> ChatMessageViewJson {
+        self.to_view_json_full(None, attachments, reactions, sticker_base_url)
+    }
+
+    /// Build the REST / SSE JSON DTO for this chat message with hydrated conversation-scoped
+    /// `sender_nickname`, attached files, reaction summaries, and in-memory sticker hydration.
+    pub fn to_view_json_full(
+        &self,
+        sender_nickname: Option<String>,
         attachments: Vec<ChatAttachmentViewJson>,
         reactions: Vec<ChatReactionSummaryJson>,
         sticker_base_url: &str,
@@ -1223,6 +1375,7 @@ impl ChatMessageDoc {
         } else {
             self.sender_full_name.clone()
         };
+        let normalized_nickname = sender_nickname.and_then(|raw| non_empty_trimmed_option(&raw));
 
         let has_shared_post = self.shared_post_id.is_some()
             || self
@@ -1264,11 +1417,12 @@ impl ChatMessageDoc {
         ChatMessageViewJson {
             id: self.id,
             conversation_id: self.conversation_id,
-            sender: ChatUserDirectoryJson {
+            sender: ChatMessageSenderJson {
                 id: self.sender_id,
                 username: self.sender_username.clone(),
                 full_name: sender_full_name,
                 avatar_url: sanitize_image_url(&self.sender_avatar_url),
+                nickname: normalized_nickname,
             },
             content: self.content.clone(),
             shared_post,
@@ -1375,6 +1529,7 @@ impl ChatMessageDoc {
                 RETURNING c.id AS conv_id, \
                           c.kind AS conv_kind, \
                           c.title AS conv_title, \
+                          c.avatar_url AS conv_avatar_url, \
                           c.last_message_preview AS conv_last_message_preview, \
                           c.last_message_sender_id AS conv_last_message_sender_id, \
                           c.last_message_at AS conv_last_message_at, \
@@ -1410,9 +1565,9 @@ impl ChatMessageDoc {
                     im.shared_post_description, im.shared_post_image, im.shared_post_categories, \
                     im.shared_post_author_username, im.shared_post_author_full_name, \
                     im.sticker_pack_id, im.sticker_id, im.created_at, \
-                    uc.conv_id, uc.conv_kind, uc.conv_title, uc.conv_last_message_preview, \
-                    uc.conv_last_message_sender_id, uc.conv_last_message_at, \
-                    uc.conv_created_at, uc.conv_updated_at \
+                    uc.conv_id, uc.conv_kind, uc.conv_title, uc.conv_avatar_url, \
+                    uc.conv_last_message_preview, uc.conv_last_message_sender_id, \
+                    uc.conv_last_message_at, uc.conv_created_at, uc.conv_updated_at \
              FROM inserted_msg im \
              JOIN updated_conv uc ON uc.conv_id = im.conversation_id"
         );
@@ -1884,6 +2039,7 @@ mod tests {
                 full_name: "Hiếu Lương Minh".to_string(),
                 avatar_url: "https://example.com/hieu.png".to_string(),
                 role: "member".to_string(),
+                nickname: None,
             },
             ChatParticipantJson {
                 id: u_minh,
@@ -1891,12 +2047,14 @@ mod tests {
                 full_name: "Minh Nguyễn".to_string(),
                 avatar_url: "javascript:alert(1)".to_string(),
                 role: "member".to_string(),
+                nickname: None,
             },
         ];
         let conv = ChatConversationDoc {
             id: Uuid::from_u128(10),
             kind: "direct".to_string(),
             title: String::new(),
+            avatar_url: String::new(),
             last_message_preview: "Xin chào".to_string(),
             last_message_sender_id: Some(u_minh),
             last_message_at: dt,
@@ -2197,5 +2355,141 @@ mod tests {
         let for_u2 = personalize_reaction_summaries(&for_u1, u2);
         assert!(for_u2[0].reacted_by_me);
         assert!(!for_u2[1].reacted_by_me);
+    }
+
+    #[test]
+    fn sanitize_member_nickname_trims_strips_controls_allows_clear_and_enforces_64_char_limit() {
+        assert_eq!(sanitize_member_nickname(None).ok().as_deref(), Some(""));
+        assert_eq!(sanitize_member_nickname(Some("")).ok().as_deref(), Some(""));
+        assert_eq!(
+            sanitize_member_nickname(Some("   \t\r\n\x00  "))
+                .ok()
+                .as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            sanitize_member_nickname(Some("  Sếp\x00 Hiếu\x07\n  "))
+                .ok()
+                .as_deref(),
+            Some("Sếp Hiếu")
+        );
+
+        let exact_64 = "ệ".repeat(MAX_MEMBER_NICKNAME_CHARS);
+        assert_eq!(
+            sanitize_member_nickname(Some(&format!("  {exact_64}  ")))
+                .ok()
+                .as_deref(),
+            Some(exact_64.as_str())
+        );
+
+        let over_65 = "ệ".repeat(MAX_MEMBER_NICKNAME_CHARS + 1);
+        let err = sanitize_member_nickname(Some(&over_65));
+        assert!(err.is_err(), "expected 400 for 65-char nickname");
+        if let Err(e) = err {
+            assert_eq!(e.into_response().status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[test]
+    fn group_conversation_and_message_dtos_serialize_avatar_url_and_member_nicknames() {
+        let dt = DateTime::from_timestamp_millis(1_764_694_766_000).unwrap_or(DateTime::UNIX_EPOCH);
+        let u_hieu = Uuid::from_u128(1);
+        let u_minh = Uuid::from_u128(2);
+        let members = vec![
+            ChatParticipantJson {
+                id: u_hieu,
+                username: "hieulm".to_string(),
+                full_name: "Hiếu Lương Minh".to_string(),
+                avatar_url: "https://s3.codeandcafe.com/cnc-blog/hieu.png".to_string(),
+                role: "admin".to_string(),
+                nickname: Some("Sếp Hiếu".to_string()),
+            },
+            ChatParticipantJson {
+                id: u_minh,
+                username: "minhnguyen".to_string(),
+                full_name: "Minh Nguyễn".to_string(),
+                avatar_url: String::new(),
+                role: "member".to_string(),
+                nickname: None,
+            },
+        ];
+
+        let group_with_avatar = ChatConversationDoc {
+            id: Uuid::from_u128(99),
+            kind: "group".to_string(),
+            title: "Cộng đồng CNC Tech".to_string(),
+            avatar_url:
+                "https://s3.codeandcafe.com/cnc-blog/blog/images/chat-avatars/99/avatar.webp"
+                    .to_string(),
+            last_message_preview: "Chào nhóm".to_string(),
+            last_message_sender_id: Some(u_hieu),
+            last_message_at: dt,
+            created_at: dt,
+            updated_at: dt,
+        };
+        let group_json = serde_json::to_value(group_with_avatar.to_view_json(u_hieu, &members, 0))
+            .expect("serialize group conversation");
+        assert_eq!(
+            group_json["avatarUrl"],
+            "https://s3.codeandcafe.com/cnc-blog/blog/images/chat-avatars/99/avatar.webp"
+        );
+        assert_eq!(group_json["members"][0]["nickname"], "Sếp Hiếu");
+        assert!(group_json["members"][1]["nickname"].is_null());
+
+        // Empty or unsafe avatar_url serializes as JSON null.
+        let group_cleared = ChatConversationDoc {
+            avatar_url: String::new(),
+            ..group_with_avatar.clone()
+        };
+        let cleared_json = serde_json::to_value(group_cleared.to_view_json(u_hieu, &members, 0))
+            .expect("serialize cleared group");
+        assert!(cleared_json["avatarUrl"].is_null());
+
+        let group_unsafe = ChatConversationDoc {
+            avatar_url: "javascript:alert(1)".to_string(),
+            ..group_with_avatar
+        };
+        let unsafe_json = serde_json::to_value(group_unsafe.to_view_json(u_hieu, &members, 0))
+            .expect("serialize unsafe avatar group");
+        assert!(unsafe_json["avatarUrl"].is_null());
+
+        // Message sender nickname hydrates cleanly when set and serializes null when absent.
+        let msg = ChatMessageDoc {
+            id: Uuid::from_u128(100),
+            conversation_id: Uuid::from_u128(99),
+            sender_id: u_hieu,
+            sender_username: "hieulm".to_string(),
+            sender_full_name: "Hiếu Lương Minh".to_string(),
+            sender_avatar_url: "https://s3.codeandcafe.com/cnc-blog/hieu.png".to_string(),
+            content: "Hello team!".to_string(),
+            shared_post_id: None,
+            shared_post_slug: None,
+            shared_post_title: None,
+            shared_post_description: None,
+            shared_post_image: None,
+            shared_post_categories: Vec::new(),
+            shared_post_author_username: None,
+            shared_post_author_full_name: None,
+            sticker_pack_id: None,
+            sticker_id: None,
+            created_at: dt,
+        };
+        let msg_with_nick = serde_json::to_value(msg.to_view_json_full(
+            Some("Sếp Hiếu".to_string()),
+            Vec::new(),
+            Vec::new(),
+            DEFAULT_STICKER_BASE_URL,
+        ))
+        .expect("serialize message with nickname");
+        assert_eq!(msg_with_nick["sender"]["nickname"], "Sếp Hiếu");
+
+        let msg_no_nick = serde_json::to_value(msg.to_view_json_full(
+            Some("   ".to_string()),
+            Vec::new(),
+            Vec::new(),
+            DEFAULT_STICKER_BASE_URL,
+        ))
+        .expect("serialize message without nickname");
+        assert!(msg_no_nick["sender"]["nickname"].is_null());
     }
 }

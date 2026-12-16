@@ -11,10 +11,10 @@ use axum::body::{Body, Bytes};
 use axum::extract::multipart::{Multipart, MultipartRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::header::HeaderName;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use deadpool_postgres::{GenericClient, Object};
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
@@ -33,8 +33,8 @@ use super::super::models::chat::{
     ChatReactionSummaryJson, ChatUserDirectoryJson, MAX_GROUP_MEMBERS, SharedPostInsert,
     classify_attachment_kind, list_reactions_for_messages_client, make_attachment_message_preview,
     make_message_preview, make_message_preview_with_sticker, personalize_reaction_summaries,
-    sanitize_attachment_filename, sanitize_group_title, sanitize_message_content,
-    toggle_message_reaction_client, validate_reaction_emoji,
+    sanitize_attachment_filename, sanitize_group_title, sanitize_member_nickname,
+    sanitize_message_content, toggle_message_reaction_client, validate_reaction_emoji,
 };
 use super::super::models::post::PostDoc;
 use super::super::models::user::{UserDoc, sanitize_image_url};
@@ -43,6 +43,7 @@ use super::super::realtime::{ChatStreamEvent, RealtimeHub, SSE_RESYNC_DATA, SSE_
 use super::super::s3::S3GetError;
 use super::super::state::AppState;
 use super::super::stickers::{StickerSpec, build_sticker_catalog_response, find_sticker};
+use super::system_upload::resolve_base_url;
 
 const DEFAULT_USERS_LIMIT: i64 = 20;
 const MAX_USERS_LIMIT: i64 = 50;
@@ -56,6 +57,7 @@ const MAX_CHAT_ATTACHMENTS_PER_MESSAGE: usize = 5;
 const MAX_CHAT_ATTACHMENT_FILE_BYTES: usize = 50 * 1024 * 1024;
 const MAX_CHAT_ATTACHMENT_TOTAL_BYTES: usize = 100 * 1024 * 1024;
 const MAX_CHAT_ATTACHMENT_CONTENT_PART_BYTES: usize = 32 * 1024;
+const MAX_GROUP_AVATAR_BYTES: usize = 5 * 1024 * 1024;
 const LOCAL_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const CACHE_CONTROL_STICKERS_PUBLIC: &str = "public, max-age=3600";
 const STICKER_RATE_LIMITED_ERROR: &str = "STICKER_RATE_LIMITED";
@@ -74,6 +76,10 @@ pub fn json_routes() -> Router<AppState> {
             post(add_group_members),
         )
         .route(
+            "/api/chat/conversations/{id}/members/{member_id}/nickname",
+            patch(update_member_nickname),
+        )
+        .route(
             "/api/chat/conversations/{id}/messages",
             get(list_messages).post(send_message),
         )
@@ -88,13 +94,18 @@ pub fn json_routes() -> Router<AppState> {
         .route("/api/chat/forward-post", post(forward_post))
 }
 
-/// Multipart chat attachment upload route mounted with `DefaultBodyLimit::disable()`
-/// and explicit streaming byte caps (50 MB/file, 100 MB total -> `413`).
+/// Multipart chat upload routes mounted with `DefaultBodyLimit::disable()`
+/// and explicit streaming byte caps (attachments: 50 MB/file, 100 MB total; group avatar: 5 MB -> `413`).
 pub fn upload_routes() -> Router<AppState> {
-    Router::new().route(
-        "/api/chat/conversations/{id}/attachments",
-        post(upload_chat_attachments),
-    )
+    Router::new()
+        .route(
+            "/api/chat/conversations/{id}/attachments",
+            post(upload_chat_attachments),
+        )
+        .route(
+            "/api/chat/conversations/{id}/avatar",
+            post(upload_group_avatar).delete(delete_group_avatar),
+        )
 }
 
 /// Authenticated streaming download proxy mounted outside `CompressionLayer` & `json_api_routes`
@@ -163,6 +174,13 @@ struct CreateGroupRequest {
 struct AddMembersRequest {
     #[serde(default)]
     member_ids: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateNicknameRequest {
+    #[serde(default)]
+    nickname: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -534,6 +552,75 @@ pub(crate) async fn broadcast_and_load_conversation_with_client(
         kind,
         message,
     ))
+}
+
+fn ensure_group_conversation(conv: &ChatConversationDoc) -> Result<(), AppError> {
+    if conv.kind != "group" {
+        return Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            "This action is only supported for group conversations".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+async fn load_conversation_and_members_for_caller_client(
+    client: &impl GenericClient,
+    conv: &ChatConversationDoc,
+    caller_id: Uuid,
+) -> Result<(Vec<ChatParticipantJson>, ChatConversationViewJson), AppError> {
+    let mut members_map =
+        ChatConversationDoc::list_members_for_conversations_client(client, &[conv.id]).await?;
+    let members = members_map.remove(&conv.id).unwrap_or_default();
+    let unread_map = ChatConversationDoc::count_unread_per_member_client(client, conv.id).await?;
+    let caller_unread = unread_map.get(&caller_id).copied().unwrap_or(0);
+    let view = conv.to_view_json(caller_id, &members, caller_unread);
+    Ok((members, view))
+}
+
+/// Offload post-commit `conversation_updated` unread aggregation and SSE fanout for all members
+/// onto a background task so group mutation endpoints return `200 OK` immediately after commit.
+fn spawn_conversation_updated_broadcast(
+    state: AppState,
+    client: Object,
+    conv: ChatConversationDoc,
+    members: Vec<ChatParticipantJson>,
+    caller_id: Uuid,
+) {
+    if !state.realtime.has_chat_subscribers() {
+        return;
+    }
+
+    tokio::spawn(async move {
+        let conv_id = conv.id;
+        let member_ids: Vec<Uuid> = members.iter().map(|m| m.id).collect();
+        match ChatConversationDoc::count_conv_and_total_unread_for_users_client(
+            &client,
+            conv_id,
+            &member_ids,
+        )
+        .await
+        {
+            Ok(unread_map) => {
+                let _ = publish_conversation_events(
+                    &state.realtime,
+                    &conv,
+                    &members,
+                    &unread_map,
+                    caller_id,
+                    "conversation_updated",
+                    None,
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    conversation_id = %conv_id,
+                    error = ?err,
+                    "Background post-commit conversation_updated SSE broadcast failed"
+                );
+            }
+        }
+    });
 }
 
 /// Offload post-commit `message_created` unread aggregation and SSE fanout for all conversation
@@ -937,6 +1024,321 @@ async fn add_group_members(
     ))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ValidatedAvatarImage {
+    mime_type: &'static str,
+    extension: &'static str,
+}
+
+/// Strictly validate an uploaded group avatar image:
+/// - Must be non-empty and at most `MAX_GROUP_AVATAR_BYTES` (5 MB -> `413`).
+/// - Rejects SVG, HTML, XML, and other active markup payloads.
+/// - Requires BOTH valid magic bytes AND a declared `Content-Type` in the strict whitelist
+///   (`image/jpeg`, `image/png`, `image/webp`, `image/gif`).
+fn validate_group_avatar_image(
+    bytes: &[u8],
+    declared_content_type: Option<&str>,
+) -> Result<ValidatedAvatarImage, AppError> {
+    if bytes.is_empty() {
+        return Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            "Avatar image file is empty".to_string(),
+        ));
+    }
+    if bytes.len() > MAX_GROUP_AVATAR_BYTES {
+        return Err(AppError::PayloadTooLarge(
+            "Group avatar exceeds 5 MB limit".to_string(),
+        ));
+    }
+    if looks_like_active_markup(bytes).is_some() {
+        return Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            "Only JPEG, PNG, WebP, and GIF images are allowed".to_string(),
+        ));
+    }
+
+    let sniffed = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        ValidatedAvatarImage {
+            mime_type: "image/jpeg",
+            extension: "jpg",
+        }
+    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        ValidatedAvatarImage {
+            mime_type: "image/png",
+            extension: "png",
+        }
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        ValidatedAvatarImage {
+            mime_type: "image/webp",
+            extension: "webp",
+        }
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        ValidatedAvatarImage {
+            mime_type: "image/gif",
+            extension: "gif",
+        }
+    } else {
+        return Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            "Unsupported image format; only JPEG, PNG, WebP, and GIF are allowed".to_string(),
+        ));
+    };
+
+    let declared_base = declared_content_type
+        .map(|raw| {
+            raw.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty());
+
+    match declared_base.as_deref() {
+        Some("image/jpeg" | "image/png" | "image/webp" | "image/gif") => Ok(sniffed),
+        _ => Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            "Unsupported Content-Type; only image/jpeg, image/png, image/webp, and image/gif are allowed"
+                .to_string(),
+        )),
+    }
+}
+
+/// `POST /api/chat/conversations/{id}/avatar` — upload a custom avatar for a group chat
+/// (multipart `"file"` or fallback `"avatar"`, JPEG/PNG/WebP/GIF <= 5 MB).
+async fn upload_group_avatar(
+    State(state): State<AppState>,
+    AuthUser(auth_user): AuthUser,
+    Path(raw_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> Result<Response, AppError> {
+    let conv_id = parse_uuid_id(&raw_id, "Conversation")?;
+
+    // Check membership and group type BEFORE reading multipart payload or uploading to S3/disk.
+    let client = state.db.get().await?;
+    let conv = require_conversation_member_client(&client, conv_id, auth_user.id).await?;
+    ensure_group_conversation(&conv)?;
+    drop(client);
+
+    let mut multipart = match multipart {
+        Ok(mp) => mp,
+        Err(_) => {
+            return Err(AppError::StatusMessage(
+                StatusCode::BAD_REQUEST,
+                "Multipart form-data with an image file is required".to_string(),
+            ));
+        }
+    };
+
+    let mut file_part: Option<(Option<String>, Vec<u8>)> = None;
+    let mut avatar_part: Option<(Option<String>, Vec<u8>)> = None;
+
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|err| AppError::StatusMessage(err.status(), err.body_text()))?
+    {
+        let Some(field_name) = field.name().map(str::to_owned) else {
+            continue;
+        };
+        let is_file = field_name == "file";
+        let is_avatar = field_name == "avatar";
+        if (!is_file && !is_avatar)
+            || (is_file && file_part.is_some())
+            || (is_avatar && (file_part.is_some() || avatar_part.is_some()))
+        {
+            continue;
+        }
+
+        let declared_ct = field.content_type().map(str::to_owned);
+        let mut buf = Vec::new();
+        while let Some(chunk) = field
+            .chunk()
+            .await
+            .map_err(|err| AppError::StatusMessage(err.status(), err.body_text()))?
+        {
+            if buf.len().saturating_add(chunk.len()) > MAX_GROUP_AVATAR_BYTES {
+                return Err(AppError::PayloadTooLarge(
+                    "Group avatar exceeds 5 MB limit".to_string(),
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+
+        if is_file {
+            file_part = Some((declared_ct, buf));
+        } else {
+            avatar_part = Some((declared_ct, buf));
+        }
+    }
+
+    let Some((declared_ct, file_bytes)) = file_part.or(avatar_part) else {
+        return Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            "Avatar image file is required".to_string(),
+        ));
+    };
+
+    let validated = validate_group_avatar_image(&file_bytes, declared_ct.as_deref())?;
+    let avatar_uuid = generate_uuid();
+
+    let (public_url, uploaded_target) = if let Some(ref s3) = state.s3 {
+        let bucket = s3.blog_bucket().to_string();
+        let key = format!(
+            "blog/images/chat-avatars/{conv_id}/{avatar_uuid}.{}",
+            validated.extension
+        );
+        s3.put_object(&bucket, &key, file_bytes, validated.mime_type)
+            .await
+            .map_err(AppError::Internal)?;
+        let url = s3.public_blog_url(&key);
+        (url, UploadedObjectTarget::S3 { bucket, key })
+    } else {
+        let file_name = format!("{avatar_uuid}.{}", validated.extension);
+        let dir = state
+            .images_dir
+            .join("chat-avatars")
+            .join(conv_id.to_string());
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|err| AppError::Internal(err.to_string()))?;
+        let dest_path = dir.join(&file_name);
+        tokio::fs::write(&dest_path, &file_bytes)
+            .await
+            .map_err(|err| AppError::Internal(err.to_string()))?;
+        let base_url = resolve_base_url(
+            state.config.backend_url.as_deref(),
+            &headers,
+            &uri,
+            state.config.port,
+        );
+        let url = format!("{base_url}/images/chat-avatars/{conv_id}/{file_name}");
+        (url, UploadedObjectTarget::Local(dest_path))
+    };
+
+    let uploaded_targets = [uploaded_target];
+    let client = match state.db.get().await {
+        Ok(c) => c,
+        Err(err) => {
+            rollback_uploaded_targets(&state, &uploaded_targets).await;
+            return Err(err.into());
+        }
+    };
+
+    if let Err(err) = require_conversation_member_client(&client, conv_id, auth_user.id).await {
+        rollback_uploaded_targets(&state, &uploaded_targets).await;
+        return Err(err);
+    }
+
+    let updated_conv = match ChatConversationDoc::update_group_avatar_client(
+        &client,
+        conv_id,
+        &public_url,
+    )
+    .await
+    {
+        Ok(Some(conv)) => conv,
+        Ok(None) => {
+            rollback_uploaded_targets(&state, &uploaded_targets).await;
+            return Err(AppError::StatusMessage(
+                StatusCode::BAD_REQUEST,
+                "This action is only supported for group conversations".to_string(),
+            ));
+        }
+        Err(err) => {
+            rollback_uploaded_targets(&state, &uploaded_targets).await;
+            return Err(err);
+        }
+    };
+
+    let (members, conversation) =
+        load_conversation_and_members_for_caller_client(&client, &updated_conv, auth_user.id)
+            .await?;
+
+    spawn_conversation_updated_broadcast(state, client, updated_conv, members, auth_user.id);
+
+    Ok(with_cache_control(
+        express_json(StatusCode::OK, &SingleConversationResponse { conversation }),
+        CACHE_CONTROL_PRIVATE_NO_STORE,
+    ))
+}
+
+/// `DELETE /api/chat/conversations/{id}/avatar` — remove the custom avatar from a group chat.
+async fn delete_group_avatar(
+    State(state): State<AppState>,
+    AuthUser(auth_user): AuthUser,
+    Path(raw_id): Path<String>,
+) -> Result<Response, AppError> {
+    let conv_id = parse_uuid_id(&raw_id, "Conversation")?;
+    let client = state.db.get().await?;
+    let conv = require_conversation_member_client(&client, conv_id, auth_user.id).await?;
+    ensure_group_conversation(&conv)?;
+
+    let Some(updated_conv) =
+        ChatConversationDoc::update_group_avatar_client(&client, conv_id, "").await?
+    else {
+        return Err(AppError::StatusMessage(
+            StatusCode::NOT_FOUND,
+            "Conversation not found".to_string(),
+        ));
+    };
+
+    let (members, conversation) =
+        load_conversation_and_members_for_caller_client(&client, &updated_conv, auth_user.id)
+            .await?;
+
+    spawn_conversation_updated_broadcast(state, client, updated_conv, members, auth_user.id);
+
+    Ok(with_cache_control(
+        express_json(StatusCode::OK, &SingleConversationResponse { conversation }),
+        CACHE_CONTROL_PRIVATE_NO_STORE,
+    ))
+}
+
+/// `PATCH /api/chat/conversations/{id}/members/{member_id}/nickname` — set, update, or clear
+/// a member's nickname within a group conversation.
+async fn update_member_nickname(
+    State(state): State<AppState>,
+    AuthUser(auth_user): AuthUser,
+    Path((raw_id, raw_member_id)): Path<(String, String)>,
+    AppJson(body): AppJson<UpdateNicknameRequest>,
+) -> Result<Response, AppError> {
+    let conv_id = parse_uuid_id(&raw_id, "Conversation")?;
+    let target_member_id = parse_uuid_id(&raw_member_id, "Member")?;
+    let nickname = sanitize_member_nickname(body.nickname.as_deref())?;
+
+    let mut client = state.db.get().await?;
+    let conv = require_conversation_member_client(&client, conv_id, auth_user.id).await?;
+    ensure_group_conversation(&conv)?;
+
+    let Some(updated_conv) = ChatConversationDoc::update_member_nickname_client(
+        &mut client,
+        conv_id,
+        target_member_id,
+        &nickname,
+    )
+    .await?
+    else {
+        return Err(AppError::StatusMessage(
+            StatusCode::NOT_FOUND,
+            "Member not found in this conversation".to_string(),
+        ));
+    };
+
+    let (members, conversation) =
+        load_conversation_and_members_for_caller_client(&client, &updated_conv, auth_user.id)
+            .await?;
+
+    spawn_conversation_updated_broadcast(state, client, updated_conv, members, auth_user.id);
+
+    Ok(with_cache_control(
+        express_json(StatusCode::OK, &SingleConversationResponse { conversation }),
+        CACHE_CONTROL_PRIVATE_NO_STORE,
+    ))
+}
+
 /// `GET /api/chat/conversations/{id}/messages?limit=50` — fetch recent messages chronologically.
 async fn list_messages(
     State(state): State<AppState>,
@@ -960,13 +1362,19 @@ async fn list_messages(
         ChatAttachmentDoc::list_for_messages_client(&client, &message_ids).await?;
     let mut reactions_map =
         list_reactions_for_messages_client(&client, &message_ids, auth_user.id).await?;
+    let nickname_by_user: HashMap<Uuid, String> = conversation
+        .members
+        .iter()
+        .filter_map(|m| m.nickname.as_ref().map(|n| (m.id, n.clone())))
+        .collect();
     let sticker_base_url = state.config.sticker_base_url();
     let messages = message_docs
         .iter()
         .map(|doc| {
+            let sender_nickname = nickname_by_user.get(&doc.sender_id).cloned();
             let attachments = attachments_map.remove(&doc.id).unwrap_or_default();
             let reactions = reactions_map.remove(&doc.id).unwrap_or_default();
-            doc.to_view_json_with_extras(attachments, reactions, &sticker_base_url)
+            doc.to_view_json_full(sender_nickname, attachments, reactions, &sticker_base_url)
         })
         .collect();
 
@@ -1062,8 +1470,13 @@ async fn send_message(
     )
     .await?;
 
+    let sender_nickname = members
+        .iter()
+        .find(|m| m.id == msg_doc.sender_id)
+        .and_then(|m| m.nickname.clone());
     let sticker_base_url = state.config.sticker_base_url();
-    let msg_view = msg_doc.to_view_json_with_sticker_base(&sticker_base_url);
+    let msg_view =
+        msg_doc.to_view_json_full(sender_nickname, Vec::new(), Vec::new(), &sticker_base_url);
     let conversation = updated_conv.to_view_json(auth_user.id, &members, 0);
 
     spawn_message_created_broadcast(
@@ -1198,7 +1611,13 @@ async fn forward_post(
             &preview,
         )
         .await?;
-        let msg_view = msg_doc.to_view_json_with_sticker_base(&sticker_base_url);
+        let sender_nickname =
+            ChatConversationDoc::get_member_nickname_client(&client, conv_id, auth_user.id)
+                .await
+                .ok()
+                .flatten();
+        let msg_view =
+            msg_doc.to_view_json_full(sender_nickname, Vec::new(), Vec::new(), &sticker_base_url);
         let conv_view = match broadcast_and_load_conversation_with_client(
             &state,
             &client,
@@ -1974,9 +2393,18 @@ async fn upload_chat_attachments(
         .iter()
         .map(ChatAttachmentDoc::to_view_json)
         .collect();
+    let sender_nickname =
+        ChatConversationDoc::get_member_nickname_client(&client, conv_id, auth_user.id)
+            .await
+            .ok()
+            .flatten();
     let sticker_base_url = state.config.sticker_base_url();
-    let msg_view =
-        msg_doc.to_view_json_with_extras(attachments.clone(), Vec::new(), &sticker_base_url);
+    let msg_view = msg_doc.to_view_json_full(
+        sender_nickname,
+        attachments.clone(),
+        Vec::new(),
+        &sticker_base_url,
+    );
 
     let conversation = match broadcast_and_load_conversation_with_client(
         &state,
@@ -3054,6 +3482,7 @@ mod tests {
             sticker_rate_limiter: StickerRateLimiter::new(),
         };
         let router = json_routes()
+            .merge(upload_routes())
             .merge(download_routes())
             .method_not_allowed_fallback(express_not_found_handler)
             .fallback(express_not_found_handler)
@@ -3288,6 +3717,7 @@ mod tests {
                 full_name: "Hiếu Lương Minh".to_string(),
                 avatar_url: String::new(),
                 role: "member".to_string(),
+                nickname: None,
             },
             ChatParticipantJson {
                 id: peer_id,
@@ -3295,12 +3725,14 @@ mod tests {
                 full_name: "Minh Nguyễn".to_string(),
                 avatar_url: String::new(),
                 role: "member".to_string(),
+                nickname: None,
             },
         ];
         let conv = ChatConversationDoc {
             id: conv_id,
             kind: "direct".to_string(),
             title: String::new(),
+            avatar_url: String::new(),
             last_message_preview: "Nhãn dán: Quẩy lên".to_string(),
             last_message_sender_id: Some(sender_id),
             last_message_at: dt,
@@ -3450,5 +3882,278 @@ mod tests {
         assert_eq!(val["message"]["sticker"]["width"], 512);
         assert_eq!(val["message"]["sticker"]["height"], 512);
         assert!(val["message"].get("attachments").is_none());
+    }
+
+    #[test]
+    fn validate_group_avatar_image_enforces_magic_bytes_content_type_and_size_limit() {
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+        let webp = [
+            b'R', b'I', b'F', b'F', 0x10, 0x00, 0x00, 0x00, b'W', b'E', b'B', b'P',
+        ];
+        let gif89 = b"GIF89a\x01\x00\x01\x00";
+
+        assert_eq!(
+            validate_group_avatar_image(&jpeg, Some("image/jpeg")).ok(),
+            Some(ValidatedAvatarImage {
+                mime_type: "image/jpeg",
+                extension: "jpg"
+            })
+        );
+        assert_eq!(
+            validate_group_avatar_image(&png, Some("IMAGE/PNG; charset=binary")).ok(),
+            Some(ValidatedAvatarImage {
+                mime_type: "image/png",
+                extension: "png"
+            })
+        );
+        assert_eq!(
+            validate_group_avatar_image(&webp, Some("image/webp")).ok(),
+            Some(ValidatedAvatarImage {
+                mime_type: "image/webp",
+                extension: "webp"
+            })
+        );
+        assert_eq!(
+            validate_group_avatar_image(gif89, Some("image/gif")).ok(),
+            Some(ValidatedAvatarImage {
+                mime_type: "image/gif",
+                extension: "gif"
+            })
+        );
+
+        // SVG / HTML spoofed as raster image must be rejected with 400.
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
+        let html = b"<!DOCTYPE html><html><script>alert(1)</script></html>";
+        for (payload, ct) in [
+            (svg.as_slice(), Some("image/png")),
+            (svg.as_slice(), Some("image/svg+xml")),
+            (html.as_slice(), Some("image/jpeg")),
+            (html.as_slice(), Some("text/html")),
+            (b"plain text bytes".as_slice(), Some("image/png")),
+            (b"".as_slice(), Some("image/png")),
+            // Valid PNG magic bytes with non-whitelisted or missing Content-Type must be rejected.
+            (png.as_slice(), Some("image/svg+xml")),
+            (png.as_slice(), Some("text/html")),
+            (png.as_slice(), Some("application/octet-stream")),
+            (png.as_slice(), Some("image/avif")),
+            (png.as_slice(), None),
+        ] {
+            let err = validate_group_avatar_image(payload, ct);
+            assert!(
+                err.is_err(),
+                "expected 400 rejection for ct={ct:?}, len={}",
+                payload.len()
+            );
+            if let Err(e) = err {
+                assert_eq!(e.into_response().status(), StatusCode::BAD_REQUEST);
+            }
+        }
+
+        // Exceeding 5 MB limit returns 413 Payload Too Large.
+        let mut oversized = vec![0u8; MAX_GROUP_AVATAR_BYTES + 1];
+        oversized[..png.len()].copy_from_slice(&png);
+        let too_large = validate_group_avatar_image(&oversized, Some("image/png"));
+        assert!(too_large.is_err());
+        if let Err(e) = too_large {
+            assert_eq!(e.into_response().status(), StatusCode::PAYLOAD_TOO_LARGE);
+        }
+    }
+
+    #[test]
+    fn ensure_group_conversation_rejects_direct_and_allows_group() {
+        let dt = chrono::DateTime::UNIX_EPOCH;
+        let direct = ChatConversationDoc {
+            id: Uuid::from_u128(1),
+            kind: "direct".to_string(),
+            title: String::new(),
+            avatar_url: String::new(),
+            last_message_preview: String::new(),
+            last_message_sender_id: None,
+            last_message_at: dt,
+            created_at: dt,
+            updated_at: dt,
+        };
+        let err = ensure_group_conversation(&direct);
+        assert!(err.is_err());
+        if let Err(e) = err {
+            assert_eq!(e.into_response().status(), StatusCode::BAD_REQUEST);
+        }
+
+        let group = ChatConversationDoc {
+            kind: "group".to_string(),
+            title: "Nhóm Dev".to_string(),
+            ..direct
+        };
+        assert!(ensure_group_conversation(&group).is_ok());
+    }
+
+    #[test]
+    fn conversation_updated_sse_event_hydrates_group_avatar_and_member_nicknames() {
+        let hub = RealtimeHub::new();
+        let mut rx = hub.subscribe_chat();
+        let conv_id = Uuid::from_u128(0x55);
+        let u1 = Uuid::from_u128(0x11);
+        let u2 = Uuid::from_u128(0x22);
+        let dt = chrono::DateTime::from_timestamp_millis(1_764_694_766_000)
+            .unwrap_or(chrono::DateTime::UNIX_EPOCH);
+
+        let members = vec![
+            ChatParticipantJson {
+                id: u1,
+                username: "hieulm".to_string(),
+                full_name: "Hiếu Lương Minh".to_string(),
+                avatar_url: "https://s3.codeandcafe.com/cnc-blog/hieu.png".to_string(),
+                role: "admin".to_string(),
+                nickname: Some("Trưởng nhóm".to_string()),
+            },
+            ChatParticipantJson {
+                id: u2,
+                username: "minhnguyen".to_string(),
+                full_name: "Minh Nguyễn".to_string(),
+                avatar_url: String::new(),
+                role: "member".to_string(),
+                nickname: None,
+            },
+        ];
+        let conv = ChatConversationDoc {
+            id: conv_id,
+            kind: "group".to_string(),
+            title: "Cộng đồng CNC Tech".to_string(),
+            avatar_url: "https://s3.codeandcafe.com/cnc-blog/blog/images/chat-avatars/55/icon.png"
+                .to_string(),
+            last_message_preview: String::new(),
+            last_message_sender_id: None,
+            last_message_at: dt,
+            created_at: dt,
+            updated_at: dt,
+        };
+        let unread_map = HashMap::from([(u1, (0, 0)), (u2, (2, 3))]);
+
+        let view = publish_conversation_events(
+            &hub,
+            &conv,
+            &members,
+            &unread_map,
+            u1,
+            "conversation_updated",
+            None,
+        );
+        assert_eq!(
+            view.avatar_url.as_deref(),
+            Some("https://s3.codeandcafe.com/cnc-blog/blog/images/chat-avatars/55/icon.png")
+        );
+        assert_eq!(view.members[0].nickname.as_deref(), Some("Trưởng nhóm"));
+        assert_eq!(view.members[1].nickname, None);
+
+        let ev1 = rx.try_recv().expect("u1 conversation_updated event");
+        let ev1_json = serde_json::to_value(&ev1).expect("serialize ev1");
+        assert_eq!(ev1_json["kind"], "conversation_updated");
+        assert_eq!(
+            ev1_json["conversation"]["avatarUrl"],
+            "https://s3.codeandcafe.com/cnc-blog/blog/images/chat-avatars/55/icon.png"
+        );
+        assert_eq!(
+            ev1_json["conversation"]["members"][0]["nickname"],
+            "Trưởng nhóm"
+        );
+        assert!(ev1_json["conversation"]["members"][1]["nickname"].is_null());
+
+        let ev2 = rx.try_recv().expect("u2 conversation_updated event");
+        assert_eq!(ev2.recipient_user_id, u2);
+        assert_eq!(ev2.total_unread, 3);
+        assert_eq!(ev2.conversation.as_ref().map(|c| c.unread_count), Some(2));
+    }
+
+    #[tokio::test]
+    async fn group_avatar_and_nickname_routes_enforce_auth_and_fast_validation() {
+        use axum::http::{Method, Request};
+
+        let app = build_chat_test_app(None);
+        let conv_id = Uuid::from_u128(0x550e_8400_e29b_41d4_a716_4466_5544_00cc);
+        let member_id = Uuid::from_u128(0x550e_8400_e29b_41d4_a716_4466_5544_00dd);
+
+        // 1. Unauthenticated requests hit handlers (401, not 404/405), including mixed-case paths.
+        for (method, path) in [
+            (
+                Method::POST,
+                format!("/api/Chat/Conversations/{conv_id}/Avatar/"),
+            ),
+            (
+                Method::DELETE,
+                format!("/api/Chat/Conversations/{conv_id}/Avatar"),
+            ),
+            (
+                Method::PATCH,
+                format!("/api/Chat/Conversations/{conv_id}/Members/{member_id}/Nickname/"),
+            ),
+        ] {
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(&path)
+                .body(Body::empty())
+                .expect("build unauth request");
+            let res = app.call(req).await;
+            assert_eq!(
+                res.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for {method} {path}"
+            );
+        }
+
+        let token = crate::units::util::middleware::auth::sign_jwt(
+            JwtUser {
+                id: Uuid::from_u128(0x550e_8400_e29b_41d4_a716_4466_5544_0001),
+                username: "tester".to_string(),
+                email: "tester@example.test".to_string(),
+            },
+            "chat-sticker-test-secret",
+        )
+        .expect("sign jwt");
+
+        // 2. PATCH nickname > 64 chars rejects with 400 before DB call.
+        let overlong_body = format!(r#"{{"nickname":"{}"}}"#, "a".repeat(65));
+        let req_overlong = Request::builder()
+            .method(Method::PATCH)
+            .uri(format!(
+                "/api/chat/conversations/{conv_id}/members/{member_id}/nickname"
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(overlong_body))
+            .expect("build overlong nickname request");
+        assert_eq!(
+            app.call(req_overlong).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // 3. Invalid memberId UUID rejects with 400 before DB call.
+        let req_bad_member = Request::builder()
+            .method(Method::PATCH)
+            .uri(format!(
+                "/api/chat/conversations/{conv_id}/members/not-a-uuid/nickname"
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"nickname":"ok"}"#))
+            .expect("build invalid member UUID request");
+        assert_eq!(
+            app.call(req_bad_member).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // 4. Invalid conversationId UUID on avatar routes rejects with 400 before DB call.
+        for method in [Method::POST, Method::DELETE] {
+            let req_bad_conv = Request::builder()
+                .method(method)
+                .uri("/api/chat/conversations/not-a-uuid/avatar")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("build invalid conv UUID request");
+            assert_eq!(
+                app.call(req_bad_conv).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
     }
 }

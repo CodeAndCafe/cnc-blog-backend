@@ -86,8 +86,9 @@ pub fn normalize_express_path(path: &str) -> String {
                 segs[1].make_ascii_lowercase();
                 // Lowercase segs[2] (`users` / `conversations` / `direct` / `groups` / `stream` / `forward-post` / `stickers` / `calls` / `attachments` / `messages`),
                 // preserve segs[3] (`{id}` / `{callId}`) EXCEPT static `/api/chat/calls/config|active`,
-                // lowercase segs[4] (`messages` / `attachments` / `download` / `reactions` / `read` / `members` / `call` / `join` / `decline` / `leave` / `end`),
-                // and lowercase segs[5] when segs[4] == `call` (`start` / `active`).
+                // lowercase segs[4] (`messages` / `attachments` / `avatar` / `download` / `reactions` / `read` / `members` / `call` / `join` / `decline` / `leave` / `end`),
+                // lowercase segs[5] when segs[4] == `call` (`start` / `active`),
+                // and lowercase segs[6] when segs[4] == `members` (`nickname`), preserving `{memberId}` in segs[5].
                 if let Some(sub) = segs.get_mut(2) {
                     sub.make_ascii_lowercase();
                 }
@@ -103,6 +104,11 @@ pub fn normalize_express_path(path: &str) -> String {
                 }
                 if segs.get(4).map(String::as_str) == Some("call")
                     && let Some(leaf) = segs.get_mut(5)
+                {
+                    leaf.make_ascii_lowercase();
+                }
+                if segs.get(4).map(String::as_str) == Some("members")
+                    && let Some(leaf) = segs.get_mut(6)
                 {
                     leaf.make_ascii_lowercase();
                 }
@@ -578,6 +584,18 @@ mod tests {
                 "/api/Chat/Conversations/550E8400-E29B-41D4-A716-446655440000/Members"
             ),
             "/api/chat/conversations/550E8400-E29B-41D4-A716-446655440000/members"
+        );
+        assert_eq!(
+            normalize_express_path(
+                "/api/Chat/Conversations/550E8400-E29B-41D4-A716-446655440000/Avatar/"
+            ),
+            "/api/chat/conversations/550E8400-E29B-41D4-A716-446655440000/avatar"
+        );
+        assert_eq!(
+            normalize_express_path(
+                "/api/Chat/Conversations/550E8400-E29B-41D4-A716-446655440000/Members/550E8400-E29B-41D4-A716-446655440001/Nickname/"
+            ),
+            "/api/chat/conversations/550E8400-E29B-41D4-A716-446655440000/members/550E8400-E29B-41D4-A716-446655440001/nickname"
         );
         assert_eq!(
             normalize_express_path(

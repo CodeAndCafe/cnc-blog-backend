@@ -303,7 +303,21 @@ async fn finalize_and_broadcast_call(
             .await
             {
                 Ok((msg_doc, updated_conv)) => {
-                    let msg_view = msg_doc.to_view_json();
+                    let sender_nickname = ChatConversationDoc::get_member_nickname_client(
+                        client,
+                        finalized_call.conversation_id,
+                        finalized_call.initiator_id,
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                    let sticker_base_url = state.config.sticker_base_url();
+                    let msg_view = msg_doc.to_view_json_full(
+                        sender_nickname,
+                        Vec::new(),
+                        Vec::new(),
+                        &sticker_base_url,
+                    );
                     if let Err(err) = broadcast_and_load_conversation_with_client(
                         state,
                         client,

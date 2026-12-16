@@ -410,7 +410,7 @@ fn sanitize_basename(raw: &str) -> &str {
 
 /// Parity with `UploadController.js:7-10`:
 /// `process.env.BACKEND_URL || \`${req.protocol}://${req.get("host")}\`` trimmed with all trailing `/` stripped.
-fn resolve_base_url(
+pub(crate) fn resolve_base_url(
     configured_backend_url: Option<&str>,
     headers: &HeaderMap,
     uri: &Uri,
