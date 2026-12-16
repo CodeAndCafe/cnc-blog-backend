@@ -290,6 +290,12 @@ impl AppConfig {
         Ok(Self::from_env())
     }
 
+    /// Resolve the canonical CDN base URL for shared sticker assets (no trailing `/`),
+    /// deriving from `S3_PUBLIC_URL` when S3 is configured or falling back to the default CDN URL.
+    pub fn sticker_base_url(&self) -> String {
+        super::stickers::resolve_sticker_base_url(self.s3.as_ref().map(|s3| s3.public_url.as_str()))
+    }
+
     fn validate_production_lookup<F>(lookup: F) -> Result<(), String>
     where
         F: Fn(&str) -> Option<String>,

@@ -20,8 +20,8 @@ use super::super::error::{
 use super::super::livekit::{LiveKitWebhookEvent, mint_access_token, verify_webhook_request};
 use super::super::middleware::auth::AuthUser;
 use super::super::models::call::{
-    CallMutationOutcome, ChatCallDoc, ChatCallViewJson, JoinCallOutcome, can_end_call,
-    format_call_summary_message, parse_call_type,
+    CallLeaveSource, CallMutationOutcome, ChatCallDoc, ChatCallViewJson, JoinCallOutcome,
+    can_end_call, format_call_summary_message, parse_call_type,
 };
 use super::super::models::chat::{
     ChatConversationDoc, ChatMessageDoc, ChatUserDirectoryJson, make_message_preview,
@@ -296,6 +296,7 @@ async fn finalize_and_broadcast_call(
                 finalized_call.conversation_id,
                 &sender,
                 &summary_text,
+                None,
                 None,
                 &preview,
             )
@@ -711,7 +712,7 @@ async fn leave_call(
         call_id,
         &conv.kind,
         auth_user.id,
-        false,
+        CallLeaveSource::Explicit,
     )
     .await?
     {
@@ -815,6 +816,41 @@ async fn end_call(
     ))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WebhookCallAction<'a> {
+    ParticipantJoined { room_name: &'a str, user_id: Uuid },
+    ParticipantLeft { room_name: &'a str, user_id: Uuid },
+    RoomFinished { room_name: &'a str },
+}
+
+fn parse_webhook_action(payload: &LiveKitWebhookEvent) -> Option<WebhookCallAction<'_>> {
+    let room_name = payload
+        .room
+        .as_ref()
+        .map(|r| r.name.trim())
+        .filter(|s| !s.is_empty())?;
+    let parse_participant_id = || {
+        payload
+            .participant
+            .as_ref()
+            .map(|p| p.identity.trim())
+            .filter(|s| !s.is_empty())
+            .and_then(|s| Uuid::parse_str(s).ok())
+    };
+    match payload.event.as_str() {
+        "participant_joined" => Some(WebhookCallAction::ParticipantJoined {
+            room_name,
+            user_id: parse_participant_id()?,
+        }),
+        "participant_left" => Some(WebhookCallAction::ParticipantLeft {
+            room_name,
+            user_id: parse_participant_id()?,
+        }),
+        "room_finished" => Some(WebhookCallAction::RoomFinished { room_name }),
+        _ => None,
+    }
+}
+
 /// `POST /api/livekit/webhook` — verify LiveKit HS256 JWT + SHA-256 body digest and sync call state.
 async fn livekit_webhook(
     State(state): State<AppState>,
@@ -833,17 +869,17 @@ async fn livekit_webhook(
     let payload: LiveKitWebhookEvent = serde_json::from_slice(&raw_body)
         .map_err(|e| AppError::BadRequest(format!("Invalid LiveKit webhook payload: {e}")))?;
 
-    let room_name = payload
-        .room
-        .as_ref()
-        .map(|r| r.name.trim())
-        .filter(|s| !s.is_empty());
-
-    let Some(room_name) = room_name else {
+    let Some(action) = parse_webhook_action(&payload) else {
         return Ok(express_json(
             StatusCode::OK,
             &WebhookOkResponse { ok: true },
         ));
+    };
+
+    let room_name = match action {
+        WebhookCallAction::ParticipantJoined { room_name, .. }
+        | WebhookCallAction::ParticipantLeft { room_name, .. }
+        | WebhookCallAction::RoomFinished { room_name } => room_name,
     };
 
     let mut client = state.db.get().await?;
@@ -861,15 +897,9 @@ async fn livekit_webhook(
         ));
     };
 
-    match payload.event.as_str() {
-        "participant_joined" => {
-            if let Some(identity) = payload
-                .participant
-                .as_ref()
-                .map(|p| p.identity.trim())
-                .filter(|s| !s.is_empty())
-                && let Ok(user_id) = Uuid::parse_str(identity)
-                && ChatConversationDoc::is_member_client(&client, conv.id, user_id).await?
+    match action {
+        WebhookCallAction::ParticipantJoined { user_id, .. } => {
+            if ChatConversationDoc::is_member_client(&client, conv.id, user_id).await?
                 && let JoinCallOutcome::Joined(updated) =
                     ChatCallDoc::join_existing_client(&mut client, call.id, user_id).await?
                 && let Err(err) = broadcast_call_event_with_client(
@@ -885,48 +915,41 @@ async fn livekit_webhook(
                 tracing::warn!(call_id = %call.id, error = ?err, "Webhook participant_joined broadcast failed");
             }
         }
-        "participant_left" => {
-            if let Some(identity) = payload
-                .participant
-                .as_ref()
-                .map(|p| p.identity.trim())
-                .filter(|s| !s.is_empty())
-                && let Ok(user_id) = Uuid::parse_str(identity)
+        WebhookCallAction::ParticipantLeft { user_id, .. } => {
+            match ChatCallDoc::leave_client(
+                &mut client,
+                call.id,
+                &conv.kind,
+                user_id,
+                CallLeaveSource::Webhook,
+            )
+            .await?
             {
-                match ChatCallDoc::leave_client(&mut client, call.id, &conv.kind, user_id, true)
-                    .await?
-                {
-                    CallMutationOutcome::Updated(updated) => {
-                        if let Err(err) = broadcast_call_event_with_client(
-                            &state,
-                            &client,
-                            &conv,
-                            &updated,
-                            None,
-                            "call_updated",
-                        )
-                        .await
-                        {
-                            tracing::warn!(call_id = %call.id, error = ?err, "Webhook participant_left broadcast failed");
-                        }
+                CallMutationOutcome::Updated(updated) => {
+                    if let Err(err) = broadcast_call_event_with_client(
+                        &state,
+                        &client,
+                        &conv,
+                        &updated,
+                        None,
+                        "call_updated",
+                    )
+                    .await
+                    {
+                        tracing::warn!(call_id = %call.id, error = ?err, "Webhook participant_left broadcast failed");
                     }
-                    CallMutationOutcome::Finalized(finalized) => {
-                        let _ = finalize_and_broadcast_call(
-                            &state,
-                            &mut client,
-                            &conv,
-                            &finalized,
-                            None,
-                        )
-                        .await;
-                    }
-                    CallMutationOutcome::NotFound
-                    | CallMutationOutcome::AlreadyTerminal(_)
-                    | CallMutationOutcome::NoOp(_) => {}
                 }
+                CallMutationOutcome::Finalized(finalized) => {
+                    let _ =
+                        finalize_and_broadcast_call(&state, &mut client, &conv, &finalized, None)
+                            .await;
+                }
+                CallMutationOutcome::NotFound
+                | CallMutationOutcome::AlreadyTerminal(_)
+                | CallMutationOutcome::NoOp(_) => {}
             }
         }
-        "room_finished" => {
+        WebhookCallAction::RoomFinished { .. } => {
             if let CallMutationOutcome::Finalized(finalized) =
                 ChatCallDoc::finish_from_webhook_client(&mut client, call.id).await?
             {
@@ -934,7 +957,6 @@ async fn livekit_webhook(
                     finalize_and_broadcast_call(&state, &mut client, &conv, &finalized, None).await;
             }
         }
-        _ => {}
     }
 
     Ok(express_json(
@@ -956,8 +978,12 @@ async fn reap_stale_calls(state: &AppState) {
     match ChatCallDoc::list_stale_ringing_ids_client(&client, RINGING_TIMEOUT_SECS).await {
         Ok(ids) => {
             for call_id in ids {
-                match ChatCallDoc::finalize_atomic_client(&mut client, call_id, "missed", "timeout")
-                    .await
+                match ChatCallDoc::reap_stale_ringing_client(
+                    &mut client,
+                    call_id,
+                    RINGING_TIMEOUT_SECS,
+                )
+                .await
                 {
                     Ok(Some(finalized)) => {
                         if let Ok(Some(conv)) = ChatConversationDoc::find_by_id_client(
@@ -992,11 +1018,10 @@ async fn reap_stale_calls(state: &AppState) {
     {
         Ok(ids) => {
             for call_id in ids {
-                match ChatCallDoc::finalize_atomic_client(
+                match ChatCallDoc::reap_stale_empty_active_client(
                     &mut client,
                     call_id,
-                    "ended",
-                    "empty_timeout",
+                    EMPTY_ACTIVE_TIMEOUT_SECS,
                 )
                 .await
                 {
@@ -1114,6 +1139,7 @@ mod tests {
             images_dir: PathBuf::from("src/images"),
             realtime: RealtimeHub::new(),
             s3: None,
+            sticker_rate_limiter: crate::units::util::stickers::StickerRateLimiter::new(),
         };
         let router = json_routes()
             .merge(webhook_routes())
@@ -1334,6 +1360,198 @@ mod tests {
                 "code": "CALL_ALREADY_ENDED",
                 "message": "Call has already ended"
             })
+        );
+    }
+
+    fn sign_webhook_jwt(lk: &LiveKitConfig, payload: &[u8]) -> String {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let claims = LiveKitWebhookClaims {
+            iss: lk.api_key.clone(),
+            sha256: STANDARD.encode(Sha256::digest(payload)),
+            nbf: Some(now.saturating_sub(5)),
+            exp: Some(now.saturating_add(300)),
+        };
+        let key = EncodingKey::from_secret(lk.api_secret.as_bytes()).expect("key");
+        encode(&Header::new(Algorithm::HS256), &claims, &key).expect("encode")
+    }
+
+    #[test]
+    fn parse_webhook_action_routes_call_events_and_skips_unrelated_or_malformed() {
+        let uid = Uuid::from_u128(0x550e_8400_e29b_41d4_a716_4466_5544_0011);
+
+        let left_event: LiveKitWebhookEvent = serde_json::from_value(json!({
+            "event": "participant_left",
+            "room": { "name": " cnc-call-123 " },
+            "participant": { "identity": format!(" {uid} ") }
+        }))
+        .expect("parse participant_left");
+        assert_eq!(
+            parse_webhook_action(&left_event),
+            Some(WebhookCallAction::ParticipantLeft {
+                room_name: "cnc-call-123",
+                user_id: uid,
+            })
+        );
+
+        let joined_event: LiveKitWebhookEvent = serde_json::from_value(json!({
+            "event": "participant_joined",
+            "room": { "name": "cnc-call-123" },
+            "participant": { "identity": uid.to_string() }
+        }))
+        .expect("parse participant_joined");
+        assert_eq!(
+            parse_webhook_action(&joined_event),
+            Some(WebhookCallAction::ParticipantJoined {
+                room_name: "cnc-call-123",
+                user_id: uid,
+            })
+        );
+
+        let finished_event: LiveKitWebhookEvent = serde_json::from_value(json!({
+            "event": "room_finished",
+            "room": { "name": "cnc-call-123" }
+        }))
+        .expect("parse room_finished");
+        assert_eq!(
+            parse_webhook_action(&finished_event),
+            Some(WebhookCallAction::RoomFinished {
+                room_name: "cnc-call-123",
+            })
+        );
+
+        // Non-UUID participant identity, blank room, or non-call-lifecycle event -> None.
+        let bad_identity: LiveKitWebhookEvent = serde_json::from_value(json!({
+            "event": "participant_left",
+            "room": { "name": "cnc-call-123" },
+            "participant": { "identity": "egress-recorder" }
+        }))
+        .expect("parse bad identity");
+        assert_eq!(parse_webhook_action(&bad_identity), None);
+
+        let blank_room: LiveKitWebhookEvent = serde_json::from_value(json!({
+            "event": "room_finished",
+            "room": { "name": "   " }
+        }))
+        .expect("parse blank room");
+        assert_eq!(parse_webhook_action(&blank_room), None);
+
+        let track_published: LiveKitWebhookEvent = serde_json::from_value(json!({
+            "event": "track_published",
+            "room": { "name": "cnc-call-123" },
+            "participant": { "identity": uid.to_string() }
+        }))
+        .expect("parse track_published");
+        assert_eq!(parse_webhook_action(&track_published), None);
+    }
+
+    #[tokio::test]
+    async fn webhook_endpoint_short_circuits_non_call_events_and_non_uuid_participant_left_before_db()
+     {
+        let lk = LiveKitConfig {
+            url: "wss://livekit.codeandcafe.com".to_string(),
+            api_key: "APILKTest".to_string(),
+            api_secret: "super-secret-webhook-signing-key-123456".to_string(),
+        };
+        let (app, _) = build_test_app(Some(lk.clone()));
+
+        for payload in [
+            br#"{"event":"track_published","room":{"name":"cnc-call-abc"}}"#.as_slice(),
+            br#"{"event":"room_started","room":{"name":"cnc-call-abc"}}"#.as_slice(),
+            br#"{"event":"participant_left","room":{"name":"cnc-call-abc"},"participant":{"identity":"not-a-uuid"}}"#.as_slice(),
+        ] {
+            let jwt = sign_webhook_jwt(&lk, payload);
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/livekit/webhook")
+                .header(header::CONTENT_TYPE, "application/webhook+json")
+                .header(header::AUTHORIZATION, jwt)
+                .body(Body::from(payload))
+                .expect("req");
+            let res = app.call(req).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            let bytes = to_bytes(res.into_body(), 4096).await.expect("body");
+            let body: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(body, json!({ "ok": true }));
+        }
+    }
+
+    #[test]
+    fn webhook_participant_left_vs_explicit_leave_handler_outcomes() {
+        use crate::units::util::models::call::decide_leave_outcome_for_source;
+
+        let init = Uuid::from_u128(101);
+        let peer = Uuid::from_u128(202);
+
+        // Parse an authentic LiveKit participant_left webhook body and verify handler routing.
+        let raw_webhook = json!({
+            "event": "participant_left",
+            "room": { "name": "cnc-call-550e8400-e29b-41d4-a716-446655440099" },
+            "participant": { "identity": peer.to_string() }
+        });
+        let event: LiveKitWebhookEvent = serde_json::from_value(raw_webhook).expect("webhook json");
+        let Some(WebhookCallAction::ParticipantLeft { user_id, .. }) = parse_webhook_action(&event)
+        else {
+            panic!("expected WebhookCallAction::ParticipantLeft");
+        };
+        assert_eq!(user_id, peer);
+
+        // Webhook participant_left on 1-1 active call with 1 peer still joined -> Updated (None), NOT Finalized.
+        assert_eq!(
+            decide_leave_outcome_for_source(
+                CallLeaveSource::Webhook,
+                "active",
+                true,
+                "direct",
+                init,
+                user_id,
+                1,
+            ),
+            None
+        );
+
+        // Webhook participant_left on 1-1 active call when last peer drops (remaining_joined == 0) -> Finalized ("ended").
+        assert_eq!(
+            decide_leave_outcome_for_source(
+                CallLeaveSource::Webhook,
+                "active",
+                true,
+                "direct",
+                init,
+                init,
+                0,
+            ),
+            Some(("ended", "completed"))
+        );
+
+        // Webhook participant_left during ringing (initiator transient reconnect) -> Updated (None), keeps ringing alive.
+        assert_eq!(
+            decide_leave_outcome_for_source(
+                CallLeaveSource::Webhook,
+                "ringing",
+                false,
+                "direct",
+                init,
+                init,
+                0,
+            ),
+            None
+        );
+
+        // Explicit POST /api/chat/calls/{callId}/leave on 1-1 active call with 1 peer remaining -> Finalized immediately ("ended").
+        assert_eq!(
+            decide_leave_outcome_for_source(
+                CallLeaveSource::Explicit,
+                "active",
+                true,
+                "direct",
+                init,
+                user_id,
+                1,
+            ),
+            Some(("ended", "completed"))
         );
     }
 }

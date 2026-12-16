@@ -90,6 +90,15 @@ pub enum CallMutationOutcome {
     Finalized(ChatCallDoc),
 }
 
+/// Origin of a participant leave transition (`POST /leave` vs LiveKit `participant_left` webhook).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallLeaveSource {
+    /// Explicit user hang-up via `POST /api/chat/calls/{callId}/leave`.
+    Explicit,
+    /// Passive LiveKit Server `participant_left` webhook (may reflect a transient network drop).
+    Webhook,
+}
+
 /// Validate and normalize `callType` (`"audio"` or `"video"`, defaulting to `"audio"` when omitted).
 pub fn parse_call_type(raw: Option<&str>) -> Result<&'static str, AppError> {
     match raw {
@@ -140,7 +149,7 @@ pub fn decide_decline_outcome(
     None
 }
 
-/// Pure decision function for leaving a call.
+/// Pure decision function for explicit user leave (`POST /api/chat/calls/{callId}/leave`).
 /// Returns `Some((new_status, end_reason))` if the call should transition to terminal, or `None` if it stays live.
 pub fn decide_leave_outcome(
     call_status: &str,
@@ -169,6 +178,57 @@ pub fn decide_leave_outcome(
         return Some(("missed", "cancelled"));
     }
     None
+}
+
+/// Pure decision function for a LiveKit `participant_left` webhook.
+///
+/// Transient mobile/network drops must NOT tear down a live 1-1 or group call while another
+/// participant is still joined, nor kill a `'ringing'` call if the initiator briefly reconnects
+/// before the callee answers (the 45s ringing reaper or LiveKit `room_finished` handles timeouts).
+/// Finalizes only when an `'active'` call drops to zero remaining `'joined'` participants.
+pub fn decide_webhook_leave_outcome(
+    call_status: &str,
+    remaining_joined: usize,
+) -> Option<(&'static str, &'static str)> {
+    if call_status == "active" && remaining_joined == 0 {
+        return Some(("ended", "completed"));
+    }
+    None
+}
+
+/// Dispatch leave finalization decision based on `source` (`Explicit` hang-up vs LiveKit `Webhook`).
+pub fn decide_leave_outcome_for_source(
+    source: CallLeaveSource,
+    call_status: &str,
+    answered: bool,
+    conv_kind: &str,
+    initiator_id: Uuid,
+    leaving_user_id: Uuid,
+    remaining_joined: usize,
+) -> Option<(&'static str, &'static str)> {
+    match source {
+        CallLeaveSource::Explicit => decide_leave_outcome(
+            call_status,
+            answered,
+            conv_kind,
+            initiator_id,
+            leaving_user_id,
+            remaining_joined,
+        ),
+        CallLeaveSource::Webhook => decide_webhook_leave_outcome(call_status, remaining_joined),
+    }
+}
+
+/// Guard check for the ringing-timeout reaper after locking the call row.
+/// Prevents overwriting a call that was concurrently promoted to `'active'` or already finalized.
+pub fn should_reap_ringing_call(call_status: &str) -> bool {
+    call_status == "ringing"
+}
+
+/// Guard check for the empty-active reaper after locking the call row.
+/// Prevents closing a call that already ended or where a participant has since rejoined.
+pub fn should_reap_empty_active_call(call_status: &str, joined_count: usize) -> bool {
+    call_status == "active" && joined_count == 0
 }
 
 /// Pure decision function for explicitly ending a call via `POST /api/chat/calls/{callId}/end`.
@@ -629,8 +689,8 @@ impl ChatCallDoc {
             "SELECT {CALL_SELECT_COLUMNS} \
              FROM chat_calls \
              WHERE conversation_id = $1 AND status IN ('ringing', 'active') \
-             FOR UPDATE \
-             LIMIT 1"
+             LIMIT 1 \
+             FOR UPDATE"
         );
         if let Some(existing_row) = tx.query_opt(&live_sql, &[&conversation_id]).await? {
             let existing = Self::from_row(&existing_row);
@@ -770,13 +830,19 @@ impl ChatCallDoc {
     }
 
     /// Atomically record `user_id` leaving `call_id` and finalize the call when appropriate.
-    /// When `only_if_joined` is `true` (LiveKit webhook), returns `NoOp` if the user was not `'joined'`.
+    ///
+    /// - `CallLeaveSource::Explicit` (`POST /api/chat/calls/{callId}/leave`): upserts `'left'`
+    ///   and applies `decide_leave_outcome` (immediately ends direct calls when `remaining_joined <= 1`
+    ///   and cancels ringing calls when the initiator hangs up).
+    /// - `CallLeaveSource::Webhook` (LiveKit `participant_left`): updates `'left'` only if the user
+    ///   was currently `'joined'` (otherwise `NoOp`) and applies `decide_webhook_leave_outcome` so
+    ///   transient disconnects keep ringing and 1-1/group active calls alive while peers can reconnect.
     pub async fn leave_client(
         client: &mut Object,
         call_id: Uuid,
         conv_kind: &str,
         user_id: Uuid,
-        only_if_joined: bool,
+        source: CallLeaveSource,
     ) -> Result<CallMutationOutcome, AppError> {
         let tx = client.transaction().await?;
         let lock_sql =
@@ -789,36 +855,40 @@ impl ChatCallDoc {
             return Ok(CallMutationOutcome::AlreadyTerminal(call));
         }
 
-        if only_if_joined {
-            let affected = tx
-                .execute(
-                    "UPDATE chat_call_participants \
+        match source {
+            CallLeaveSource::Webhook => {
+                let affected = tx
+                    .execute(
+                        "UPDATE chat_call_participants \
+                         SET state = 'left', \
+                             left_at = clock_timestamp(), \
+                             updated_at = clock_timestamp() \
+                         WHERE call_id = $1 AND user_id = $2 AND state = 'joined'",
+                        &[&call.id, &user_id],
+                    )
+                    .await?;
+                if affected == 0 {
+                    tx.commit().await?;
+                    return Ok(CallMutationOutcome::NoOp(call));
+                }
+            }
+            CallLeaveSource::Explicit => {
+                tx.execute(
+                    "INSERT INTO chat_call_participants (call_id, user_id, state, joined_at, left_at, updated_at) \
+                     VALUES ($1, $2, 'left', NULL, clock_timestamp(), clock_timestamp()) \
+                     ON CONFLICT (call_id, user_id) DO UPDATE \
                      SET state = 'left', \
                          left_at = clock_timestamp(), \
-                         updated_at = clock_timestamp() \
-                     WHERE call_id = $1 AND user_id = $2 AND state = 'joined'",
+                         updated_at = clock_timestamp()",
                     &[&call.id, &user_id],
                 )
                 .await?;
-            if affected == 0 {
-                tx.commit().await?;
-                return Ok(CallMutationOutcome::NoOp(call));
             }
-        } else {
-            tx.execute(
-                "INSERT INTO chat_call_participants (call_id, user_id, state, joined_at, left_at, updated_at) \
-                 VALUES ($1, $2, 'left', NULL, clock_timestamp(), clock_timestamp()) \
-                 ON CONFLICT (call_id, user_id) DO UPDATE \
-                 SET state = 'left', \
-                     left_at = clock_timestamp(), \
-                     updated_at = clock_timestamp()",
-                &[&call.id, &user_id],
-            )
-            .await?;
         }
 
         let (remaining_joined, _) = count_participants_by_state_tx(&tx, call.id).await?;
-        if let Some((new_status, end_reason)) = decide_leave_outcome(
+        if let Some((new_status, end_reason)) = decide_leave_outcome_for_source(
+            source,
             &call.status,
             call.answered_at.is_some(),
             conv_kind,
@@ -898,16 +968,78 @@ impl ChatCallDoc {
         Ok(CallMutationOutcome::AlreadyTerminal(call))
     }
 
-    /// Atomically transition a live call to a terminal state (used by the background reaper).
-    /// Returns `Some(finalized_call)` ONLY for the single caller that won the conditional `UPDATE`.
-    pub async fn finalize_atomic_client(
+    /// Atomically reap a stale `'ringing'` call only if, after locking the row `FOR UPDATE`,
+    /// it is still `'ringing'` and older than `ringing_timeout_secs`.
+    /// Prevents racing with a concurrent answer (`POST /join`) promoting the call to `'active'`.
+    pub async fn reap_stale_ringing_client(
         client: &mut Object,
         call_id: Uuid,
-        target_status: &str,
-        end_reason: &str,
+        ringing_timeout_secs: i64,
     ) -> Result<Option<Self>, AppError> {
         let tx = client.transaction().await?;
-        let finalized = finalize_call_in_tx(&tx, call_id, target_status, end_reason).await?;
+        let lock_sql =
+            format!("SELECT {CALL_SELECT_COLUMNS} FROM chat_calls WHERE id = $1 FOR UPDATE");
+        let Some(row) = tx.query_opt(&lock_sql, &[&call_id]).await? else {
+            return Ok(None);
+        };
+        let call = Self::from_row(&row);
+        if !should_reap_ringing_call(&call.status) {
+            return Ok(None);
+        }
+        let still_stale = tx
+            .query_opt(
+                "SELECT 1 FROM chat_calls \
+                 WHERE id = $1 \
+                   AND status = 'ringing' \
+                   AND started_at < clock_timestamp() - make_interval(secs => $2::double precision)",
+                &[&call.id, &(ringing_timeout_secs as f64)],
+            )
+            .await?
+            .is_some();
+        if !still_stale {
+            return Ok(None);
+        }
+        let finalized = finalize_call_in_tx(&tx, call.id, "missed", "timeout").await?;
+        tx.commit().await?;
+        Ok(finalized)
+    }
+
+    /// Atomically reap a zombie empty `'active'` call only if, after locking the row `FOR UPDATE`,
+    /// it is still `'active'`, has zero `'joined'` participants, and remains older than `empty_timeout_secs`.
+    /// Prevents closing a call when a dropped peer reconnects right as the reaper sweeps.
+    pub async fn reap_stale_empty_active_client(
+        client: &mut Object,
+        call_id: Uuid,
+        empty_timeout_secs: i64,
+    ) -> Result<Option<Self>, AppError> {
+        let tx = client.transaction().await?;
+        let lock_sql =
+            format!("SELECT {CALL_SELECT_COLUMNS} FROM chat_calls WHERE id = $1 FOR UPDATE");
+        let Some(row) = tx.query_opt(&lock_sql, &[&call_id]).await? else {
+            return Ok(None);
+        };
+        let call = Self::from_row(&row);
+        let (joined_cnt, _) = count_participants_by_state_tx(&tx, call.id).await?;
+        if !should_reap_empty_active_call(&call.status, joined_cnt) {
+            return Ok(None);
+        }
+        let still_stale = tx
+            .query_opt(
+                "SELECT 1 FROM chat_calls cc \
+                 WHERE cc.id = $1 \
+                   AND cc.status = 'active' \
+                   AND COALESCE( \
+                       (SELECT MAX(p.left_at) FROM chat_call_participants p WHERE p.call_id = cc.id), \
+                       cc.updated_at \
+                   ) < clock_timestamp() - make_interval(secs => $2::double precision)",
+                &[&call.id, &(empty_timeout_secs as f64)],
+            )
+            .await?
+            .is_some();
+        if !still_stale {
+            return Ok(None);
+        }
+        let finalized = finalize_call_in_tx(&tx, call.id, "ended", "empty_timeout").await?;
         tx.commit().await?;
         Ok(finalized)
     }
@@ -1081,6 +1213,196 @@ mod tests {
             decide_end_outcome("ringing", false),
             ("missed", "cancelled")
         );
+    }
+
+    #[test]
+    fn explicit_leave_vs_webhook_participant_left_resilience_contract() {
+        let init = Uuid::from_u128(1);
+        let peer = Uuid::from_u128(2);
+
+        // 1. Explicit POST /leave on 1-1 active call finalizes immediately ("ended").
+        assert_eq!(
+            decide_leave_outcome_for_source(
+                CallLeaveSource::Explicit,
+                "active",
+                true,
+                "direct",
+                init,
+                peer,
+                1,
+            ),
+            Some(("ended", "completed"))
+        );
+        assert_eq!(
+            decide_leave_outcome_for_source(
+                CallLeaveSource::Explicit,
+                "active",
+                true,
+                "direct",
+                init,
+                init,
+                1,
+            ),
+            Some(("ended", "completed"))
+        );
+        assert_eq!(
+            decide_leave_outcome_for_source(
+                CallLeaveSource::Explicit,
+                "active",
+                true,
+                "direct",
+                init,
+                init,
+                0,
+            ),
+            Some(("ended", "completed"))
+        );
+        // Explicit initiator hang-up during ringing cancels immediately.
+        assert_eq!(
+            decide_leave_outcome_for_source(
+                CallLeaveSource::Explicit,
+                "ringing",
+                false,
+                "direct",
+                init,
+                init,
+                0,
+            ),
+            Some(("missed", "cancelled"))
+        );
+
+        // 2. LiveKit participant_left webhook on 1-1 active call with remaining_joined == 1
+        // returns None (so leave_client yields Updated, keeping call live for seamless reconnect!).
+        assert_eq!(
+            decide_leave_outcome_for_source(
+                CallLeaveSource::Webhook,
+                "active",
+                true,
+                "direct",
+                init,
+                peer,
+                1,
+            ),
+            None
+        );
+        assert_eq!(
+            decide_leave_outcome_for_source(
+                CallLeaveSource::Webhook,
+                "active",
+                true,
+                "direct",
+                init,
+                init,
+                1,
+            ),
+            None
+        );
+        // Same for group active call while >= 1 participant remains joined.
+        assert_eq!(
+            decide_leave_outcome_for_source(
+                CallLeaveSource::Webhook,
+                "active",
+                true,
+                "group",
+                init,
+                peer,
+                2,
+            ),
+            None
+        );
+        assert_eq!(
+            decide_leave_outcome_for_source(
+                CallLeaveSource::Webhook,
+                "active",
+                true,
+                "group",
+                init,
+                peer,
+                1,
+            ),
+            None
+        );
+
+        // 3. LiveKit participant_left webhook when remaining_joined == 0 on an active call
+        // finalizes cleanly ("ended" / "completed") for both direct and group calls.
+        assert_eq!(
+            decide_leave_outcome_for_source(
+                CallLeaveSource::Webhook,
+                "active",
+                true,
+                "direct",
+                init,
+                peer,
+                0,
+            ),
+            Some(("ended", "completed"))
+        );
+        assert_eq!(
+            decide_leave_outcome_for_source(
+                CallLeaveSource::Webhook,
+                "active",
+                true,
+                "group",
+                init,
+                init,
+                0,
+            ),
+            Some(("ended", "completed"))
+        );
+
+        // 4. LiveKit participant_left webhook during ringing NEVER prematurely kills the call
+        // (even if initiator drops to remaining_joined == 0 while reconnecting).
+        for conv_kind in ["direct", "group"] {
+            for leaving in [init, peer] {
+                for remaining in [0usize, 1, 2] {
+                    assert_eq!(
+                        decide_leave_outcome_for_source(
+                            CallLeaveSource::Webhook,
+                            "ringing",
+                            false,
+                            conv_kind,
+                            init,
+                            leaving,
+                            remaining,
+                        ),
+                        None,
+                        "webhook participant_left must not kill ringing call \
+                         (kind={conv_kind}, remaining={remaining})"
+                    );
+                }
+            }
+        }
+
+        // Terminal statuses never produce a new finalization decision.
+        for terminal in ["ended", "missed", "declined"] {
+            assert_eq!(decide_webhook_leave_outcome(terminal, 0), None);
+        }
+    }
+
+    #[test]
+    fn reaper_guards_and_rejoin_promotion_prevent_race_conditions() {
+        let init = Uuid::from_u128(1);
+        let peer = Uuid::from_u128(2);
+
+        // Ringing reaper only finalizes if call is still ringing after locking FOR UPDATE.
+        assert!(should_reap_ringing_call("ringing"));
+        assert!(!should_reap_ringing_call("active"));
+        assert!(!should_reap_ringing_call("ended"));
+        assert!(!should_reap_ringing_call("missed"));
+        assert!(!should_reap_ringing_call("declined"));
+
+        // Empty active reaper only finalizes if still active AND zero participants are joined.
+        assert!(should_reap_empty_active_call("active", 0));
+        assert!(!should_reap_empty_active_call("active", 1));
+        assert!(!should_reap_empty_active_call("active", 2));
+        assert!(!should_reap_empty_active_call("ringing", 0));
+        assert!(!should_reap_empty_active_call("ended", 0));
+
+        // Initiator reconnecting after transient drop during ringing does not falsely answer call;
+        // callee answering while initiator is momentarily dropped still promotes to active.
+        assert!(!should_promote_to_active("ringing", init, init, 1));
+        assert!(should_promote_to_active("ringing", init, peer, 1));
+        assert!(!should_promote_to_active("active", init, peer, 2));
     }
 
     #[test]

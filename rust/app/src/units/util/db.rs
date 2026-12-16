@@ -215,8 +215,13 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     shared_post_categories TEXT[] NOT NULL DEFAULT '{}',
     shared_post_author_username TEXT,
     shared_post_author_full_name TEXT,
+    sticker_pack_id TEXT,
+    sticker_id TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS sticker_pack_id TEXT;
+ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS sticker_id TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_chat_messages_conversation_created ON chat_messages (conversation_id, created_at ASC, id ASC);
 

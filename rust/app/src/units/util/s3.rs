@@ -6,6 +6,7 @@ use std::fmt;
 use std::time::Duration;
 
 use axum::body::Body;
+use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use futures_util::stream;
 use sha2::{Digest, Sha256};
@@ -20,15 +21,19 @@ const AWS_EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934c
 
 /// Streamed S3 `GetObject` response payload + metadata.
 pub struct S3ObjectStream {
+    pub status: StatusCode,
     pub content_length: Option<u64>,
     pub content_type: Option<String>,
+    pub content_range: Option<String>,
+    pub accept_ranges: Option<String>,
     pub body: Body,
 }
 
-/// Error returned by [`S3Client::get_object_stream`].
+/// Error returned by [`S3Client::get_object_stream`] and [`S3Client::get_object_with_range`].
 #[derive(Debug)]
 pub enum S3GetError {
     NotFound,
+    RangeNotSatisfiable { content_range: Option<String> },
     Upstream(String),
 }
 
@@ -320,6 +325,21 @@ impl S3Client {
         bucket: &str,
         key: &str,
     ) -> Result<S3ObjectStream, S3GetError> {
+        self.get_object_with_range(bucket, key, None).await
+    }
+
+    /// Stream an object via SigV4-signed path-style `GET /{bucket}/{key}` with an optional
+    /// validated HTTP `Range` header (e.g. `bytes=0-1023`, `bytes=1024-`, `bytes=-512`).
+    /// Preserves `200 OK`, `206 Partial Content`, `Content-Range`, `Accept-Ranges`,
+    /// `Content-Length`, and `416 Range Not Satisfiable`.
+    /// Note: per AWS SigV4, `Range` does not need to be listed in `SignedHeaders` (which stay
+    /// strictly `host;x-amz-content-sha256;x-amz-date`).
+    pub async fn get_object_with_range(
+        &self,
+        bucket: &str,
+        key: &str,
+        range: Option<&str>,
+    ) -> Result<S3ObjectStream, S3GetError> {
         let signed = sign_s3_request(
             &self.config,
             &self.host_header,
@@ -332,12 +352,18 @@ impl S3Client {
             Utc::now(),
         );
 
-        let resp = self
+        let mut req = self
             .http
             .get(&signed.url)
             .header("x-amz-content-sha256", &signed.payload_hash)
             .header("x-amz-date", &signed.amz_date)
-            .header("Authorization", &signed.authorization)
+            .header("Authorization", &signed.authorization);
+
+        if let Some(range_val) = range.map(str::trim).filter(|r| !r.is_empty()) {
+            req = req.header("Range", range_val);
+        }
+
+        let resp = req
             .send()
             .await
             .map_err(|e| S3GetError::Upstream(format!("S3 GET request failed: {e}")))?;
@@ -346,7 +372,15 @@ impl S3Client {
         if status == oidc_http::StatusCode::NOT_FOUND {
             return Err(S3GetError::NotFound);
         }
-        if !status.is_success() {
+        if status == oidc_http::StatusCode::RANGE_NOT_SATISFIABLE {
+            let content_range = resp
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            return Err(S3GetError::RangeNotSatisfiable { content_range });
+        }
+        if status != oidc_http::StatusCode::OK && status != oidc_http::StatusCode::PARTIAL_CONTENT {
             let err_body = resp.text().await.unwrap_or_default();
             let snippet: String = err_body.chars().take(256).collect();
             return Err(S3GetError::Upstream(format!(
@@ -354,10 +388,31 @@ impl S3Client {
             )));
         }
 
-        let content_length = resp.content_length();
+        let axum_status = if status == oidc_http::StatusCode::PARTIAL_CONTENT {
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        };
+
+        let content_length = resp.content_length().or_else(|| {
+            resp.headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        });
         let content_type = resp
             .headers()
             .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let content_range = resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let accept_ranges = resp
+            .headers()
+            .get("accept-ranges")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
 
@@ -370,8 +425,11 @@ impl S3Client {
         });
 
         Ok(S3ObjectStream {
+            status: axum_status,
             content_length,
             content_type,
+            content_range,
+            accept_ranges,
             body: Body::from_stream(byte_stream),
         })
     }
@@ -650,6 +708,82 @@ mod tests {
         assert!(
             reqs[3]
                 .starts_with("DELETE /cnc-blog-chat/chat/conv-1/att-1/hello%20file.pdf HTTP/1.1")
+        );
+    }
+
+    #[tokio::test]
+    async fn s3_client_get_object_with_range_preserves_206_416_and_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock s3");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for response_bytes in [
+                b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: 5\r\nContent-Range: bytes 0-4/11\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\nhello".to_vec(),
+                b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */11\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            ] {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.expect("read req");
+                captured.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                sock.write_all(&response_bytes).await.expect("write resp");
+            }
+            captured
+        });
+
+        let cfg = sample_s3_config(&format!("http://{addr}"));
+        let client = S3Client::new(cfg).expect("build S3Client");
+
+        let partial = client
+            .get_object_with_range(
+                client.chat_bucket(),
+                "chat/conv-1/att-2/clip.mp4",
+                Some("bytes=0-4"),
+            )
+            .await
+            .expect("206 range response");
+        assert_eq!(partial.status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(partial.content_length, Some(5));
+        assert_eq!(partial.content_type.as_deref(), Some("video/mp4"));
+        assert_eq!(partial.content_range.as_deref(), Some("bytes 0-4/11"));
+        assert_eq!(partial.accept_ranges.as_deref(), Some("bytes"));
+        let partial_bytes = to_bytes(partial.body, 1024).await.expect("read 206 body");
+        assert_eq!(partial_bytes.as_ref(), b"hello");
+
+        let unsatisfiable = client
+            .get_object_with_range(
+                client.chat_bucket(),
+                "chat/conv-1/att-2/clip.mp4",
+                Some("bytes=999-"),
+            )
+            .await;
+        match unsatisfiable {
+            Err(S3GetError::RangeNotSatisfiable { content_range }) => {
+                assert_eq!(content_range.as_deref(), Some("bytes */11"));
+            }
+            Ok(_) => panic!("expected 416 RangeNotSatisfiable, got Ok"),
+            Err(other) => panic!("expected 416 RangeNotSatisfiable, got {other:?}"),
+        }
+
+        let reqs = server.await.expect("server join");
+        assert_eq!(reqs.len(), 2);
+        let first_lower = reqs[0].to_ascii_lowercase();
+        assert!(
+            first_lower.contains("range: bytes=0-4"),
+            "expected Range header forwarded to S3, got:\n{}",
+            reqs[0]
+        );
+        assert!(
+            first_lower.contains("signedheaders=host;x-amz-content-sha256;x-amz-date"),
+            "SigV4 SignedHeaders must remain canonical host;x-amz-content-sha256;x-amz-date:\n{}",
+            reqs[0]
+        );
+        assert!(
+            reqs[1].to_ascii_lowercase().contains("range: bytes=999-"),
+            "expected second Range header forwarded to S3, got:\n{}",
+            reqs[1]
         );
     }
 }

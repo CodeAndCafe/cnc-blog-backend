@@ -12,6 +12,7 @@ use super::config::AppConfig;
 use super::db::{self, PgPool};
 use super::realtime::RealtimeHub;
 use super::s3::S3Client;
+use super::stickers::StickerRateLimiter;
 
 /// Shared application state injected into every Axum handler.
 #[derive(Clone)]
@@ -24,6 +25,7 @@ pub struct AppState {
     pub images_dir: PathBuf,
     pub realtime: RealtimeHub,
     pub s3: Option<S3Client>,
+    pub sticker_rate_limiter: StickerRateLimiter,
 }
 
 impl FromRef<AppState> for Key {
@@ -89,6 +91,7 @@ pub async fn build_state_with_config(config: AppConfig) -> Result<AppState, Stri
         images_dir,
         realtime: RealtimeHub::new(),
         s3,
+        sticker_rate_limiter: StickerRateLimiter::new(),
     })
 }
 

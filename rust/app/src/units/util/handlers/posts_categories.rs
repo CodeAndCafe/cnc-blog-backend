@@ -2174,6 +2174,7 @@ mod tests {
             images_dir: PathBuf::from("src/images"),
             realtime: RealtimeHub::new(),
             s3: None,
+            sticker_rate_limiter: crate::units::util::stickers::StickerRateLimiter::new(),
         };
         let router = routes()
             .method_not_allowed_fallback(express_not_found_handler)
@@ -2272,6 +2273,7 @@ mod tests {
             images_dir: PathBuf::from("src/images"),
             realtime: RealtimeHub::new(),
             s3: None,
+            sticker_rate_limiter: crate::units::util::stickers::StickerRateLimiter::new(),
         };
 
         // Direct Axum router check (without Express fallback): unregistered method would return 405.

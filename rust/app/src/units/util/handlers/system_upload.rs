@@ -551,6 +551,7 @@ mod tests {
             images_dir,
             realtime: crate::units::util::realtime::RealtimeHub::new(),
             s3: None,
+            sticker_rate_limiter: crate::units::util::stickers::StickerRateLimiter::new(),
         };
         let router = build_app_router(state);
         Some(ExpressApp::new(router, "http://localhost:3000".to_string()))
@@ -1225,6 +1226,7 @@ mod tests {
             images_dir: tmp.path.clone(),
             realtime: crate::units::util::realtime::RealtimeHub::new(),
             s3: Some(s3_client),
+            sticker_rate_limiter: crate::units::util::stickers::StickerRateLimiter::new(),
         };
         let app = ExpressApp::new(build_app_router(state), "http://localhost:3000".to_string());
 

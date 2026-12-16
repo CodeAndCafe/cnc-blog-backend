@@ -12,6 +12,9 @@ use uuid::Uuid;
 
 use super::super::db::PgPool;
 use super::super::error::AppError;
+use super::super::stickers::{
+    ChatStickerDto, DEFAULT_STICKER_BASE_URL, StickerSpec, hydrate_chat_sticker,
+};
 use super::user::{UserDoc, sanitize_image_url};
 use super::{format_js_iso, generate_uuid};
 
@@ -30,7 +33,8 @@ const CONVERSATION_SELECT_COLUMNS: &str = "id, kind, title, last_message_preview
 const MESSAGE_SELECT_COLUMNS: &str = "id, conversation_id, sender_id, sender_username, \
     sender_full_name, sender_avatar_url, content, shared_post_id, shared_post_slug, \
     shared_post_title, shared_post_description, shared_post_image, shared_post_categories, \
-    shared_post_author_username, shared_post_author_full_name, created_at";
+    shared_post_author_username, shared_post_author_full_name, sticker_pack_id, sticker_id, \
+    created_at";
 
 const ATTACHMENT_SELECT_COLUMNS: &str = "id, conversation_id, message_id, uploader_id, \
     storage_backend, storage_bucket, storage_key, file_name, mime_type, size_bytes, kind, created_at";
@@ -119,6 +123,8 @@ pub struct ChatMessageViewJson {
     pub content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared_post: Option<SharedPostPreviewJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sticker: Option<ChatStickerDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<ChatAttachmentViewJson>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -177,6 +183,8 @@ pub struct ChatMessageDoc {
     pub shared_post_categories: Vec<String>,
     pub shared_post_author_username: Option<String>,
     pub shared_post_author_full_name: Option<String>,
+    pub sticker_pack_id: Option<String>,
+    pub sticker_id: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -280,15 +288,31 @@ fn truncate_preview(raw: &str) -> String {
     }
 }
 
-/// Build `last_message_preview`: truncated `content` if non-empty, otherwise `"Đã chia sẻ bài viết: <title>"`.
-pub fn make_message_preview(content: &str, shared_post_title: Option<&str>) -> String {
+/// Build `last_message_preview`: truncated `content` if non-empty, otherwise sticker or shared-post preview.
+pub fn make_message_preview_with_sticker(
+    content: &str,
+    shared_post_title: Option<&str>,
+    sticker_label_vi: Option<&str>,
+) -> String {
     if !content.trim().is_empty() {
         truncate_preview(content)
+    } else if let Some(label_vi) = sticker_label_vi {
+        let trimmed = label_vi.trim();
+        if trimmed.is_empty() {
+            "Nhãn dán".to_string()
+        } else {
+            truncate_preview(&format!("Nhãn dán: {trimmed}"))
+        }
     } else if let Some(title) = shared_post_title {
         truncate_preview(&format!("Đã chia sẻ bài viết: {}", title.trim()))
     } else {
         String::new()
     }
+}
+
+/// Build `last_message_preview`: truncated `content` if non-empty, otherwise `"Đã chia sẻ bài viết: <title>"`.
+pub fn make_message_preview(content: &str, shared_post_title: Option<&str>) -> String {
+    make_message_preview_with_sticker(content, shared_post_title, None)
 }
 
 /// Sanitize a display/storage attachment filename: extract basename, strip control chars/quotes/slashes,
@@ -341,7 +365,7 @@ pub fn classify_attachment_kind(mime_type: &str) -> &'static str {
         .to_ascii_lowercase();
     match base.as_str() {
         "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/avif" => "image",
-        "video/mp4" | "video/webm" | "video/quicktime" => "video",
+        "video/mp4" | "video/webm" | "video/quicktime" | "video/ogg" | "video/x-m4v" => "video",
         "audio/mpeg" | "audio/mp4" | "audio/ogg" | "audio/wav" | "audio/webm" => "audio",
         _ => "file",
     }
@@ -361,11 +385,18 @@ pub fn make_attachment_message_preview(
         return String::new();
     }
     let all_images = attachments.iter().all(|att| att.kind == "image");
+    let all_videos = attachments.iter().all(|att| att.kind == "video");
     if all_images {
         if count == 1 {
             truncate_preview(&format!("Đã gửi hình ảnh: {}", attachments[0].file_name))
         } else {
             format!("Đã gửi {count} hình ảnh")
+        }
+    } else if all_videos {
+        if count == 1 {
+            "Đã gửi một video".to_string()
+        } else {
+            format!("Đã gửi {count} video")
         }
     } else if count == 1 {
         truncate_preview(&format!("Đã gửi tệp: {}", attachments[0].file_name))
@@ -990,20 +1021,29 @@ impl ChatMessageDoc {
                 .try_get("shared_post_author_full_name")
                 .ok()
                 .flatten(),
+            sticker_pack_id: row.try_get("sticker_pack_id").ok().flatten(),
+            sticker_id: row.try_get("sticker_id").ok().flatten(),
             created_at: row.try_get("created_at").unwrap_or(DateTime::UNIX_EPOCH),
         }
     }
 
-    /// Build the REST / SSE JSON DTO for this chat message (without attachments or reactions).
+    /// Build the REST / SSE JSON DTO for this chat message (using default sticker CDN base URL).
     pub fn to_view_json(&self) -> ChatMessageViewJson {
-        self.to_view_json_with_extras(Vec::new(), Vec::new())
+        self.to_view_json_with_sticker_base(DEFAULT_STICKER_BASE_URL)
     }
 
-    /// Build the REST / SSE JSON DTO for this chat message with attached files and reaction summaries.
+    /// Build the REST / SSE JSON DTO for this chat message with an explicit sticker CDN base URL.
+    pub fn to_view_json_with_sticker_base(&self, sticker_base_url: &str) -> ChatMessageViewJson {
+        self.to_view_json_with_extras(Vec::new(), Vec::new(), sticker_base_url)
+    }
+
+    /// Build the REST / SSE JSON DTO for this chat message with attached files, reaction summaries,
+    /// and in-memory sticker hydration (zero extra SQL joins).
     pub fn to_view_json_with_extras(
         &self,
         attachments: Vec<ChatAttachmentViewJson>,
         reactions: Vec<ChatReactionSummaryJson>,
+        sticker_base_url: &str,
     ) -> ChatMessageViewJson {
         let sender_full_name = if self.sender_full_name.trim().is_empty() {
             self.sender_username.clone()
@@ -1042,6 +1082,12 @@ impl ChatMessageDoc {
             None
         };
 
+        let sticker = hydrate_chat_sticker(
+            self.sticker_pack_id.as_deref(),
+            self.sticker_id.as_deref(),
+            sticker_base_url,
+        );
+
         ChatMessageViewJson {
             id: self.id,
             conversation_id: self.conversation_id,
@@ -1053,6 +1099,7 @@ impl ChatMessageDoc {
             },
             content: self.content.clone(),
             shared_post,
+            sticker,
             attachments,
             reactions,
             created_at: format_js_iso(self.created_at),
@@ -1112,6 +1159,7 @@ impl ChatMessageDoc {
         sender: &ChatUserDirectoryJson,
         content: &str,
         shared_post: Option<&SharedPostInsert>,
+        sticker: Option<&StickerSpec>,
         preview: &str,
     ) -> Result<(Self, ChatConversationDoc), AppError> {
         let msg_id = generate_uuid();
@@ -1125,6 +1173,8 @@ impl ChatMessageDoc {
             .unwrap_or_default();
         let shared_post_author_username = shared_post.map(|p| p.author_username.as_str());
         let shared_post_author_full_name = shared_post.map(|p| p.author_full_name.as_str());
+        let sticker_pack_id = sticker.map(|s| s.pack_id);
+        let sticker_id = sticker.map(|s| s.id);
 
         let tx = client.transaction().await?;
 
@@ -1147,12 +1197,12 @@ impl ChatMessageDoc {
                 id, conversation_id, sender_id, sender_username, sender_full_name, sender_avatar_url, \
                 content, shared_post_id, shared_post_slug, shared_post_title, shared_post_description, \
                 shared_post_image, shared_post_categories, shared_post_author_username, \
-                shared_post_author_full_name, created_at \
+                shared_post_author_full_name, sticker_pack_id, sticker_id, created_at \
              ) VALUES ( \
                 $1, $2, $3, $4, $5, $6, \
                 $7, $8, $9, $10, $11, \
                 $12, $13, $14, \
-                $15, \
+                $15, $16, $17, \
                 GREATEST( \
                     clock_timestamp(), \
                     COALESCE( \
@@ -1183,6 +1233,8 @@ impl ChatMessageDoc {
                     &shared_post_categories,
                     &shared_post_author_username,
                     &shared_post_author_full_name,
+                    &sticker_pack_id,
+                    &sticker_id,
                 ],
             )
             .await?;
@@ -1387,6 +1439,7 @@ impl ChatMessageDoc {
             sender,
             content,
             shared_post,
+            None,
             preview,
         )
         .await?;
@@ -1716,12 +1769,15 @@ mod tests {
             shared_post_categories: Vec::new(),
             shared_post_author_username: None,
             shared_post_author_full_name: None,
+            sticker_pack_id: None,
+            sticker_id: None,
             created_at: dt,
         };
         let plain_val = serde_json::to_value(plain.to_view_json())
             .ok()
             .unwrap_or_default();
         assert!(plain_val.get("sharedPost").is_none());
+        assert!(plain_val.get("sticker").is_none());
         assert_eq!(plain_val["sender"]["avatarUrl"], "");
         assert_eq!(plain_val["sender"]["fullName"], "Hiếu Lương Minh");
 
@@ -1747,6 +1803,60 @@ mod tests {
         );
         assert!(plain_val.get("attachments").is_none());
         assert!(plain_val.get("reactions").is_none());
+    }
+
+    #[test]
+    fn message_view_json_hydrates_sticker_from_catalog_and_formats_preview() {
+        let dt = DateTime::from_timestamp_millis(1_764_694_766_000).unwrap_or(DateTime::UNIX_EPOCH);
+        let doc = ChatMessageDoc {
+            id: Uuid::from_u128(101),
+            conversation_id: Uuid::from_u128(10),
+            sender_id: Uuid::from_u128(1),
+            sender_username: "hieulm".to_string(),
+            sender_full_name: "Hiếu Lương Minh".to_string(),
+            sender_avatar_url: String::new(),
+            content: String::new(),
+            shared_post_id: None,
+            shared_post_slug: None,
+            shared_post_title: None,
+            shared_post_description: None,
+            shared_post_image: None,
+            shared_post_categories: Vec::new(),
+            shared_post_author_username: None,
+            shared_post_author_full_name: None,
+            sticker_pack_id: Some("capybara".to_string()),
+            sticker_id: Some("coffee".to_string()),
+            created_at: dt,
+        };
+
+        let val = serde_json::to_value(
+            doc.to_view_json_with_sticker_base("https://s3.codeandcafe.com/cnc-blog"),
+        )
+        .expect("serialize sticker message");
+        assert_eq!(val["content"], "");
+        assert_eq!(val["sticker"]["packId"], "capybara");
+        assert_eq!(val["sticker"]["id"], "coffee");
+        assert_eq!(
+            val["sticker"]["url"],
+            "https://s3.codeandcafe.com/cnc-blog/stickers/capybara/coffee.webp"
+        );
+        assert_eq!(val["sticker"]["label"]["vi"], "Cà phê code");
+        assert_eq!(val["sticker"]["label"]["en"], "Coffee & Code");
+        assert_eq!(val["sticker"]["label"]["ja"], "コーヒータイム");
+        assert_eq!(val["sticker"]["width"], 512);
+        assert_eq!(val["sticker"]["height"], 512);
+
+        let unknown = ChatMessageDoc {
+            sticker_id: Some("does-not-exist".to_string()),
+            ..doc
+        };
+        let unknown_val =
+            serde_json::to_value(unknown.to_view_json()).expect("serialize unknown sticker");
+        assert!(unknown_val.get("sticker").is_none());
+
+        let preview = make_message_preview_with_sticker("", None, Some("Cà phê code"));
+        assert_eq!(preview, "Nhãn dán: Cà phê code");
+        assert!(!preview.contains('—') && !preview.contains('–'));
     }
 
     #[test]
@@ -1778,7 +1888,16 @@ mod tests {
         // SVG must NEVER be classified as image!
         assert_eq!(classify_attachment_kind("image/svg+xml"), "file");
         assert_eq!(classify_attachment_kind("video/mp4"), "video");
+        assert_eq!(
+            classify_attachment_kind("VIDEO/WEBM; codecs=\"vp9\""),
+            "video"
+        );
         assert_eq!(classify_attachment_kind("video/quicktime"), "video");
+        assert_eq!(classify_attachment_kind("video/ogg"), "video");
+        assert_eq!(classify_attachment_kind("video/x-m4v"), "video");
+        // Non-browser-safe video containers stay "file" for download-only handling.
+        assert_eq!(classify_attachment_kind("video/x-msvideo"), "file");
+        assert_eq!(classify_attachment_kind("video/x-matroska"), "file");
         assert_eq!(classify_attachment_kind("audio/mpeg"), "audio");
         assert_eq!(classify_attachment_kind("audio/wav"), "audio");
         assert_eq!(classify_attachment_kind("application/pdf"), "file");
@@ -1825,6 +1944,11 @@ mod tests {
             size_bytes: 128,
             kind: "image".to_string(),
         };
+        let vid = |name: &str| ChatAttachmentInsert {
+            kind: "video".to_string(),
+            mime_type: "video/mp4".to_string(),
+            ..img(name)
+        };
         let pdf = |name: &str| ChatAttachmentInsert {
             kind: "file".to_string(),
             mime_type: "application/pdf".to_string(),
@@ -1839,6 +1963,18 @@ mod tests {
             (
                 make_attachment_message_preview("", &[img("a.png"), img("b.png")]),
                 "Đã gửi 2 hình ảnh",
+            ),
+            (
+                make_attachment_message_preview("", &[vid("demo.mp4")]),
+                "Đã gửi một video",
+            ),
+            (
+                make_attachment_message_preview("", &[vid("clip1.mp4"), vid("clip2.webm")]),
+                "Đã gửi 2 video",
+            ),
+            (
+                make_attachment_message_preview("Xem clip này nhé", &[vid("demo.mp4")]),
+                "Xem clip này nhé",
             ),
             (
                 make_attachment_message_preview("", &[pdf("spec.pdf")]),

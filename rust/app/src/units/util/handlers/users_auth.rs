@@ -198,7 +198,7 @@ async fn login(
     let Some(password_hash) = user.password.as_deref().filter(|h| !h.is_empty()) else {
         return Err(AppError::StatusMessage(
             StatusCode::UNAUTHORIZED,
-            "This account uses SSO login. Please use Rauthy SSO to sign in.".to_string(),
+            "This account uses SSO login. Please use CNC SSO to sign in.".to_string(),
         ));
     };
 
@@ -234,7 +234,7 @@ async fn profile(AuthUser(user): AuthUser) -> Response {
 fn unconfigured_rauthy_err() -> AppError {
     AppError::AuthError(
         StatusCode::SERVICE_UNAVAILABLE,
-        "Rauthy SSO is not configured on this server".to_string(),
+        "CNC SSO is not configured on this server".to_string(),
     )
 }
 
@@ -988,6 +988,7 @@ mod tests {
             images_dir: PathBuf::from("src/images"),
             realtime: crate::units::util::realtime::RealtimeHub::new(),
             s3: None,
+            sticker_rate_limiter: crate::units::util::stickers::StickerRateLimiter::new(),
         })
     }
 
@@ -1390,7 +1391,7 @@ mod tests {
                 assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
                 assert_eq!(
                     read_body_str(res).await,
-                    r#"{"error":"Rauthy SSO is not configured on this server"}"#
+                    r#"{"error":"CNC SSO is not configured on this server"}"#
                 );
             }
         }

@@ -84,7 +84,7 @@ pub fn normalize_express_path(path: &str) -> String {
                 }
             } else if second.eq_ignore_ascii_case("chat") {
                 segs[1].make_ascii_lowercase();
-                // Lowercase segs[2] (`users` / `conversations` / `direct` / `groups` / `stream` / `forward-post` / `calls` / `attachments` / `messages`),
+                // Lowercase segs[2] (`users` / `conversations` / `direct` / `groups` / `stream` / `forward-post` / `stickers` / `calls` / `attachments` / `messages`),
                 // preserve segs[3] (`{id}` / `{callId}`) EXCEPT static `/api/chat/calls/config|active`,
                 // lowercase segs[4] (`messages` / `attachments` / `download` / `reactions` / `read` / `members` / `call` / `join` / `decline` / `leave` / `end`),
                 // and lowercase segs[5] when segs[4] == `call` (`start` / `active`).
@@ -556,6 +556,10 @@ mod tests {
         assert_eq!(
             normalize_express_path("/api/Chat/Forward-Post/"),
             "/api/chat/forward-post"
+        );
+        assert_eq!(
+            normalize_express_path("/api/Chat/Stickers/"),
+            "/api/chat/stickers"
         );
         assert_eq!(
             normalize_express_path(

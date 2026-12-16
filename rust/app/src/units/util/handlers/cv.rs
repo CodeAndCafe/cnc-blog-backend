@@ -310,6 +310,7 @@ mod tests {
             images_dir: PathBuf::from("src/images"),
             realtime: RealtimeHub::new(),
             s3: None,
+            sticker_rate_limiter: crate::units::util::stickers::StickerRateLimiter::new(),
         })
     }
 

@@ -18,7 +18,7 @@ use axum::routing::{get, post};
 use deadpool_postgres::GenericClient;
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
@@ -32,8 +32,9 @@ use super::super::models::chat::{
     ChatConversationViewJson, ChatMessageDoc, ChatMessageViewJson, ChatReactionSummaryJson,
     ChatUserDirectoryJson, MAX_GROUP_MEMBERS, SharedPostInsert, classify_attachment_kind,
     list_reactions_for_messages_client, make_attachment_message_preview, make_message_preview,
-    personalize_reaction_summaries, sanitize_attachment_filename, sanitize_group_title,
-    sanitize_message_content, toggle_message_reaction_client, validate_reaction_emoji,
+    make_message_preview_with_sticker, personalize_reaction_summaries,
+    sanitize_attachment_filename, sanitize_group_title, sanitize_message_content,
+    toggle_message_reaction_client, validate_reaction_emoji,
 };
 use super::super::models::post::PostDoc;
 use super::super::models::user::{UserDoc, sanitize_image_url};
@@ -41,6 +42,7 @@ use super::super::models::{format_js_iso, generate_uuid, parse_uuid_id};
 use super::super::realtime::{ChatStreamEvent, SSE_RESYNC_DATA, SSE_RESYNC_EVENT};
 use super::super::s3::S3GetError;
 use super::super::state::AppState;
+use super::super::stickers::{StickerSpec, build_sticker_catalog_response, find_sticker};
 
 const DEFAULT_USERS_LIMIT: i64 = 20;
 const MAX_USERS_LIMIT: i64 = 50;
@@ -51,14 +53,18 @@ const MAX_MESSAGES_LIMIT: i64 = 100;
 const MAX_FORWARD_TARGETS: usize = 50;
 const SSE_KEEPALIVE_SECS: u64 = 15;
 const MAX_CHAT_ATTACHMENTS_PER_MESSAGE: usize = 5;
-const MAX_CHAT_ATTACHMENT_FILE_BYTES: usize = 25 * 1024 * 1024;
-const MAX_CHAT_ATTACHMENT_TOTAL_BYTES: usize = 50 * 1024 * 1024;
+const MAX_CHAT_ATTACHMENT_FILE_BYTES: usize = 50 * 1024 * 1024;
+const MAX_CHAT_ATTACHMENT_TOTAL_BYTES: usize = 100 * 1024 * 1024;
 const MAX_CHAT_ATTACHMENT_CONTENT_PART_BYTES: usize = 32 * 1024;
 const LOCAL_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const CACHE_CONTROL_STICKERS_PUBLIC: &str = "public, max-age=3600";
+const STICKER_RATE_LIMITED_ERROR: &str = "STICKER_RATE_LIMITED";
+const STICKER_RATE_LIMITED_MESSAGE: &str = "Bạn gửi sticker hơi nhanh, chờ một chút nhé";
 
 /// JSON REST routes mounted under the standard JSON body-limit layer.
 pub fn json_routes() -> Router<AppState> {
     Router::new()
+        .route("/api/chat/stickers", get(list_stickers))
         .route("/api/chat/users", get(search_users))
         .route("/api/chat/conversations", get(list_conversations))
         .route("/api/chat/direct", post(create_or_get_direct))
@@ -83,7 +89,7 @@ pub fn json_routes() -> Router<AppState> {
 }
 
 /// Multipart chat attachment upload route mounted with `DefaultBodyLimit::disable()`
-/// and explicit streaming byte caps (25 MB/file, 50 MB total -> `413`).
+/// and explicit streaming byte caps (50 MB/file, 100 MB total -> `413`).
 pub fn upload_routes() -> Router<AppState> {
     Router::new().route(
         "/api/chat/conversations/{id}/attachments",
@@ -166,6 +172,18 @@ struct SendMessageRequest {
     content: Option<String>,
     #[serde(default)]
     shared_post_ref: Option<String>,
+    #[serde(default, alias = "sticker_pack_id")]
+    sticker_pack_id: Option<String>,
+    #[serde(default, alias = "sticker_id")]
+    sticker_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StickerRateLimitedResponse {
+    error: &'static str,
+    message: &'static str,
+    retry_after_ms: u64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -514,6 +532,61 @@ async fn broadcast_and_load_conversation(
         .await
 }
 
+/// Validate optional sticker fields against the static catalog.
+fn validate_send_sticker_request(
+    raw_pack_id: Option<&str>,
+    raw_sticker_id: Option<&str>,
+) -> Result<Option<&'static StickerSpec>, AppError> {
+    let pack_id = raw_pack_id.map(str::trim).filter(|s| !s.is_empty());
+    let sticker_id = raw_sticker_id.map(str::trim).filter(|s| !s.is_empty());
+
+    match (pack_id, sticker_id) {
+        (None, None) => Ok(None),
+        (Some(_), None) | (None, Some(_)) => Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            "Both stickerPackId and stickerId are required".to_string(),
+        )),
+        (Some(pack), Some(id)) => find_sticker(pack, id).map(Some).ok_or_else(|| {
+            AppError::StatusMessage(
+                StatusCode::BAD_REQUEST,
+                "Invalid sticker packId or stickerId".to_string(),
+            )
+        }),
+    }
+}
+
+/// Build the `429 Too Many Requests` anti-spam response for sticker rate limiting.
+fn sticker_rate_limited_response(retry_after_ms: u64) -> Response {
+    let retry_after_secs = retry_after_ms.div_ceil(1_000).max(1);
+    let mut res = express_json(
+        StatusCode::TOO_MANY_REQUESTS,
+        &StickerRateLimitedResponse {
+            error: STICKER_RATE_LIMITED_ERROR,
+            message: STICKER_RATE_LIMITED_MESSAGE,
+            retry_after_ms,
+        },
+    );
+    let headers = res.headers_mut();
+    if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+        headers.insert(header::RETRY_AFTER, val);
+    }
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("Retry-After"),
+    );
+    res
+}
+
+/// `GET /api/chat/stickers` — static sticker pack catalog pointing to shared canonical CDN URLs.
+async fn list_stickers(State(state): State<AppState>) -> Response {
+    let base_url = state.config.sticker_base_url();
+    let catalog = build_sticker_catalog_response(&base_url);
+    with_cache_control(
+        express_json(StatusCode::OK, &catalog),
+        CACHE_CONTROL_STICKERS_PUBLIC,
+    )
+}
+
 /// `GET /api/chat/users?q=&limit=20` — search community directory excluding caller.
 async fn search_users(
     State(state): State<AppState>,
@@ -814,12 +887,13 @@ async fn list_messages(
         ChatAttachmentDoc::list_for_messages_client(&client, &message_ids).await?;
     let mut reactions_map =
         list_reactions_for_messages_client(&client, &message_ids, auth_user.id).await?;
+    let sticker_base_url = state.config.sticker_base_url();
     let messages = message_docs
         .iter()
         .map(|doc| {
             let attachments = attachments_map.remove(&doc.id).unwrap_or_default();
             let reactions = reactions_map.remove(&doc.id).unwrap_or_default();
-            doc.to_view_json_with_extras(attachments, reactions)
+            doc.to_view_json_with_extras(attachments, reactions, &sticker_base_url)
         })
         .collect();
 
@@ -835,7 +909,7 @@ async fn list_messages(
     ))
 }
 
-/// `POST /api/chat/conversations/{id}/messages` — send plain-text and/or shared-post message.
+/// `POST /api/chat/conversations/{id}/messages` — send plain-text, shared-post, or sticker message.
 async fn send_message(
     State(state): State<AppState>,
     AuthUser(auth_user): AuthUser,
@@ -844,18 +918,27 @@ async fn send_message(
 ) -> Result<Response, AppError> {
     let conv_id = parse_uuid_id(&raw_id, "Conversation")?;
     let content = sanitize_message_content(body.content.as_deref().unwrap_or(""));
+    let sticker =
+        validate_send_sticker_request(body.sticker_pack_id.as_deref(), body.sticker_id.as_deref())?;
+    let shared_post_ref = body
+        .shared_post_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if sticker.is_some() && shared_post_ref.is_some() {
+        return Err(AppError::StatusMessage(
+            StatusCode::BAD_REQUEST,
+            "Cannot combine a sticker with a shared post".to_string(),
+        ));
+    }
 
     // Reuse a single checked-out connection across membership verification, lookup,
     // transactional insert, and post-commit reload/broadcast.
     let mut client = state.db.get().await?;
     let _conv = require_conversation_member_client(&client, conv_id, auth_user.id).await?;
 
-    let shared_post = if let Some(post_ref) = body
-        .shared_post_ref
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let shared_post = if let Some(post_ref) = shared_post_ref {
         let Some(post) =
             PostDoc::find_active_summary_by_id_or_slug_client(&client, post_ref).await?
         else {
@@ -869,15 +952,28 @@ async fn send_message(
         None
     };
 
-    if content.is_empty() && shared_post.is_none() {
+    if content.is_empty() && shared_post.is_none() && sticker.is_none() {
         return Err(AppError::StatusMessage(
             StatusCode::BAD_REQUEST,
-            "Message content or sharedPostRef is required".to_string(),
+            "Message content, sharedPostRef, or sticker is required".to_string(),
         ));
     }
 
     let sender = resolve_chat_user_client(&client, auth_user.id).await?;
-    let preview = make_message_preview(&content, shared_post.as_ref().map(|p| p.title.as_str()));
+
+    if sticker.is_some()
+        && let Err(retry_after_ms) = state
+            .sticker_rate_limiter
+            .check_and_record(&auth_user.id.to_string(), &conv_id.to_string())
+    {
+        return Ok(sticker_rate_limited_response(retry_after_ms));
+    }
+
+    let preview = make_message_preview_with_sticker(
+        &content,
+        shared_post.as_ref().map(|p| p.title.as_str()),
+        sticker.map(|s| s.label_vi),
+    );
 
     let (msg_doc, updated_conv) = ChatMessageDoc::insert_and_touch_conversation_client(
         &mut client,
@@ -885,11 +981,13 @@ async fn send_message(
         &sender,
         &content,
         shared_post.as_ref(),
+        sticker,
         &preview,
     )
     .await?;
 
-    let msg_view = msg_doc.to_view_json();
+    let sticker_base_url = state.config.sticker_base_url();
+    let msg_view = msg_doc.to_view_json_with_sticker_base(&sticker_base_url);
     // Once `tx.commit()` has succeeded, never return HTTP 500 for transient post-commit broadcast failures.
     let conversation = match broadcast_and_load_conversation_with_client(
         &state,
@@ -1024,6 +1122,7 @@ async fn forward_post(
     let mut messages = Vec::with_capacity(target_conv_ids.len());
 
     let mut client = state.db.get().await?;
+    let sticker_base_url = state.config.sticker_base_url();
     for conv_id in target_conv_ids {
         let (msg_doc, updated_conv) = ChatMessageDoc::insert_and_touch_conversation_client(
             &mut client,
@@ -1031,10 +1130,11 @@ async fn forward_post(
             &sender,
             &content,
             Some(&shared_post),
+            None,
             &preview,
         )
         .await?;
-        let msg_view = msg_doc.to_view_json();
+        let msg_view = msg_doc.to_view_json_with_sticker_base(&sticker_base_url);
         let conv_view = match broadcast_and_load_conversation_with_client(
             &state,
             &client,
@@ -1188,8 +1288,29 @@ fn detect_chat_attachment_mime(bytes: &[u8], declared: Option<&str>, file_name: 
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return "image/webp".to_string();
     }
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && matches!(&bytes[8..12], b"avif" | b"avis") {
-        return "image/avif".to_string();
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        match &bytes[8..12] {
+            b"avif" | b"avis" => return "image/avif".to_string(),
+            b"qt  " => return "video/quicktime".to_string(),
+            b"M4V " => return "video/x-m4v".to_string(),
+            b"isom" | b"iso2" | b"mp41" | b"mp42" | b"avc1" | b"mp4v" => {
+                let declared_is_audio = declared.is_some_and(|ct| {
+                    ct.split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase()
+                        .starts_with("audio/")
+                });
+                let ext_is_m4a = file_name
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("m4a"));
+                if !declared_is_audio && !ext_is_m4a {
+                    return "video/mp4".to_string();
+                }
+            }
+            _ => {}
+        }
     }
     if bytes.starts_with(b"%PDF-") {
         return "application/pdf".to_string();
@@ -1222,6 +1343,8 @@ fn detect_chat_attachment_mime(bytes: &[u8], declared: Option<&str>, file_name: 
         "mp4" => "video/mp4",
         "webm" => "video/webm",
         "mov" => "video/quicktime",
+        "ogv" => "video/ogg",
+        "m4v" => "video/x-m4v",
         "mp3" => "audio/mpeg",
         "m4a" => "audio/mp4",
         "ogg" => "audio/ogg",
@@ -1232,6 +1355,8 @@ fn detect_chat_attachment_mime(bytes: &[u8], declared: Option<&str>, file_name: 
         "json" => "application/json",
         "zip" => "application/zip",
         "html" | "htm" => "text/html",
+        "xhtml" => "application/xhtml+xml",
+        "xml" => "application/xml",
         "js" | "mjs" => "text/javascript",
         _ => "application/octet-stream",
     }
@@ -1247,6 +1372,8 @@ fn is_active_web_mime(base_mime: &str) -> bool {
             | "application/javascript"
             | "text/javascript"
             | "application/x-javascript"
+            | "text/xml"
+            | "application/xml"
     )
 }
 
@@ -1266,8 +1393,129 @@ fn is_inline_allowed_mime(base_mime: &str) -> bool {
             | "video/mp4"
             | "video/webm"
             | "video/quicktime"
+            | "video/ogg"
+            | "video/x-m4v"
             | "application/pdf"
     )
+}
+
+/// Validated single HTTP byte range (`RFC 9110 §14.1.2`) for safe forwarding to S3 / local files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ByteRangeSpec {
+    /// `bytes=<start>-<end>` (inclusive, `start <= end`).
+    Bounded { start: u64, end: u64 },
+    /// `bytes=<start>-` (from `start` through EOF).
+    FromStart { start: u64 },
+    /// `bytes=-<suffix_len>` (last `suffix_len` bytes, `suffix_len > 0`).
+    Suffix { suffix_len: u64 },
+}
+
+impl ByteRangeSpec {
+    /// Parse a single HTTP `Range` header value (`bytes=<start>-<end>`, `bytes=<start>-`, or
+    /// `bytes=-<suffix>`). Returns `None` for invalid syntax, multi-ranges, or unsupported units
+    /// so the caller serves a standard `200 OK` per RFC 9110 §14.2.
+    fn parse(raw: &str) -> Option<Self> {
+        if raw.len() > 128 || raw.bytes().any(|b| b.is_ascii_control()) {
+            return None;
+        }
+        let trimmed = raw.trim();
+        let (unit, spec) = trimmed.split_once('=')?;
+        if !unit.trim().eq_ignore_ascii_case("bytes") {
+            return None;
+        }
+        let spec = spec.trim();
+        if spec.is_empty() || spec.contains(',') {
+            return None;
+        }
+        let (start_str, end_str) = spec.split_once('-')?;
+        let parse_digits = |s: &str| -> Option<u64> {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse::<u64>().ok()
+        };
+        match (start_str, end_str) {
+            ("", "") => None,
+            ("", suffix_raw) => {
+                let suffix_len = parse_digits(suffix_raw)?;
+                if suffix_len == 0 {
+                    return None;
+                }
+                Some(Self::Suffix { suffix_len })
+            }
+            (start_raw, "") => {
+                let start = parse_digits(start_raw)?;
+                Some(Self::FromStart { start })
+            }
+            (start_raw, end_raw) => {
+                let start = parse_digits(start_raw)?;
+                let end = parse_digits(end_raw)?;
+                if start > end {
+                    return None;
+                }
+                Some(Self::Bounded { start, end })
+            }
+        }
+    }
+
+    fn to_header_value(self) -> String {
+        match self {
+            Self::Bounded { start, end } => format!("bytes={start}-{end}"),
+            Self::FromStart { start } => format!("bytes={start}-"),
+            Self::Suffix { suffix_len } => format!("bytes=-{suffix_len}"),
+        }
+    }
+
+    /// Resolve this byte range against a known `total_len` into an inclusive `(start, end)` pair.
+    /// Returns `None` when the range is unsatisfiable (`416 Range Not Satisfiable`).
+    fn resolve(self, total_len: u64) -> Option<(u64, u64)> {
+        if total_len == 0 {
+            return None;
+        }
+        let last_idx = total_len - 1;
+        match self {
+            Self::Bounded { start, end } => {
+                if start >= total_len {
+                    None
+                } else {
+                    Some((start, end.min(last_idx)))
+                }
+            }
+            Self::FromStart { start } => {
+                if start >= total_len {
+                    None
+                } else {
+                    Some((start, last_idx))
+                }
+            }
+            Self::Suffix { suffix_len } => {
+                if suffix_len == 0 {
+                    None
+                } else {
+                    Some((total_len.saturating_sub(suffix_len), last_idx))
+                }
+            }
+        }
+    }
+}
+
+/// Extract exact partial slice length from a `Content-Range: bytes <start>-<end>/<total|*>` header.
+fn parse_content_range_length(content_range: &str) -> Option<u64> {
+    let rest = content_range.trim().strip_prefix("bytes ")?;
+    let (range_part, _total_part) = rest.split_once('/')?;
+    let (start_str, end_str) = range_part.trim().split_once('-')?;
+    let start: u64 = start_str.trim().parse().ok()?;
+    let end: u64 = end_str.trim().parse().ok()?;
+    end.checked_sub(start)?.checked_add(1)
+}
+
+struct AttachmentDownloadMeta<'a> {
+    status: StatusCode,
+    raw_mime: &'a str,
+    raw_file_name: &'a str,
+    content_length: Option<u64>,
+    content_range: Option<&'a str>,
+    inline_requested: bool,
 }
 
 fn encode_rfc5987_value(input: &str) -> String {
@@ -1310,27 +1558,22 @@ fn sanitize_ascii_disposition_filename(file_name: &str) -> String {
     }
 }
 
-fn build_attachment_download_response(
-    body: Body,
-    raw_mime: &str,
-    raw_file_name: &str,
-    content_length: Option<u64>,
-    inline_requested: bool,
-) -> Response {
-    let base_mime = raw_mime
+fn build_attachment_download_response(body: Body, meta: AttachmentDownloadMeta<'_>) -> Response {
+    let base_mime = meta
+        .raw_mime
         .split(';')
         .next()
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let effective_inline = inline_requested && is_inline_allowed_mime(&base_mime);
+    let effective_inline = meta.inline_requested && is_inline_allowed_mime(&base_mime);
     let effective_content_type = if is_active_web_mime(&base_mime) || base_mime.is_empty() {
         "application/octet-stream"
     } else {
         base_mime.as_str()
     };
 
-    let clean_name = sanitize_attachment_filename(raw_file_name);
+    let clean_name = sanitize_attachment_filename(meta.raw_file_name);
     let ascii_fallback = sanitize_ascii_disposition_filename(&clean_name);
     let utf8_encoded = encode_rfc5987_value(&clean_name);
     let disposition_kind = if effective_inline {
@@ -1342,7 +1585,7 @@ fn build_attachment_download_response(
         "{disposition_kind}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{utf8_encoded}"
     );
 
-    let mut res = (StatusCode::OK, body).into_response();
+    let mut res = (meta.status, body).into_response();
     let headers = res.headers_mut();
     if let Ok(ct) = HeaderValue::from_str(effective_content_type) {
         headers.insert(header::CONTENT_TYPE, ct);
@@ -1355,28 +1598,58 @@ fn build_attachment_download_response(
     if let Ok(cd) = HeaderValue::from_str(&disposition_value) {
         headers.insert(header::CONTENT_DISPOSITION, cd);
     }
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=300"),
+        HeaderValue::from_static("private, max-age=3600"),
     );
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("Content-Disposition, Content-Length"),
+        HeaderValue::from_static(
+            "Content-Disposition, Content-Length, Content-Range, Accept-Ranges",
+        ),
     );
-    if let Some(len) = content_length
+    if let Some(len) = meta.content_length
         && let Ok(val) = HeaderValue::from_str(&len.to_string())
     {
         headers.insert(header::CONTENT_LENGTH, val);
+    }
+    if let Some(cr) = meta.content_range.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(val) = HeaderValue::from_str(cr)
+    {
+        headers.insert(header::CONTENT_RANGE, val);
     }
     if effective_inline {
         headers.insert(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static("sandbox"),
         );
+    }
+    res
+}
+
+fn build_range_not_satisfiable_response(content_range: Option<&str>) -> Response {
+    let mut res = (StatusCode::RANGE_NOT_SATISFIABLE, Body::empty()).into_response();
+    let headers = res.headers_mut();
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static(
+            "Content-Disposition, Content-Length, Content-Range, Accept-Ranges",
+        ),
+    );
+    if let Some(cr) = content_range.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(val) = HeaderValue::from_str(cr)
+    {
+        headers.insert(header::CONTENT_RANGE, val);
     }
     res
 }
@@ -1419,7 +1692,7 @@ fn authenticate_header_or_query_token(
 }
 
 /// `POST /api/chat/conversations/{id}/attachments` — atomic upload & send (1..=5 `"file"` parts +
-/// optional `"content"` caption; 25 MB/file & 50 MB total cap -> `413`; S3 rollback on PG failure).
+/// optional `"content"` caption; 50 MB/file & 100 MB total cap -> `413`; S3 rollback on PG failure).
 async fn upload_chat_attachments(
     State(state): State<AppState>,
     AuthUser(auth_user): AuthUser,
@@ -1505,12 +1778,12 @@ async fn upload_chat_attachments(
         {
             if file_bytes.len().saturating_add(chunk.len()) > MAX_CHAT_ATTACHMENT_FILE_BYTES {
                 return Err(AppError::PayloadTooLarge(
-                    "Attachment file exceeds 25 MB limit".to_string(),
+                    "Attachment file exceeds 50 MB limit".to_string(),
                 ));
             }
             if total_bytes.saturating_add(chunk.len()) > MAX_CHAT_ATTACHMENT_TOTAL_BYTES {
                 return Err(AppError::PayloadTooLarge(
-                    "Total attachment upload exceeds 50 MB limit".to_string(),
+                    "Total attachment upload exceeds 100 MB limit".to_string(),
                 ));
             }
             total_bytes = total_bytes.saturating_add(chunk.len());
@@ -1637,7 +1910,9 @@ async fn upload_chat_attachments(
         .iter()
         .map(ChatAttachmentDoc::to_view_json)
         .collect();
-    let msg_view = msg_doc.to_view_json_with_extras(attachments.clone(), Vec::new());
+    let sticker_base_url = state.config.sticker_base_url();
+    let msg_view =
+        msg_doc.to_view_json_with_extras(attachments.clone(), Vec::new(), &sticker_base_url);
 
     let conversation = match broadcast_and_load_conversation_with_client(
         &state,
@@ -1706,8 +1981,12 @@ async fn download_chat_attachment(
         .as_deref()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let expected_len = u64::try_from(att.size_bytes).ok();
+    let requested_range = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(ByteRangeSpec::parse);
 
-    let (body, content_length) = match att.storage_backend.as_str() {
+    let (status, body, content_length, content_range) = match att.storage_backend.as_str() {
         "s3" => {
             let Some(ref s3) = state.s3 else {
                 return Err(AppError::StatusMessage(
@@ -1720,20 +1999,41 @@ async fn download_chat_attachment(
             } else {
                 att.storage_bucket.as_str()
             };
-            match s3.get_object_stream(bucket, &att.storage_key).await {
-                Ok(stream) => (stream.body, stream.content_length.or(expected_len)),
+            let range_header = requested_range.map(ByteRangeSpec::to_header_value);
+            match s3
+                .get_object_with_range(bucket, &att.storage_key, range_header.as_deref())
+                .await
+            {
+                Ok(stream) => {
+                    let len = if stream.status == StatusCode::PARTIAL_CONTENT {
+                        stream.content_length.or_else(|| {
+                            stream
+                                .content_range
+                                .as_deref()
+                                .and_then(parse_content_range_length)
+                        })
+                    } else {
+                        stream.content_length.or(expected_len)
+                    };
+                    (stream.status, stream.body, len, stream.content_range)
+                }
                 Err(S3GetError::NotFound) => {
                     return Err(AppError::StatusMessage(
                         StatusCode::NOT_FOUND,
                         "Attachment file not found".to_string(),
                     ));
                 }
+                Err(S3GetError::RangeNotSatisfiable { content_range }) => {
+                    let fallback_cr =
+                        content_range.or_else(|| expected_len.map(|n| format!("bytes */{n}")));
+                    return Ok(build_range_not_satisfiable_response(fallback_cr.as_deref()));
+                }
                 Err(S3GetError::Upstream(err)) => return Err(AppError::Internal(err)),
             }
         }
         "local" => {
             let path = resolve_safe_local_attachment_path(&state.images_dir, &att.storage_key)?;
-            let file = match tokio::fs::File::open(&path).await {
+            let mut file = match tokio::fs::File::open(&path).await {
                 Ok(f) => f,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     return Err(AppError::StatusMessage(
@@ -1743,19 +2043,61 @@ async fn download_chat_attachment(
                 }
                 Err(err) => return Err(AppError::Internal(err.to_string())),
             };
-            let len = file.metadata().await.ok().map(|m| m.len()).or(expected_len);
-            let file_stream = stream::try_unfold(file, |mut f| async move {
-                let mut buf = vec![0u8; LOCAL_STREAM_CHUNK_BYTES];
-                match f.read(&mut buf).await {
-                    Ok(0) => Ok(None),
-                    Ok(n) => {
-                        buf.truncate(n);
-                        Ok(Some((Bytes::from(buf), f)))
+            let total_len = file.metadata().await.ok().map(|m| m.len()).or(expected_len);
+            if let (Some(spec), Some(total)) = (requested_range, total_len) {
+                let Some((start, end)) = spec.resolve(total) else {
+                    return Ok(build_range_not_satisfiable_response(Some(&format!(
+                        "bytes */{total}"
+                    ))));
+                };
+                file.seek(std::io::SeekFrom::Start(start))
+                    .await
+                    .map_err(|err| AppError::Internal(err.to_string()))?;
+                let slice_len = end - start + 1;
+                let file_stream =
+                    stream::try_unfold((file, slice_len), |(mut f, remaining)| async move {
+                        if remaining == 0 {
+                            return Ok(None);
+                        }
+                        let to_read =
+                            usize::try_from(remaining.min(LOCAL_STREAM_CHUNK_BYTES as u64))
+                                .unwrap_or(LOCAL_STREAM_CHUNK_BYTES);
+                        let mut buf = vec![0u8; to_read];
+                        match f.read(&mut buf).await {
+                            Ok(0) => Ok(None),
+                            Ok(n) => {
+                                buf.truncate(n);
+                                let next_remaining = remaining.saturating_sub(n as u64);
+                                Ok(Some((Bytes::from(buf), (f, next_remaining))))
+                            }
+                            Err(err) => Err(err),
+                        }
+                    });
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    Body::from_stream(file_stream),
+                    Some(slice_len),
+                    Some(format!("bytes {start}-{end}/{total}")),
+                )
+            } else {
+                let file_stream = stream::try_unfold(file, |mut f| async move {
+                    let mut buf = vec![0u8; LOCAL_STREAM_CHUNK_BYTES];
+                    match f.read(&mut buf).await {
+                        Ok(0) => Ok(None),
+                        Ok(n) => {
+                            buf.truncate(n);
+                            Ok(Some((Bytes::from(buf), f)))
+                        }
+                        Err(err) => Err(err),
                     }
-                    Err(err) => Err(err),
-                }
-            });
-            (Body::from_stream(file_stream), len)
+                });
+                (
+                    StatusCode::OK,
+                    Body::from_stream(file_stream),
+                    total_len,
+                    None,
+                )
+            }
         }
         _ => {
             return Err(AppError::Internal(
@@ -1766,10 +2108,14 @@ async fn download_chat_attachment(
 
     Ok(build_attachment_download_response(
         body,
-        &att.mime_type,
-        &att.file_name,
-        content_length,
-        inline_requested,
+        AttachmentDownloadMeta {
+            status,
+            raw_mime: &att.mime_type,
+            raw_file_name: &att.file_name,
+            content_length,
+            content_range: content_range.as_deref(),
+            inline_requested,
+        },
     ))
 }
 
@@ -2188,10 +2534,135 @@ mod tests {
             detect_chat_attachment_mime(b"%PDF-1.7\n...", None, "doc.bin"),
             "application/pdf"
         );
+
+        // Video magic bytes + extension fallbacks
+        let mp4_ftyp = [
+            0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2', 0, 0, 0, 0,
+        ];
+        let mp4_mime =
+            detect_chat_attachment_mime(&mp4_ftyp, Some("application/octet-stream"), "clip.bin");
+        assert_eq!(mp4_mime, "video/mp4");
+        assert_eq!(classify_attachment_kind(&mp4_mime), "video");
+
+        // M4A audio sharing ISO BMFF `isom` brand must NOT be misclassified as video/mp4
+        let m4a_isom = [
+            0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0, 0, 0, 0,
+        ];
+        assert_eq!(
+            detect_chat_attachment_mime(&m4a_isom, Some("audio/mp4"), "voice.m4a"),
+            "audio/mp4"
+        );
+
+        let qt_ftyp = [
+            0x00, 0x00, 0x00, 0x14, b'f', b't', b'y', b'p', b'q', b't', b' ', b' ', 0, 0, 0, 0,
+        ];
+        let qt_mime = detect_chat_attachment_mime(&qt_ftyp, None, "iphone.mov");
+        assert_eq!(qt_mime, "video/quicktime");
+        assert_eq!(classify_attachment_kind(&qt_mime), "video");
+
+        let m4v_ftyp = [
+            0x00, 0x00, 0x00, 0x14, b'f', b't', b'y', b'p', b'M', b'4', b'V', b' ', 0, 0, 0, 0,
+        ];
+        let m4v_mime = detect_chat_attachment_mime(&m4v_ftyp, None, "clip.m4v");
+        assert_eq!(m4v_mime, "video/x-m4v");
+        assert_eq!(classify_attachment_kind(&m4v_mime), "video");
+
+        assert_eq!(
+            detect_chat_attachment_mime(b"OggS\x00\x02", None, "demo.ogv"),
+            "video/ogg"
+        );
+        assert_eq!(
+            detect_chat_attachment_mime(b"random", Some("video/webm"), "demo.webm"),
+            "video/webm"
+        );
+
+        // SVG spoofed as video/mp4 must STILL be sniffed as image/svg+xml -> classified as "file"!
+        let svg_as_video = detect_chat_attachment_mime(svg, Some("video/mp4"), "spoof.mp4");
+        assert_eq!(svg_as_video, "image/svg+xml");
+        assert_eq!(classify_attachment_kind(&svg_as_video), "file");
     }
 
     #[test]
-    fn attachment_download_response_enforces_mime_disposition_and_csp_security_headers() {
+    fn byte_range_spec_validates_formats_and_resolves_bounds() {
+        assert_eq!(
+            ByteRangeSpec::parse("bytes=0-1023"),
+            Some(ByteRangeSpec::Bounded {
+                start: 0,
+                end: 1023
+            })
+        );
+        assert_eq!(
+            ByteRangeSpec::parse("  BYTES=1024-  "),
+            Some(ByteRangeSpec::FromStart { start: 1024 })
+        );
+        assert_eq!(
+            ByteRangeSpec::parse("bytes=-512"),
+            Some(ByteRangeSpec::Suffix { suffix_len: 512 })
+        );
+        assert_eq!(
+            ByteRangeSpec::Bounded { start: 0, end: 99 }.to_header_value(),
+            "bytes=0-99"
+        );
+        assert_eq!(
+            ByteRangeSpec::FromStart { start: 4096 }.to_header_value(),
+            "bytes=4096-"
+        );
+        assert_eq!(
+            ByteRangeSpec::Suffix { suffix_len: 256 }.to_header_value(),
+            "bytes=-256"
+        );
+
+        // Resolution against total length
+        assert_eq!(
+            ByteRangeSpec::Bounded { start: 0, end: 99 }.resolve(50),
+            Some((0, 49))
+        );
+        assert_eq!(
+            ByteRangeSpec::Bounded { start: 50, end: 99 }.resolve(50),
+            None
+        );
+        assert_eq!(
+            ByteRangeSpec::FromStart { start: 10 }.resolve(50),
+            Some((10, 49))
+        );
+        assert_eq!(ByteRangeSpec::FromStart { start: 50 }.resolve(50), None);
+        assert_eq!(
+            ByteRangeSpec::Suffix { suffix_len: 10 }.resolve(50),
+            Some((40, 49))
+        );
+        assert_eq!(
+            ByteRangeSpec::Suffix { suffix_len: 999 }.resolve(50),
+            Some((0, 49))
+        );
+        assert_eq!(ByteRangeSpec::FromStart { start: 0 }.resolve(0), None);
+
+        // Invalid / unsupported range syntax returns None (ignored per RFC 9110 §14.2)
+        for invalid in [
+            "",
+            "items=0-10",
+            "bytes=",
+            "bytes=-",
+            "bytes=-0",
+            "bytes=10-5",
+            "bytes=0-10, 20-30",
+            "bytes=abc-def",
+            "bytes=+0-10",
+            "bytes=0-10\r\nX-Injected: 1",
+        ] {
+            assert_eq!(
+                ByteRangeSpec::parse(invalid),
+                None,
+                "expected invalid Range to be rejected: {invalid:?}"
+            );
+        }
+
+        assert_eq!(parse_content_range_length("bytes 0-4/11"), Some(5));
+        assert_eq!(parse_content_range_length("bytes 100-199/*"), Some(100));
+        assert_eq!(parse_content_range_length("bytes */11"), None);
+    }
+
+    #[test]
+    fn attachment_download_response_enforces_mime_disposition_range_and_csp_security_headers() {
         let header_val = |res: &Response, name: &HeaderName| -> Option<String> {
             res.headers()
                 .get(name)
@@ -2199,17 +2670,26 @@ mod tests {
                 .map(str::to_string)
         };
 
-        // 1. Inline allowed image with ?inline=1 -> inline + CSP sandbox + nosniff + expose headers
+        // 1. Inline allowed image with ?inline=1 -> inline + Accept-Ranges + CSP sandbox + nosniff + max-age=3600
         let img_res = build_attachment_download_response(
             Body::from("img"),
-            "image/png",
-            "ảnh bìa.png",
-            Some(3),
-            true,
+            AttachmentDownloadMeta {
+                status: StatusCode::OK,
+                raw_mime: "image/png",
+                raw_file_name: "ảnh bìa.png",
+                content_length: Some(3),
+                content_range: None,
+                inline_requested: true,
+            },
         );
+        assert_eq!(img_res.status(), StatusCode::OK);
         assert_eq!(
             header_val(&img_res, &header::CONTENT_TYPE).as_deref(),
             Some("image/png")
+        );
+        assert_eq!(
+            header_val(&img_res, &header::ACCEPT_RANGES).as_deref(),
+            Some("bytes")
         );
         assert_eq!(
             header_val(&img_res, &header::X_CONTENT_TYPE_OPTIONS).as_deref(),
@@ -2217,7 +2697,7 @@ mod tests {
         );
         assert_eq!(
             header_val(&img_res, &header::CACHE_CONTROL).as_deref(),
-            Some("private, max-age=300")
+            Some("private, max-age=3600")
         );
         assert_eq!(
             header_val(&img_res, &header::CONTENT_LENGTH).as_deref(),
@@ -2225,7 +2705,7 @@ mod tests {
         );
         assert_eq!(
             header_val(&img_res, &header::ACCESS_CONTROL_EXPOSE_HEADERS).as_deref(),
-            Some("Content-Disposition, Content-Length")
+            Some("Content-Disposition, Content-Length, Content-Range, Accept-Ranges")
         );
         assert_eq!(
             header_val(&img_res, &header::CONTENT_SECURITY_POLICY).as_deref(),
@@ -2238,13 +2718,72 @@ mod tests {
             "{img_cd}"
         );
 
-        // 2. Same image WITHOUT ?inline=1 -> attachment and no CSP sandbox required
+        // 2. Safe inline videos with ?inline=1 + 206 Partial Content preserve Range & security headers
+        for video_mime in [
+            "video/mp4",
+            "video/webm",
+            "video/quicktime",
+            "video/ogg",
+            "video/x-m4v",
+        ] {
+            let vid_res = build_attachment_download_response(
+                Body::from("01234"),
+                AttachmentDownloadMeta {
+                    status: StatusCode::PARTIAL_CONTENT,
+                    raw_mime: video_mime,
+                    raw_file_name: "demo clip.mp4",
+                    content_length: Some(5),
+                    content_range: Some("bytes 0-4/100"),
+                    inline_requested: true,
+                },
+            );
+            assert_eq!(vid_res.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(
+                header_val(&vid_res, &header::CONTENT_TYPE).as_deref(),
+                Some(video_mime)
+            );
+            assert_eq!(
+                header_val(&vid_res, &header::CONTENT_RANGE).as_deref(),
+                Some("bytes 0-4/100")
+            );
+            assert_eq!(
+                header_val(&vid_res, &header::CONTENT_LENGTH).as_deref(),
+                Some("5")
+            );
+            assert_eq!(
+                header_val(&vid_res, &header::ACCEPT_RANGES).as_deref(),
+                Some("bytes")
+            );
+            assert_eq!(
+                header_val(&vid_res, &header::CACHE_CONTROL).as_deref(),
+                Some("private, max-age=3600")
+            );
+            assert_eq!(
+                header_val(&vid_res, &header::X_CONTENT_TYPE_OPTIONS).as_deref(),
+                Some("nosniff")
+            );
+            assert_eq!(
+                header_val(&vid_res, &header::CONTENT_SECURITY_POLICY).as_deref(),
+                Some("sandbox")
+            );
+            let cd = header_val(&vid_res, &header::CONTENT_DISPOSITION).unwrap_or_default();
+            assert!(
+                cd.starts_with("inline; filename=\"demo clip.mp4\""),
+                "expected inline disposition for {video_mime}, got {cd}"
+            );
+        }
+
+        // 3. Same image WITHOUT ?inline=1 -> attachment and no CSP sandbox required
         let dl_res = build_attachment_download_response(
             Body::from("img"),
-            "image/png",
-            "photo.png",
-            Some(3),
-            false,
+            AttachmentDownloadMeta {
+                status: StatusCode::OK,
+                raw_mime: "image/png",
+                raw_file_name: "photo.png",
+                content_length: Some(3),
+                content_range: None,
+                inline_requested: false,
+            },
         );
         let dl_cd = header_val(&dl_res, &header::CONTENT_DISPOSITION).unwrap_or_default();
         assert!(
@@ -2253,20 +2792,26 @@ mod tests {
         );
         assert!(header_val(&dl_res, &header::CONTENT_SECURITY_POLICY).is_none());
 
-        // 3. Active web types (SVG, HTML, JS, XHTML) ALWAYS forced to application/octet-stream + attachment even with ?inline=1!
+        // 4. Active web types (SVG, HTML, JS, XHTML, XML) ALWAYS forced to application/octet-stream + attachment even with ?inline=1!
         for active_mime in [
             "text/html",
             "application/xhtml+xml",
             "image/svg+xml",
             "application/javascript",
             "text/javascript",
+            "application/xml",
+            "text/xml",
         ] {
             let active_res = build_attachment_download_response(
                 Body::from("<svg/>"),
-                active_mime,
-                "evil\"\r\n.svg",
-                Some(6),
-                true,
+                AttachmentDownloadMeta {
+                    status: StatusCode::OK,
+                    raw_mime: active_mime,
+                    raw_file_name: "evil\"\r\n.svg",
+                    content_length: Some(6),
+                    content_range: None,
+                    inline_requested: true,
+                },
             );
             assert_eq!(
                 header_val(&active_res, &header::CONTENT_TYPE).as_deref(),
@@ -2285,13 +2830,17 @@ mod tests {
             assert!(header_val(&active_res, &header::CONTENT_SECURITY_POLICY).is_none());
         }
 
-        // 4. PDF allowed inline with ?inline=1 + CSP sandbox
+        // 5. PDF allowed inline with ?inline=1 + CSP sandbox
         let pdf_res = build_attachment_download_response(
             Body::from("%PDF-1.7"),
-            "application/pdf",
-            "spec.pdf",
-            Some(8),
-            true,
+            AttachmentDownloadMeta {
+                status: StatusCode::OK,
+                raw_mime: "application/pdf",
+                raw_file_name: "spec.pdf",
+                content_length: Some(8),
+                content_range: None,
+                inline_requested: true,
+            },
         );
         assert_eq!(
             header_val(&pdf_res, &header::CONTENT_TYPE).as_deref(),
@@ -2305,6 +2854,22 @@ mod tests {
         assert_eq!(
             header_val(&pdf_res, &header::CONTENT_SECURITY_POLICY).as_deref(),
             Some("sandbox")
+        );
+
+        // 6. 416 Range Not Satisfiable preserves Content-Range + Accept-Ranges
+        let r416 = build_range_not_satisfiable_response(Some("bytes */4096"));
+        assert_eq!(r416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            header_val(&r416, &header::CONTENT_RANGE).as_deref(),
+            Some("bytes */4096")
+        );
+        assert_eq!(
+            header_val(&r416, &header::ACCEPT_RANGES).as_deref(),
+            Some("bytes")
+        );
+        assert_eq!(
+            header_val(&r416, &header::X_CONTENT_TYPE_OPTIONS).as_deref(),
+            Some("nosniff")
         );
     }
 
@@ -2370,5 +2935,320 @@ mod tests {
         let cleared_val = serde_json::to_value(&cleared).expect("serialize cleared event");
         assert_eq!(cleared_val["reacted"], false);
         assert_eq!(cleared_val["reactions"], serde_json::json!([]));
+    }
+
+    fn build_chat_test_app(
+        s3_public_url: Option<&str>,
+    ) -> crate::units::util::middleware::routing::ExpressApp {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        use crate::units::util::config::{AppConfig, S3Config};
+        use crate::units::util::db::create_lazy_pool;
+        use crate::units::util::middleware::routing::{ExpressApp, express_not_found_handler};
+        use crate::units::util::realtime::RealtimeHub;
+        use crate::units::util::state::{build_oidc_http_client, derive_cookie_key};
+        use crate::units::util::stickers::StickerRateLimiter;
+
+        let database_url =
+            "postgres://cnc_blog:cnc_blog_pw@127.0.0.1:54329/cnc_blog_unit_test".to_string();
+        let db = create_lazy_pool(&database_url).expect("create lazy pool");
+        let http_client = build_oidc_http_client().expect("build http client");
+        let s3 = s3_public_url.map(|public_url| S3Config {
+            endpoint: "https://s3.example.test".to_string(),
+            public_url: public_url.to_string(),
+            bucket: "cnc-blog".to_string(),
+            chat_bucket: "cnc-blog-chat".to_string(),
+            region: "us-east-1".to_string(),
+            access_key_id: "test-key".to_string(),
+            secret_access_key: "test-secret".to_string(),
+        });
+        let config = Arc::new(AppConfig {
+            port: 3001,
+            host_name: "127.0.0.1".to_string(),
+            database_url,
+            access_token_secret: "chat-sticker-test-secret".to_string(),
+            session_secret: "chat-sticker-test-session".to_string(),
+            is_production: false,
+            cors_origin: "http://localhost:3000".to_string(),
+            backend_url: None,
+            app_url: "http://localhost:3000".to_string(),
+            images_dir: PathBuf::from("src/images"),
+            rauthy: None,
+            livekit: None,
+            s3,
+        });
+        let state = AppState {
+            cookie_key: derive_cookie_key(&config.session_secret),
+            config,
+            db,
+            http_client,
+            start_time: Instant::now(),
+            images_dir: PathBuf::from("src/images"),
+            realtime: RealtimeHub::new(),
+            s3: None,
+            sticker_rate_limiter: StickerRateLimiter::new(),
+        };
+        let router = json_routes()
+            .merge(download_routes())
+            .method_not_allowed_fallback(express_not_found_handler)
+            .fallback(express_not_found_handler)
+            .with_state(state);
+        ExpressApp::new(router, "http://localhost:3000".to_string())
+    }
+
+    #[tokio::test]
+    async fn head_chat_attachment_download_routes_to_handler_without_404_or_405() {
+        use axum::http::{Method, Request};
+
+        let app = build_chat_test_app(None);
+        let att_id = Uuid::from_u128(0x550e_8400_e29b_41d4_a716_4466_5544_00bb);
+        let req = Request::builder()
+            .method(Method::HEAD)
+            .uri(format!("/api/Chat/Attachments/{att_id}/Download?inline=1"))
+            .body(Body::empty())
+            .expect("build HEAD download request");
+        let res = app.call(req).await;
+        // Reaches `download_chat_attachment` auth check (401), confirming Axum handles HEAD natively.
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn get_chat_stickers_returns_catalog_with_cache_control_and_base_url_override() {
+        use axum::body::to_bytes;
+        use axum::http::{Method, Request};
+
+        // 1. Default fallback CDN URL when S3 is not configured.
+        let app_default = build_chat_test_app(None);
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/Chat/Stickers/")
+            .body(Body::empty())
+            .expect("build GET stickers request");
+        let res = app_default.call(req).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=3600")
+        );
+        let bytes = to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .expect("read stickers body");
+        let json: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("parse stickers response");
+        assert_eq!(json["packs"][0]["id"], "capybara");
+        assert_eq!(json["packs"][0]["name"], "Capybara Chill");
+        assert_eq!(
+            json["packs"][0]["iconUrl"],
+            "https://s3.codeandcafe.com/cnc-blog/stickers/capybara/hi.webp"
+        );
+        assert_eq!(
+            json["packs"][0]["stickers"].as_array().map(Vec::len),
+            Some(12)
+        );
+
+        // 2. Custom S3_PUBLIC_URL override (with trailing slash trimmed).
+        let app_custom = build_chat_test_app(Some("https://cdn.custom.test/bucket/"));
+        let req2 = Request::builder()
+            .method(Method::GET)
+            .uri("/api/chat/stickers")
+            .body(Body::empty())
+            .expect("build GET stickers request");
+        let res2 = app_custom.call(req2).await;
+        assert_eq!(res2.status(), StatusCode::OK);
+        let bytes2 = to_bytes(res2.into_body(), 1024 * 1024)
+            .await
+            .expect("read custom stickers body");
+        let json2: serde_json::Value =
+            serde_json::from_slice(&bytes2).expect("parse custom stickers response");
+        assert_eq!(
+            json2["packs"][0]["iconUrl"],
+            "https://cdn.custom.test/bucket/stickers/capybara/hi.webp"
+        );
+        assert_eq!(
+            json2["packs"][0]["stickers"][3]["url"],
+            "https://cdn.custom.test/bucket/stickers/capybara/coffee.webp"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_message_rejects_invalid_and_partial_stickers_with_400_and_accepts_both_casings() {
+        use axum::http::{Method, Request};
+
+        // Deserialization accepts both camelCase and snake_case aliases.
+        let camel: SendMessageRequest =
+            serde_json::from_str(r#"{"stickerPackId":"capybara","stickerId":"party"}"#)
+                .expect("decode camelCase");
+        assert_eq!(camel.sticker_pack_id.as_deref(), Some("capybara"));
+        assert_eq!(camel.sticker_id.as_deref(), Some("party"));
+
+        let snake: SendMessageRequest =
+            serde_json::from_str(r#"{"sticker_pack_id":"capybara","sticker_id":"shy"}"#)
+                .expect("decode snake_case");
+        assert_eq!(snake.sticker_pack_id.as_deref(), Some("capybara"));
+        assert_eq!(snake.sticker_id.as_deref(), Some("shy"));
+
+        // Direct validation helper checks.
+        assert!(
+            validate_send_sticker_request(None, None)
+                .expect("empty ok")
+                .is_none()
+        );
+        assert_eq!(
+            validate_send_sticker_request(Some("capybara"), Some("hi"))
+                .expect("valid sticker")
+                .map(|s| s.id),
+            Some("hi")
+        );
+        for (pack, id) in [
+            (Some("capybara"), Some("nonexistent")),
+            (Some("unknown_pack"), Some("hi")),
+            (Some("capybara"), None),
+            (None, Some("hi")),
+            (Some("capybara"), Some("   ")),
+        ] {
+            let err = validate_send_sticker_request(pack, id);
+            assert!(err.is_err(), "expected 400 for ({pack:?}, {id:?})");
+            if let Err(e) = err {
+                assert_eq!(e.into_response().status(), StatusCode::BAD_REQUEST);
+            }
+        }
+
+        // End-to-end HTTP check with signed JWT against ExpressApp (rejects before DB call).
+        let token = crate::units::util::middleware::auth::sign_jwt(
+            JwtUser {
+                id: Uuid::from_u128(0x550e_8400_e29b_41d4_a716_4466_5544_0001),
+                username: "tester".to_string(),
+                email: "tester@example.test".to_string(),
+            },
+            "chat-sticker-test-secret",
+        )
+        .expect("sign jwt");
+        let app = build_chat_test_app(None);
+        let conv_id = Uuid::from_u128(0x550e_8400_e29b_41d4_a716_4466_5544_00aa);
+
+        for invalid_body in [
+            r#"{"stickerPackId":"capybara","stickerId":"does-not-exist"}"#,
+            r#"{"stickerPackId":"fake","stickerId":"hi"}"#,
+            r#"{"stickerPackId":"capybara"}"#,
+            r#"{"stickerId":"hi"}"#,
+            r#"{"stickerPackId":"capybara","stickerId":"hi","sharedPostRef":"some-slug"}"#,
+        ] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/chat/conversations/{conv_id}/messages"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(invalid_body))
+                .expect("build POST message request");
+            let res = app.call(req).await;
+            assert_eq!(
+                res.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for payload {invalid_body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sticker_rate_limited_response_emits_429_retry_after_and_vietnamese_copy() {
+        use axum::body::to_bytes;
+
+        let res = sticker_rate_limited_response(1_500);
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            res.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("2")
+        );
+        let bytes = to_bytes(res.into_body(), 1024)
+            .await
+            .expect("read 429 body");
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("parse 429 json");
+        assert_eq!(json["error"], "STICKER_RATE_LIMITED");
+        assert_eq!(
+            json["message"],
+            "Bạn gửi sticker hơi nhanh, chờ một chút nhé"
+        );
+        assert_eq!(json["retryAfterMs"], 1_500);
+        let msg = json["message"].as_str().unwrap_or("");
+        assert!(!msg.contains('—') && !msg.contains('–'));
+
+        let res_sub_sec = sticker_rate_limited_response(450);
+        assert_eq!(
+            res_sub_sec
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn sticker_message_created_sse_event_hydrates_camel_case_sticker_without_text() {
+        let conv_id = Uuid::from_u128(0x10);
+        let msg_id = Uuid::from_u128(0x20);
+        let sender_id = Uuid::from_u128(0x30);
+        let recipient_id = Uuid::from_u128(0x40);
+        let dt = chrono::DateTime::from_timestamp_millis(1_764_694_766_000)
+            .unwrap_or(chrono::DateTime::UNIX_EPOCH);
+
+        let doc = ChatMessageDoc {
+            id: msg_id,
+            conversation_id: conv_id,
+            sender_id,
+            sender_username: "hieulm".to_string(),
+            sender_full_name: "Hiếu Lương Minh".to_string(),
+            sender_avatar_url: String::new(),
+            content: String::new(),
+            shared_post_id: None,
+            shared_post_slug: None,
+            shared_post_title: None,
+            shared_post_description: None,
+            shared_post_image: None,
+            shared_post_categories: Vec::new(),
+            shared_post_author_username: None,
+            shared_post_author_full_name: None,
+            sticker_pack_id: Some("capybara".to_string()),
+            sticker_id: Some("party".to_string()),
+            created_at: dt,
+        };
+        let msg_view = doc.to_view_json_with_sticker_base("https://s3.codeandcafe.com/cnc-blog");
+
+        let ev = ChatStreamEvent {
+            recipient_user_id: recipient_id,
+            kind: "message_created",
+            total_unread: 1,
+            conversation: None,
+            message: Some(msg_view),
+            conversation_id: Some(conv_id),
+            reader_user_id: None,
+            last_read_at: None,
+            call: None,
+            message_id: None,
+            actor_user_id: None,
+            emoji: None,
+            reacted: None,
+            reactions: None,
+        };
+
+        let val = serde_json::to_value(&ev).expect("serialize sticker SSE event");
+        assert_eq!(val["kind"], "message_created");
+        assert_eq!(val["message"]["content"], "");
+        assert_eq!(val["message"]["sticker"]["packId"], "capybara");
+        assert_eq!(val["message"]["sticker"]["id"], "party");
+        assert_eq!(
+            val["message"]["sticker"]["url"],
+            "https://s3.codeandcafe.com/cnc-blog/stickers/capybara/party.webp"
+        );
+        assert_eq!(val["message"]["sticker"]["label"]["vi"], "Quẩy lên");
+        assert_eq!(val["message"]["sticker"]["label"]["en"], "Party!");
+        assert_eq!(val["message"]["sticker"]["label"]["ja"], "やったー！");
+        assert_eq!(val["message"]["sticker"]["width"], 512);
+        assert_eq!(val["message"]["sticker"]["height"], 512);
+        assert!(val["message"].get("attachments").is_none());
     }
 }

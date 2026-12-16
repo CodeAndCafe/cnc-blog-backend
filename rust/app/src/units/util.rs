@@ -12,6 +12,7 @@ pub mod models;
 pub mod realtime;
 pub mod s3;
 pub mod state;
+pub mod stickers;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
