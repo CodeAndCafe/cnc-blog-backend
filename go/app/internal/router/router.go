@@ -150,9 +150,9 @@ func buildAppHandlerWithGroups(st *state.AppState) ([]routeGroup, http.Handler) 
 
 	groups := []routeGroup{
 		{name: "json_api_routes", mux: jsonMux, handler: jsonHandler},
+		{name: "rich_content_routes", mux: richMux, handler: richHandler},
 		{name: "sse_routes", mux: sseMux, handler: sseHandler},
 		{name: "download_routes", mux: downloadMux, handler: downloadHandler},
-		{name: "rich_content_routes", mux: richMux, handler: richHandler},
 		{name: "upload_routes", mux: uploadMux, handler: uploadHandler},
 		{name: "webhook_routes", mux: webhookMux, handler: webhookHandler},
 	}

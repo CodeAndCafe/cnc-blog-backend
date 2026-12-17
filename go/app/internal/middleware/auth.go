@@ -146,8 +146,8 @@ func hasValidUserIDClaim(tokenStr string) bool {
 	if err := json.Unmarshal(raw.User.ID, &idStr); err != nil {
 		return false
 	}
-	_, err = uuid.Parse(idStr)
-	return err == nil
+	parsed, err := uuid.Parse(idStr)
+	return err == nil && parsed.Version() == 7
 }
 
 // ExtractBearerToken extracts the raw token string from an "Authorization: Bearer <token>" header value.

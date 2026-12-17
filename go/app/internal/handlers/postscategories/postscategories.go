@@ -1534,10 +1534,7 @@ func createPost(w http.ResponseWriter, r *http.Request, st *state.AppState) *app
 			}
 		}
 		if postSlug == "" {
-			short := strings.ReplaceAll(postID.String(), "-", "")
-			if len(short) > 8 {
-				short = short[:8]
-			}
+			short := base.UUIDRandomSuffix(postID, 8)
 			postSlug = "post-" + short
 		}
 	}

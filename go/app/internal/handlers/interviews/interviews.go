@@ -248,8 +248,7 @@ func createInterview(w http.ResponseWriter, r *http.Request, st *state.AppState)
 	}
 
 	id := base.GenerateUUID()
-	simpleHex := strings.ReplaceAll(id.String(), "-", "")
-	shortID := simpleHex[:8]
+	shortID := base.UUIDRandomSuffix(id, 8)
 	baseSlug := slug.GeneratePostSlug(valid.Company + " " + valid.Role)
 	slugVal := "interview-" + shortID
 	if baseSlug != "" {

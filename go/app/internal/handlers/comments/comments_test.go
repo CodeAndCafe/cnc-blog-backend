@@ -8,11 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
-
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/config"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/db"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/presence"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
@@ -65,7 +64,7 @@ func TestRoutesRegisterAndAuthAndUUIDValidation(t *testing.T) {
 		}
 	}
 
-	tok, _ := middleware.SignJWT(middleware.JwtUser{Username: "u", Email: "u@e.com", ID: uuid.New()}, st.Config.AccessTokenSecret)
+	tok, _ := middleware.SignJWT(middleware.JwtUser{Username: "u", Email: "u@e.com", ID: base.GenerateUUID()}, st.Config.AccessTokenSecret)
 	req := httptest.NewRequest(http.MethodDelete, "/api/comments/not-a-uuid", nil)
 	req.Header.Set("Authorization", "Bearer "+tok)
 	rec := httptest.NewRecorder()
@@ -77,8 +76,8 @@ func TestRoutesRegisterAndAuthAndUUIDValidation(t *testing.T) {
 
 func TestServeCommentSSEFiltersAndShutsDown(t *testing.T) {
 	hub := realtime.NewRealtimeHub()
-	postID := uuid.New()
-	otherPostID := uuid.New()
+	postID := base.GenerateUUID()
+	otherPostID := base.GenerateUUID()
 	rec := httptest.NewRecorder()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -94,15 +93,15 @@ func TestServeCommentSSEFiltersAndShutsDown(t *testing.T) {
 		Kind:        "comment_liked",
 		PostID:      otherPostID,
 		PostSlug:    "other",
-		CommentID:   uuid.New(),
-		ActorUserID: uuid.New(),
+		CommentID:   base.GenerateUUID(),
+		ActorUserID: base.GenerateUUID(),
 	})
 	hub.PublishComment(realtime.CommentStreamEvent{
 		Kind:        "comment_liked",
 		PostID:      postID,
 		PostSlug:    "hello-post",
-		CommentID:   uuid.New(),
-		ActorUserID: uuid.New(),
+		CommentID:   base.GenerateUUID(),
+		ActorUserID: base.GenerateUUID(),
 	})
 	time.Sleep(15 * time.Millisecond)
 	hub.TriggerShutdown()

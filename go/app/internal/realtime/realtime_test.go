@@ -15,11 +15,11 @@ func TestRealtimeHubBroadcastsAndOmitsRecipientID(t *testing.T) {
 	notifSub := hub.SubscribeNotifications()
 	defer notifSub.Close()
 
-	postID := uuid.New()
-	commentID := uuid.New()
-	actorID := uuid.New()
-	recipientID := uuid.New()
-	notifID := uuid.New()
+	postID := uuid.Must(uuid.NewV7())
+	commentID := uuid.Must(uuid.NewV7())
+	actorID := uuid.Must(uuid.NewV7())
+	recipientID := uuid.Must(uuid.NewV7())
+	notifID := uuid.Must(uuid.NewV7())
 	likes := 3
 
 	hub.PublishComment(CommentStreamEvent{
@@ -72,7 +72,7 @@ func TestRealtimeHubBroadcastsAndOmitsRecipientID(t *testing.T) {
 	if !hub.HasChatSubscribers() {
 		t.Fatal("expected chat subscriber")
 	}
-	convID := uuid.New()
+	convID := uuid.Must(uuid.NewV7())
 	lastRead := "2026-12-04T08:00:00.000Z"
 	hub.PublishChat(ChatStreamEvent{
 		RecipientUserID: recipientID,
@@ -117,7 +117,7 @@ func TestRealtimeHubShutdownLagAndPresence(t *testing.T) {
 
 	sub := hub.SubscribeChat()
 	defer sub.Close()
-	uid := uuid.New()
+	uid := uuid.Must(uuid.NewV7())
 	for i := 0; i <= StreamChannelCapacity; i++ {
 		hub.PublishChat(ChatStreamEvent{
 			RecipientUserID: uid,

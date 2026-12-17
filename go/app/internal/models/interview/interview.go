@@ -18,6 +18,7 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/cv"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/utilrs"
 )
 
@@ -44,6 +45,14 @@ const selectColumns = "id, user_id, author_username, author_full_name, " +
 	"author_avatar_url, is_anonymous, company, role, level, location, interview_date, " +
 	"difficulty, outcome, rounds_summary, questions, content, tips, salary_range, tags, " +
 	"slug, helpful_user_ids, deleted, created_at, updated_at"
+
+const selectColumnsJoined = "i.id, i.user_id, " +
+	"COALESCE(NULLIF(BTRIM(u.username), ''), i.author_username), " +
+	"COALESCE(NULLIF(BTRIM(u.full_name), ''), i.author_full_name), " +
+	"COALESCE(NULLIF(BTRIM(u.avatar_image_url), ''), i.author_avatar_url), " +
+	"i.is_anonymous, i.company, i.role, i.level, i.location, i.interview_date, " +
+	"i.difficulty, i.outcome, i.rounds_summary, i.questions, i.content, i.tips, i.salary_range, i.tags, " +
+	"i.slug, i.helpful_user_ids, i.deleted, i.created_at, i.updated_at"
 
 // InterviewQuestionItem is a single Q&A entry inside an interview experience post.
 type InterviewQuestionItem struct {
@@ -268,7 +277,7 @@ func (d *InterviewDoc) ToViewJSON(viewerUserID uuid.UUID) InterviewViewJSON {
 		author = InterviewAuthorView{
 			Username:    d.AuthorUsername,
 			FullName:    displayName,
-			AvatarURL:   cv.SanitizeURL(d.AuthorAvatarURL),
+			AvatarURL:   user.SanitizeImageURL(d.AuthorAvatarURL),
 			IsAnonymous: false,
 		}
 	}
@@ -361,7 +370,7 @@ func scanInterviewRow(row pgx.Row) (*InterviewDoc, error) {
 
 // ListActive fetches all active (non-deleted) interview experiences ordered newest first.
 func ListActive(ctx context.Context, q base.DBTX) ([]InterviewDoc, *apperr.AppError) {
-	rows, err := q.Query(ctx, "SELECT "+selectColumns+" FROM interviews WHERE deleted = FALSE ORDER BY created_at DESC, id DESC")
+	rows, err := q.Query(ctx, "SELECT "+selectColumnsJoined+" FROM interviews i LEFT JOIN users u ON u.id = i.user_id WHERE i.deleted = FALSE ORDER BY i.created_at DESC, i.id DESC")
 	if err != nil {
 		return nil, apperr.Internal(err.Error())
 	}
@@ -392,8 +401,8 @@ func FindActiveByIDOrSlug(ctx context.Context, q base.DBTX, raw string) (*Interv
 		parsedUUID = &id
 	}
 	formattedSlug := utilrs.FormatSlugStr(trimmed)
-	sql := "SELECT " + selectColumns + " FROM interviews " +
-		"WHERE deleted = FALSE AND (($1::UUID IS NOT NULL AND id = $1) OR slug = $2 OR slug = $3) LIMIT 1"
+	sql := "SELECT " + selectColumnsJoined + " FROM interviews i LEFT JOIN users u ON u.id = i.user_id " +
+		"WHERE i.deleted = FALSE AND (($1::UUID IS NOT NULL AND i.id = $1) OR i.slug = $2 OR i.slug = $3) LIMIT 1"
 	d, err := scanInterviewRow(q.QueryRow(ctx, sql, parsedUUID, trimmed, formattedSlug))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil

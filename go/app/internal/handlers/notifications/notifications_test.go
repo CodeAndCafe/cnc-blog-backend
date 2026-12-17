@@ -8,11 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
-
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/config"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/db"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/presence"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
@@ -65,7 +64,7 @@ func TestRoutesRegisterAndAuthAndValidation(t *testing.T) {
 		}
 	}
 
-	tok, _ := middleware.SignJWT(middleware.JwtUser{Username: "u", Email: "u@e.com", ID: uuid.New()}, st.Config.AccessTokenSecret)
+	tok, _ := middleware.SignJWT(middleware.JwtUser{Username: "u", Email: "u@e.com", ID: base.GenerateUUID()}, st.Config.AccessTokenSecret)
 	req := httptest.NewRequest(http.MethodPatch, "/api/notifications/not-a-uuid/read", nil)
 	req.Header.Set("Authorization", "Bearer "+tok)
 	rec := httptest.NewRecorder()
@@ -87,8 +86,8 @@ func TestPumpNotificationSSEFiltersAndResyncAndShutdown(t *testing.T) {
 	sub := hub.SubscribeNotifications()
 	defer sub.Close()
 
-	uid := uuid.New()
-	other := uuid.New()
+	uid := base.GenerateUUID()
+	other := base.GenerateUUID()
 	rec := httptest.NewRecorder()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -496,8 +496,27 @@ func TestProfileMatchesCases020021022(t *testing.T) {
 		}
 	}
 
-	// Valid UUID-claim JWT -> 200 OK with exact UUID string id
-	uuidID := uuid.MustParse("550e8400-e29b-41d4-a716-446655440000")
+	// Stale pre-migration UUID v4 JWT must be rejected with 401.
+	{
+		v4JWT, appErr := middleware.SignJWT(middleware.JwtUser{
+			Username: "testuser",
+			Email:    "test@example.com",
+			ID:       uuid.MustParse("550e8400-e29b-41d4-a716-446655440000"),
+		}, recordingSecret)
+		if appErr != nil || v4JWT == "" {
+			t.Fatalf("SignJWT v4 failed: %v", appErr)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/api/users/profile", nil)
+		req.Header.Set("Authorization", "Bearer "+v4JWT)
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("v4 jwt status: got %d, want 401", rec.Code)
+		}
+	}
+
+	// Valid UUID v7-claim JWT -> 200 OK with exact UUID string id
+	uuidID := uuid.MustParse("019450e8-4000-71d4-a716-446655440000")
 	validJWT, appErr := middleware.SignJWT(middleware.JwtUser{
 		Username: "testuser",
 		Email:    "test@example.com",
@@ -521,7 +540,7 @@ func TestProfileMatchesCases020021022(t *testing.T) {
 		if rec.Header().Get("ETag") == "" {
 			t.Error("expected ETag header")
 		}
-		want := `{"username":"testuser","email":"test@example.com","id":"550e8400-e29b-41d4-a716-446655440000"}`
+		want := `{"username":"testuser","email":"test@example.com","id":"019450e8-4000-71d4-a716-446655440000"}`
 		if got := rec.Body.String(); got != want {
 			t.Errorf("body: got %s, want %s", got, want)
 		}

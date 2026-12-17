@@ -18,10 +18,10 @@ type recordedCase struct {
 }
 
 func TestRecordedUtilRSCasesParity(t *testing.T) {
-	casesPath := filepath.Join("..", "..", "..", "..", "rust", "util-rs", "cases.jsonl")
+	casesPath := filepath.Join("testdata", "cases.jsonl")
 	f, err := os.Open(casesPath)
 	if err != nil {
-		t.Skipf("skipping util-rs recorded cases parity: unable to read %s: %v", casesPath, err)
+		t.Fatalf("unable to read %s: %v", casesPath, err)
 	}
 	defer f.Close()
 

@@ -49,6 +49,15 @@ const (
 		"shared_post_author_username, shared_post_author_full_name, sticker_pack_id, sticker_id, " +
 		"created_at"
 
+	messageSelectColumnsJoined = "m.id, m.conversation_id, m.sender_id, " +
+		"COALESCE(NULLIF(BTRIM(u.username), ''), m.sender_username), " +
+		"COALESCE(NULLIF(BTRIM(u.full_name), ''), m.sender_full_name), " +
+		"COALESCE(NULLIF(BTRIM(u.avatar_image_url), ''), m.sender_avatar_url), " +
+		"m.content, m.shared_post_id, m.shared_post_slug, " +
+		"m.shared_post_title, m.shared_post_description, m.shared_post_image, m.shared_post_categories, " +
+		"m.shared_post_author_username, m.shared_post_author_full_name, m.sticker_pack_id, m.sticker_id, " +
+		"m.created_at"
+
 	attachmentSelectColumns = "id, conversation_id, message_id, uploader_id, " +
 		"storage_backend, storage_bucket, storage_key, file_name, mime_type, size_bytes, kind, created_at"
 )
@@ -1873,7 +1882,7 @@ func (m *ChatMessageDoc) ToViewJSONFull(
 
 // FindMessageByIDClient finds a single chat message by UUID messageID using an existing client.
 func FindMessageByIDClient(ctx context.Context, q base.DBTX, messageID uuid.UUID) (*ChatMessageDoc, *apperr.AppError) {
-	sql := "SELECT " + messageSelectColumns + " FROM chat_messages WHERE id = $1 LIMIT 1"
+	sql := "SELECT " + messageSelectColumnsJoined + " FROM chat_messages m LEFT JOIN users u ON u.id = m.sender_id WHERE m.id = $1 LIMIT 1"
 	doc, err := scanMessageRow(q.QueryRow(ctx, sql, messageID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -1894,13 +1903,14 @@ func ListRecentMessagesClient(
 ) ([]ChatMessageDoc, *apperr.AppError) {
 	clampedLimit := clampInt64(limit, 1, 200)
 	sql := "SELECT * FROM ( " +
-		"SELECT " + messageSelectColumns + " " +
-		"FROM chat_messages " +
-		"WHERE conversation_id = $1 " +
-		"ORDER BY created_at DESC, id DESC " +
+		"SELECT " + messageSelectColumnsJoined + " " +
+		"FROM chat_messages m " +
+		"LEFT JOIN users u ON u.id = m.sender_id " +
+		"WHERE m.conversation_id = $1 " +
+		"ORDER BY m.created_at DESC, m.id DESC " +
 		"LIMIT $2 " +
 		") recent " +
-		"ORDER BY created_at ASC, id ASC"
+		"ORDER BY recent.created_at ASC, recent.id ASC"
 	rows, err := q.Query(ctx, sql, conversationID, clampedLimit)
 	if err != nil {
 		return nil, apperr.Internal(err.Error())

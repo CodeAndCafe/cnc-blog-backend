@@ -13,14 +13,17 @@ import (
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
-	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/cv"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
 )
 
 const MaxPreviewChars = 140
 
-const notificationSelectColumns = "id, recipient_user_id, actor_user_id, actor_username, " +
-	"actor_full_name, actor_avatar_url, kind, post_id, post_slug, post_title, comment_id, " +
-	"preview, is_read, created_at"
+const notificationSelectColumnsJoined = "n.id, n.recipient_user_id, n.actor_user_id, " +
+	"COALESCE(NULLIF(BTRIM(u.username), ''), n.actor_username), " +
+	"COALESCE(NULLIF(BTRIM(u.full_name), ''), n.actor_full_name), " +
+	"COALESCE(NULLIF(BTRIM(u.avatar_image_url), ''), n.actor_avatar_url), " +
+	"n.kind, n.post_id, n.post_slug, n.post_title, n.comment_id, " +
+	"n.preview, n.is_read, n.created_at"
 
 // NotificationDoc is a persistent row inside the PostgreSQL notifications table.
 type NotificationDoc struct {
@@ -89,7 +92,7 @@ func (d *NotificationDoc) ToViewJSON() NotificationViewJSON {
 			ID:        d.ActorUserID,
 			Username:  d.ActorUsername,
 			FullName:  displayName,
-			AvatarURL: cv.SanitizeURL(d.ActorAvatarURL),
+			AvatarURL: user.SanitizeImageURL(d.ActorAvatarURL),
 		},
 		PostID:    d.PostID,
 		PostSlug:  d.PostSlug,
@@ -153,7 +156,7 @@ func (d *NotificationDoc) Insert(ctx context.Context, q base.DBTX) *apperr.AppEr
 func ListForRecipient(ctx context.Context, q base.DBTX, userID uuid.UUID, limit int64) ([]NotificationDoc, *apperr.AppError) {
 	rows, err := q.Query(
 		ctx,
-		"SELECT "+notificationSelectColumns+" FROM notifications WHERE recipient_user_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2",
+		"SELECT "+notificationSelectColumnsJoined+" FROM notifications n LEFT JOIN users u ON u.id = n.actor_user_id WHERE n.recipient_user_id = $1 ORDER BY n.created_at DESC, n.id DESC LIMIT $2",
 		userID, limit,
 	)
 	if err != nil {

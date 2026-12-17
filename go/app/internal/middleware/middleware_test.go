@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,7 +28,7 @@ func TestJWTSignVerifyAndZeroLeeway(t *testing.T) {
 	user := JwtUser{
 		Username: "testuser",
 		Email:    "test@example.com",
-		ID:       uuid.New(),
+		ID:       uuid.Must(uuid.NewV7()),
 	}
 	tok, appErr := SignJWT(user, secret)
 	if appErr != nil || tok == "" {
@@ -52,6 +53,20 @@ func TestJWTSignVerifyAndZeroLeeway(t *testing.T) {
 	}
 	if _, appErr := VerifyJWT(legacyTok, secret); appErr == nil {
 		t.Fatal("expected legacy integer ID JWT rejected")
+	}
+
+	// Stale pre-migration UUID v4 JWT must be rejected with 401.
+	v4User := JwtUser{
+		Username: "testuser",
+		Email:    "test@example.com",
+		ID:       uuid.MustParse("550e8400-e29b-41d4-a716-446655440000"),
+	}
+	v4Tok, appErr := SignJWT(v4User, secret)
+	if appErr != nil || v4Tok == "" {
+		t.Fatalf("SignJWT v4 failed: %v", appErr)
+	}
+	if _, appErr := VerifyJWT(v4Tok, secret); appErr == nil || appErr.StatusCode() != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on UUID v4 JWT, got %v", appErr)
 	}
 
 	// Token expired by 1 second must fail (leeway = 0).
@@ -358,4 +373,122 @@ func TestStaticImagesHandler(t *testing.T) {
 	if recPost.Code != 404 {
 		t.Fatalf("POST static should 404, got %d", recPost.Code)
 	}
+}
+
+func TestCompressionMiddlewarePoolReuseAndETag304(t *testing.T) {
+	payload := []byte(`{"status":"ok","items":["alpha","beta","gamma","delta","epsilon"]}`)
+	etag := `W/"43-abc123"`
+	handler := NewExpressApp(CompressionMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=30, stale-while-revalidate=60")
+		w.Header().Set("ETag", etag)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	})), "http://localhost:3000")
+
+	// Sequential & concurrent pool reuse for br and gzip.
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				enc := "br"
+				if (idx+i)%2 == 1 {
+					enc = "gzip"
+				}
+				req := httptest.NewRequest(http.MethodGet, "/api/posts", nil)
+				req.Header.Set("Accept-Encoding", enc)
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != enc {
+					t.Errorf("%s got status=%d ce=%q", enc, rec.Code, rec.Header().Get("Content-Encoding"))
+					return
+				}
+				var decoded []byte
+				if enc == "br" {
+					decoded, _ = io.ReadAll(brotli.NewReader(rec.Body))
+				} else {
+					gr, err := gzip.NewReader(rec.Body)
+					if err != nil {
+						t.Errorf("gzip reader err: %v", err)
+						return
+					}
+					decoded, _ = io.ReadAll(gr)
+					_ = gr.Close()
+				}
+				if !bytes.Equal(decoded, payload) {
+					t.Errorf("%s payload mismatch: got %q", enc, string(decoded))
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Weak ETag exact match -> 304 Not Modified, empty body, preserves ETag + Cache-Control.
+	for _, inm := range []string{etag, `"43-abc123"`, `W/"other", W/"43-abc123"`, `*`} {
+		req := httptest.NewRequest(http.MethodGet, "/api/posts", nil)
+		req.Header.Set("Accept-Encoding", "br")
+		req.Header.Set("If-None-Match", inm)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotModified {
+			t.Fatalf("If-None-Match=%q expected 304, got %d", inm, rec.Code)
+		}
+		if rec.Body.Len() != 0 {
+			t.Fatalf("If-None-Match=%q expected empty body, got %d bytes", inm, rec.Body.Len())
+		}
+		if rec.Header().Get("ETag") != etag || rec.Header().Get("Cache-Control") == "" || rec.Header().Get("Content-Encoding") != "" {
+			t.Fatalf("If-None-Match=%q unexpected headers: %v", inm, rec.Header())
+		}
+	}
+
+	// ETag mismatch -> 200 compressed.
+	reqMiss := httptest.NewRequest(http.MethodGet, "/api/posts", nil)
+	reqMiss.Header.Set("Accept-Encoding", "gzip")
+	reqMiss.Header.Set("If-None-Match", `W/"999-zzz"`)
+	recMiss := httptest.NewRecorder()
+	handler.ServeHTTP(recMiss, reqMiss)
+	if recMiss.Code != http.StatusOK || recMiss.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("mismatch expected 200 gzip, got %d %q", recMiss.Code, recMiss.Header().Get("Content-Encoding"))
+	}
+
+	// Non-GET/HEAD (POST) ignores If-None-Match -> 200.
+	reqPost := httptest.NewRequest(http.MethodPost, "/api/posts", nil)
+	reqPost.Header.Set("Accept-Encoding", "br")
+	reqPost.Header.Set("If-None-Match", etag)
+	recPost := httptest.NewRecorder()
+	handler.ServeHTTP(recPost, reqPost)
+	if recPost.Code != http.StatusOK {
+		t.Fatalf("POST with If-None-Match expected 200, got %d", recPost.Code)
+	}
+}
+
+func benchmarkCompression(b *testing.B, acceptEncoding string) {
+	payload := bytes.Repeat([]byte(`{"id":"200dd765-e50c-4fc8-8b40-d7c8a2a9ad07","title":"Code and Cafe Benchmark","categories":["Go","Rust"]},`), 25)
+	h := CompressionMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/api/posts", nil)
+	req.Header.Set("Accept-Encoding", acceptEncoding)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("status=%d", rec.Code)
+		}
+	}
+}
+
+func BenchmarkCompressionMiddlewareBrotli(b *testing.B) {
+	benchmarkCompression(b, "br")
+}
+
+func BenchmarkCompressionMiddlewareGzip(b *testing.B) {
+	benchmarkCompression(b, "gzip")
 }

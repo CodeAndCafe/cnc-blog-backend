@@ -1,5 +1,5 @@
 # =============================================================================
-# CNC Blog Backend — Pre-built GHCR Container Pull Compose (Coolify / Production)
+# CNC Blog Backend - Pre-built GHCR Container Pull Compose (Coolify / Production)
 # All configuration is supplied strictly via Environment Variables (zero hidden defaults).
 # =============================================================================
 
@@ -10,7 +10,7 @@ services:
     restart: unless-stopped
     environment:
       NODE_ENV: "${NODE_ENV:?NODE_ENV is required}"
-      RUST_LOG: "${RUST_LOG:?RUST_LOG is required}"
+      RUST_LOG: "${RUST_LOG:-info}"
       PORT: "${PORT:?PORT is required}"
       HOST_NAME: "${HOST_NAME:?HOST_NAME is required}"
       IMAGES_DIR: "${IMAGES_DIR:?IMAGES_DIR is required}"

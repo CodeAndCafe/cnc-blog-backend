@@ -307,16 +307,54 @@ func UpdateSSOLogin(ctx context.Context, q base.DBTX, id uuid.UUID, fullName str
 	return nil
 }
 
-// UpdateProfileSyncClient syncs optional full_name and/or avatar_image_url updates back to users.
+// UpdateProfileSyncClient syncs optional full_name and/or avatar_image_url updates back to users
+// and propagates them to denormalized author/sender/actor snapshots across comments, notifications,
+// interviews, and chat_messages within q.
 func UpdateProfileSyncClient(ctx context.Context, q base.DBTX, id uuid.UUID, fullName, avatarURL *string) *apperr.AppError {
 	var err error
 	switch {
 	case fullName != nil && avatarURL != nil:
 		_, err = q.Exec(ctx, "UPDATE users SET full_name = $1, avatar_image_url = $2, updated_at = NOW() WHERE id = $3", *fullName, *avatarURL, id)
+		if err == nil {
+			_, err = q.Exec(ctx, "UPDATE chat_messages SET sender_full_name = $1, sender_avatar_url = $2 WHERE sender_id = $3", *fullName, *avatarURL, id)
+		}
+		if err == nil {
+			_, err = q.Exec(ctx, "UPDATE comments SET author_full_name = $1, author_avatar_url = $2 WHERE user_id = $3", *fullName, *avatarURL, id)
+		}
+		if err == nil {
+			_, err = q.Exec(ctx, "UPDATE notifications SET actor_full_name = $1, actor_avatar_url = $2 WHERE actor_user_id = $3", *fullName, *avatarURL, id)
+		}
+		if err == nil {
+			_, err = q.Exec(ctx, "UPDATE interviews SET author_full_name = $1, author_avatar_url = $2 WHERE user_id = $3", *fullName, *avatarURL, id)
+		}
 	case fullName != nil:
 		_, err = q.Exec(ctx, "UPDATE users SET full_name = $1, updated_at = NOW() WHERE id = $2", *fullName, id)
+		if err == nil {
+			_, err = q.Exec(ctx, "UPDATE chat_messages SET sender_full_name = $1 WHERE sender_id = $2", *fullName, id)
+		}
+		if err == nil {
+			_, err = q.Exec(ctx, "UPDATE comments SET author_full_name = $1 WHERE user_id = $2", *fullName, id)
+		}
+		if err == nil {
+			_, err = q.Exec(ctx, "UPDATE notifications SET actor_full_name = $1 WHERE actor_user_id = $2", *fullName, id)
+		}
+		if err == nil {
+			_, err = q.Exec(ctx, "UPDATE interviews SET author_full_name = $1 WHERE user_id = $2", *fullName, id)
+		}
 	case avatarURL != nil:
 		_, err = q.Exec(ctx, "UPDATE users SET avatar_image_url = $1, updated_at = NOW() WHERE id = $2", *avatarURL, id)
+		if err == nil {
+			_, err = q.Exec(ctx, "UPDATE chat_messages SET sender_avatar_url = $1 WHERE sender_id = $2", *avatarURL, id)
+		}
+		if err == nil {
+			_, err = q.Exec(ctx, "UPDATE comments SET author_avatar_url = $1 WHERE user_id = $2", *avatarURL, id)
+		}
+		if err == nil {
+			_, err = q.Exec(ctx, "UPDATE notifications SET actor_avatar_url = $1 WHERE actor_user_id = $2", *avatarURL, id)
+		}
+		if err == nil {
+			_, err = q.Exec(ctx, "UPDATE interviews SET author_avatar_url = $1 WHERE user_id = $2", *avatarURL, id)
+		}
 	default:
 		_, err = q.Exec(ctx, "UPDATE users SET updated_at = NOW() WHERE id = $1", id)
 	}

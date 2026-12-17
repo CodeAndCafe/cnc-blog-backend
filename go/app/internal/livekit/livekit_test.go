@@ -75,8 +75,12 @@ func TestMintAccessToken(t *testing.T) {
 	if decoded.Sub != uid.String() || decoded.Name != "Hiếu Lương Minh" || decoded.Nbf != now-5 || decoded.Exp != now+TokenTTLSecs {
 		t.Fatalf("decoded = %+v", decoded)
 	}
-	if _, err := uuid.Parse(decoded.Jti); err != nil {
+	jtiUUID, err := uuid.Parse(decoded.Jti)
+	if err != nil {
 		t.Fatalf("jti not uuid: %s", decoded.Jti)
+	}
+	if jtiUUID.Version() != 7 {
+		t.Fatalf("jti expected uuid v7, got v%d (%s)", jtiUUID.Version(), decoded.Jti)
 	}
 	if !decoded.Video.RoomJoin || decoded.Video.Room != room || !decoded.Video.CanPublish || !decoded.Video.CanSubscribe || !decoded.Video.CanPublishData {
 		t.Fatalf("video = %+v", decoded.Video)

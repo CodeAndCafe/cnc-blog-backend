@@ -19,7 +19,7 @@ import (
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
-	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/cv"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
 )
 
 const (
@@ -32,6 +32,14 @@ const commentSelectColumns = "id, post_id, post_slug, user_id, author_username, 
 	"author_full_name, author_avatar_url, parent_id, reply_to_comment_id, reply_to_user_id, " +
 	"reply_to_username, reply_to_full_name, mentioned_usernames, content, like_user_ids, " +
 	"deleted, created_at, updated_at"
+
+const commentSelectColumnsJoined = "c.id, c.post_id, c.post_slug, c.user_id, " +
+	"COALESCE(NULLIF(BTRIM(u.username), ''), c.author_username), " +
+	"COALESCE(NULLIF(BTRIM(u.full_name), ''), c.author_full_name), " +
+	"COALESCE(NULLIF(BTRIM(u.avatar_image_url), ''), c.author_avatar_url), " +
+	"c.parent_id, c.reply_to_comment_id, c.reply_to_user_id, " +
+	"c.reply_to_username, c.reply_to_full_name, c.mentioned_usernames, c.content, c.like_user_ids, " +
+	"c.deleted, c.created_at, c.updated_at"
 
 // CommentDoc is a persistent row inside the PostgreSQL comments table.
 type CommentDoc struct {
@@ -213,7 +221,7 @@ func (d *CommentDoc) ToViewJSON(viewerID *uuid.UUID, replies []CommentViewJSON) 
 			ID:        d.UserID,
 			Username:  d.AuthorUsername,
 			FullName:  displayName,
-			AvatarURL: cv.SanitizeURL(d.AuthorAvatarURL),
+			AvatarURL: user.SanitizeImageURL(d.AuthorAvatarURL),
 		},
 		Content:            d.Content,
 		MentionedUsernames: mentions,
@@ -309,7 +317,7 @@ func scanCommentRow(row pgx.Row) (*CommentDoc, error) {
 func ListActiveByPost(ctx context.Context, q base.DBTX, postID uuid.UUID) ([]CommentDoc, *apperr.AppError) {
 	rows, err := q.Query(
 		ctx,
-		"SELECT "+commentSelectColumns+" FROM comments WHERE post_id = $1 AND deleted = FALSE ORDER BY created_at ASC, id ASC",
+		"SELECT "+commentSelectColumnsJoined+" FROM comments c LEFT JOIN users u ON u.id = c.user_id WHERE c.post_id = $1 AND c.deleted = FALSE ORDER BY c.created_at ASC, c.id ASC",
 		postID,
 	)
 	if err != nil {
@@ -335,7 +343,7 @@ func ListActiveByPost(ctx context.Context, q base.DBTX, postID uuid.UUID) ([]Com
 func FindActiveByID(ctx context.Context, q base.DBTX, id uuid.UUID) (*CommentDoc, *apperr.AppError) {
 	d, err := scanCommentRow(q.QueryRow(
 		ctx,
-		"SELECT "+commentSelectColumns+" FROM comments WHERE id = $1 AND deleted = FALSE LIMIT 1",
+		"SELECT "+commentSelectColumnsJoined+" FROM comments c LEFT JOIN users u ON u.id = c.user_id WHERE c.id = $1 AND c.deleted = FALSE LIMIT 1",
 		id,
 	))
 	if errors.Is(err, pgx.ErrNoRows) {

@@ -169,7 +169,7 @@ func upsertMyCV(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 		appErr.WriteResponse(w)
 		return
 	}
-	syncProfile := reqBody.SyncAccountProfile != nil && *reqBody.SyncAccountProfile
+	syncProfile := reqBody.SyncAccountProfile == nil || *reqBody.SyncAccountProfile
 
 	tx, err := st.DB.Begin(ctx)
 	if err != nil {

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -237,11 +238,27 @@ func ComputeWeakETag(body []byte) string {
 	return fmt.Sprintf(`W/"%x-%s"`, len(body), tagHash)
 }
 
+const maxPooledJSONBufferCap = 64 * 1024
+
+var jsonBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 512))
+	},
+}
+
 // MarshalJSONNoEscape marshals payload as compact JSON without HTML-escaping <, >, &
 // and without a trailing newline (matching Rust serde_json::to_vec / Express res.json).
 func MarshalJSONNoEscape(payload any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
+	buf := jsonBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= maxPooledJSONBufferCap {
+			buf.Reset()
+			jsonBufPool.Put(buf)
+		}
+	}()
+
+	enc := json.NewEncoder(buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(payload); err != nil {
 		return nil, err
@@ -250,7 +267,9 @@ func MarshalJSONNoEscape(payload any) ([]byte, error) {
 	if len(b) > 0 && b[len(b)-1] == '\n' {
 		b = b[:len(b)-1]
 	}
-	return b, nil
+	out := make([]byte, len(b))
+	copy(out, b)
+	return out, nil
 }
 
 // WriteExpressJSON writes an Express-compatible JSON response (UTF-8 charset, weak ETag, no trailing newline).

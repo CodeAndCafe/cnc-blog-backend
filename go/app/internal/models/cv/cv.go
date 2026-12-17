@@ -1130,7 +1130,7 @@ func SanitizeAndValidateCV(input CVProfile, fallbackUser *user.UserDoc) (CVProfi
 	input.Bio = strings.TrimSpace(SanitizeTextOrHTML(input.Bio, 4000))
 	input.Location = truncateChars(input.Location, 120)
 	input.Availability = truncateChars(input.Availability, 120)
-	input.AvatarURL = SanitizeURL(input.AvatarURL)
+	input.AvatarURL = user.SanitizeImageURL(input.AvatarURL)
 	input.PublicEmail = truncateChars(input.PublicEmail, 160)
 	input.Phone = truncateChars(input.Phone, 60)
 	input.Website = SanitizeURL(input.Website)
@@ -1285,6 +1285,9 @@ func LoadCVForUser(ctx context.Context, q base.DBTX, u *user.UserDoc) (CVProfile
 	dec := json.NewDecoder(bytes.NewReader(rawProfile))
 	if decErr := dec.Decode(&profile); decErr != nil {
 		profile = DefaultCVForUser(u)
+	}
+	if strings.TrimSpace(profile.AvatarURL) == "" && u.AvatarImageURL != nil && strings.TrimSpace(*u.AvatarImageURL) != "" {
+		profile.AvatarURL = user.SanitizeImageURL(*u.AvatarImageURL)
 	}
 	return profile, true, base.FormatJSISO(updatedAt.UTC()), nil
 }

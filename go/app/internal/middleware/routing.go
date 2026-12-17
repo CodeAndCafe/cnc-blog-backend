@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/andybalholm/brotli"
@@ -717,15 +718,98 @@ func addVaryToken(h http.Header, token string) {
 	h.Set("Vary", existing+", "+token)
 }
 
+const (
+	brotliCompressionLevel = 4
+	gzipCompressionLevel   = 4
+)
+
+var (
+	brotliWriterPool = sync.Pool{
+		New: func() any {
+			return brotli.NewWriterLevel(io.Discard, brotliCompressionLevel)
+		},
+	}
+	gzipWriterPool = sync.Pool{
+		New: func() any {
+			w, _ := gzip.NewWriterLevel(io.Discard, gzipCompressionLevel)
+			return w
+		},
+	}
+)
+
+func stripWeakETagPrefix(tag string) string {
+	tag = strings.TrimSpace(tag)
+	if strings.HasPrefix(tag, "W/") {
+		return strings.TrimSpace(tag[2:])
+	}
+	return tag
+}
+
+// weakETagMatches implements RFC 9110 §8.8.3.2 / §13.1.2 weak ETag comparison.
+func weakETagMatches(ifNoneMatch, etag string) bool {
+	target := stripWeakETagPrefix(etag)
+	if target == "" {
+		return false
+	}
+	ifNoneMatch = strings.TrimSpace(ifNoneMatch)
+	if ifNoneMatch == "" {
+		return false
+	}
+	inQuotes := false
+	escaped := false
+	start := 0
+	for i := 0; i <= len(ifNoneMatch); i++ {
+		if i < len(ifNoneMatch) {
+			c := ifNoneMatch[i]
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' && inQuotes {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inQuotes = !inQuotes
+				continue
+			}
+			if c != ',' || inQuotes {
+				continue
+			}
+		}
+		tok := strings.TrimSpace(ifNoneMatch[start:i])
+		start = i + 1
+		if tok == "*" {
+			return true
+		}
+		if tok != "" && stripWeakETagPrefix(tok) == target {
+			return true
+		}
+	}
+	return false
+}
+
 type compressResponseWriter struct {
 	http.ResponseWriter
+	reqMethod   string
+	ifNoneMatch string
 	encoding    string
 	status      int
 	wroteHeader bool
 	decided     bool
+	notModified bool
 	compress    bool
-	buf         []byte
-	zw          io.WriteCloser
+	sniffBuf    [minCompressBytes]byte
+	sniffLen    int
+	brw         *brotli.Writer
+	gzw         *gzip.Writer
+}
+
+func (w *compressResponseWriter) writeCompressed(p []byte) (int, error) {
+	if w.brw != nil {
+		return w.brw.Write(p)
+	}
+	return w.gzw.Write(p)
 }
 
 func (w *compressResponseWriter) shouldSkipCompression() bool {
@@ -756,9 +840,9 @@ func (w *compressResponseWriter) startDirect(addAcceptEncodingVary bool) {
 		addVaryToken(w.Header(), "accept-encoding")
 	}
 	w.ResponseWriter.WriteHeader(w.status)
-	if len(w.buf) > 0 {
-		_, _ = w.ResponseWriter.Write(w.buf)
-		w.buf = nil
+	if w.sniffLen > 0 {
+		_, _ = w.ResponseWriter.Write(w.sniffBuf[:w.sniffLen])
+		w.sniffLen = 0
 	}
 }
 
@@ -781,13 +865,17 @@ func (w *compressResponseWriter) startCompressed() {
 	addVaryToken(h, "accept-encoding")
 	w.ResponseWriter.WriteHeader(w.status)
 	if w.encoding == "br" {
-		w.zw = brotli.NewWriterLevel(w.ResponseWriter, brotli.DefaultCompression)
+		bw := brotliWriterPool.Get().(*brotli.Writer)
+		bw.Reset(w.ResponseWriter)
+		w.brw = bw
 	} else {
-		w.zw = gzip.NewWriter(w.ResponseWriter)
+		gw := gzipWriterPool.Get().(*gzip.Writer)
+		gw.Reset(w.ResponseWriter)
+		w.gzw = gw
 	}
-	if len(w.buf) > 0 {
-		_, _ = w.zw.Write(w.buf)
-		w.buf = nil
+	if w.sniffLen > 0 {
+		_, _ = w.writeCompressed(w.sniffBuf[:w.sniffLen])
+		w.sniffLen = 0
 	}
 }
 
@@ -797,6 +885,22 @@ func (w *compressResponseWriter) WriteHeader(code int) {
 	}
 	w.status = code
 	w.wroteHeader = true
+	if (w.reqMethod == http.MethodGet || w.reqMethod == http.MethodHead) &&
+		code == http.StatusOK &&
+		w.ifNoneMatch != "" &&
+		weakETagMatches(w.ifNoneMatch, w.Header().Get("ETag")) {
+		w.decided = true
+		w.notModified = true
+		w.compress = false
+		w.status = http.StatusNotModified
+		h := w.Header()
+		h.Del("Content-Type")
+		h.Del("Content-Length")
+		h.Del("Content-Encoding")
+		h.Del("Accept-Ranges")
+		w.ResponseWriter.WriteHeader(http.StatusNotModified)
+		return
+	}
 	if w.shouldSkipCompression() {
 		w.startDirect(false)
 		return
@@ -816,20 +920,42 @@ func (w *compressResponseWriter) Write(p []byte) (int, error) {
 		}
 		w.WriteHeader(http.StatusOK)
 	}
+	if w.notModified {
+		return len(p), nil
+	}
 	if !w.decided {
-		w.buf = append(w.buf, p...)
-		if len(w.buf) >= minCompressBytes {
+		if w.sniffLen == 0 && len(p) >= minCompressBytes {
 			w.startCompressed()
+			if w.compress {
+				return w.writeCompressed(p)
+			}
+			return w.ResponseWriter.Write(p)
+		}
+		n := copy(w.sniffBuf[w.sniffLen:], p)
+		w.sniffLen += n
+		if w.sniffLen >= minCompressBytes {
+			w.startCompressed()
+			if n < len(p) {
+				if w.compress {
+					nw, err := w.writeCompressed(p[n:])
+					return n + nw, err
+				}
+				nw, err := w.ResponseWriter.Write(p[n:])
+				return n + nw, err
+			}
 		}
 		return len(p), nil
 	}
 	if w.compress {
-		return w.zw.Write(p)
+		return w.writeCompressed(p)
 	}
 	return w.ResponseWriter.Write(p)
 }
 
 func (w *compressResponseWriter) finish() {
+	if w.notModified {
+		return
+	}
 	if !w.decided {
 		if !w.wroteHeader {
 			return
@@ -838,18 +964,38 @@ func (w *compressResponseWriter) finish() {
 		w.startDirect(false)
 		return
 	}
-	if w.compress && w.zw != nil {
-		_ = w.zw.Close()
+	if w.compress {
+		if w.brw != nil {
+			_ = w.brw.Close()
+			w.brw.Reset(io.Discard)
+			brotliWriterPool.Put(w.brw)
+			w.brw = nil
+		}
+		if w.gzw != nil {
+			_ = w.gzw.Close()
+			w.gzw.Reset(io.Discard)
+			gzipWriterPool.Put(w.gzw)
+			w.gzw = nil
+		}
 	}
 }
 
 func (w *compressResponseWriter) Flush() {
+	if w.notModified {
+		if f, ok := w.ResponseWriter.(http.Flusher); ok {
+			f.Flush()
+		}
+		return
+	}
 	if !w.decided {
 		w.startDirect(false)
 	}
 	if w.compress {
-		if fl, ok := w.zw.(interface{ Flush() error }); ok {
-			_ = fl.Flush()
+		if w.brw != nil {
+			_ = w.brw.Flush()
+		}
+		if w.gzw != nil {
+			_ = w.gzw.Flush()
 		}
 	}
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
@@ -863,7 +1009,8 @@ func (w *compressResponseWriter) Unwrap() http.ResponseWriter {
 
 // CompressionMiddleware negotiates Brotli (br) or gzip response compression matching tower-http CompressionLayer.
 // Emits lowercase `Vary: accept-encoding` whenever the response is eligible and >= 32 bytes (even when the
-// client omits Accept-Encoding / requests identity), and skips < 32B payloads, SSE, already-encoded bodies, and media.
+// client omits Accept-Encoding / requests identity), skips < 32B payloads, SSE, already-encoded bodies, and media,
+// and short-circuits matching GET/HEAD If-None-Match weak ETags with 304 Not Modified.
 func CompressionMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		enc := negotiateEncoding(r.Header.Get("Accept-Encoding"))
@@ -872,6 +1019,8 @@ func CompressionMiddleware(next http.Handler) http.Handler {
 		}
 		cw := &compressResponseWriter{
 			ResponseWriter: w,
+			reqMethod:      r.Method,
+			ifNoneMatch:    strings.Join(r.Header.Values("If-None-Match"), ", "),
 			encoding:       enc,
 			status:         http.StatusOK,
 		}

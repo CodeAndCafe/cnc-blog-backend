@@ -20,6 +20,7 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/db"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/livekit"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/call"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/presence"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
@@ -76,7 +77,7 @@ func buildTestApp(t *testing.T, lk *config.LiveKitConfig) (*middleware.ExpressAp
 func bearerForTestUser(t *testing.T) string {
 	t.Helper()
 	tok, appErr := middleware.SignJWT(middleware.JwtUser{
-		ID:       uuid.New(),
+		ID:       base.GenerateUUID(),
 		Username: "calltester",
 		Email:    "calltester@example.test",
 	}, testJWTSecret)
@@ -272,7 +273,7 @@ func TestStartCallRejectsInvalidCallTypeAndBadUUIDBeforeDB(t *testing.T) {
 		t.Fatalf("bad uuid status: got %d, want 400", badUUIDRec.Code)
 	}
 
-	convID := uuid.New()
+	convID := base.GenerateUUID()
 	badTypeReq := httptest.NewRequest(http.MethodPost, "/api/Chat/Conversations/"+convID.String()+"/Call/Start", strings.NewReader(`{"callType":"hologram"}`))
 	badTypeReq.Header.Set("Authorization", "Bearer "+token)
 	badTypeReq.Header.Set("Content-Type", "application/json")

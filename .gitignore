@@ -38,3 +38,7 @@ jspm_packages/
 .DS_Store
 Thumbs.db
 
+# Go build outputs
+go/app/bin/
+*.exe
+

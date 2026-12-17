@@ -108,6 +108,7 @@ func run(args []string) int {
 	srv := &http.Server{
 		Handler:           app,
 		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       90 * time.Second,
 	}
 
 	sigCh := make(chan os.Signal, 2)

@@ -690,7 +690,7 @@ func TestSendMessageRejectsInvalidAndPartialStickersWith400AndAcceptsBothCasings
 		}
 	}
 
-	tok := mustSignTestJWT(t, uuidFromU128(0x550e_8400_e29b_41d4, 0xa716_4466_5544_0001), "tester", "tester@example.test")
+	tok := mustSignTestJWT(t, uuidFromU128(0x0194_50e8_4000_71d4, 0xa716_4466_5544_0001), "tester", "tester@example.test")
 	app, _ := buildChatTestAppWithState(t, nil)
 	convID := uuidFromU128(0x550e_8400_e29b_41d4, 0xa716_4466_5544_00aa)
 	hdrs := map[string]string{
@@ -967,7 +967,7 @@ func TestGroupAvatarAndNicknameRoutesEnforceAuthAndFastValidation(t *testing.T) 
 		}
 	}
 
-	tok := mustSignTestJWT(t, uuidFromU128(0x550e_8400_e29b_41d4, 0xa716_4466_5544_0001), "tester", "tester@example.test")
+	tok := mustSignTestJWT(t, uuidFromU128(0x0194_50e8_4000_71d4, 0xa716_4466_5544_0001), "tester", "tester@example.test")
 	authJSON := map[string]string{"Authorization": "Bearer " + tok, "Content-Type": "application/json"}
 
 	rec := doReq(app, http.MethodPatch, fmt.Sprintf("/api/chat/conversations/%s/members/%s/nickname", convID, memberID), authJSON, fmt.Sprintf(`{"nickname":"%s"}`, strings.Repeat("a", 65)))
@@ -1012,7 +1012,7 @@ func TestParsePresenceUserIDsDeduplicatesCapsAt100AndRejectsMalformed(t *testing
 
 func TestPresenceEndpointsEnforceAuthValidationCORSAndLiveHeartbeatTransitions(t *testing.T) {
 	app, st := buildChatTestAppWithState(t, nil)
-	userID := uuidFromU128(0x550e_8400_e29b_41d4, 0xa716_4466_5544_0077)
+	userID := uuidFromU128(0x0194_50e8_4000_71d4, 0xa716_4466_5544_0077)
 	tok := mustSignTestJWT(t, userID, "presence_tester", "presence@example.test")
 
 	for _, tc := range [][2]string{

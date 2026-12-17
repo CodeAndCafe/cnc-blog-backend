@@ -179,7 +179,7 @@ func MintAccessTokenAt(cfg *config.LiveKitConfig, user TokenUser, roomName strin
 	claims := AccessTokenClaims{
 		Iss:      cfg.APIKey,
 		Sub:      user.ID.String(),
-		Jti:      uuid.NewString(),
+		Jti:      uuid.Must(uuid.NewV7()).String(),
 		Name:     displayName,
 		Metadata: string(metaBytes),
 		Nbf:      nbf,

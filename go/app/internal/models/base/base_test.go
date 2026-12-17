@@ -1,25 +1,53 @@
 package base
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
-func TestGenerateUUIDProducesUniqueV4(t *testing.T) {
-	a := GenerateUUID()
-	b := GenerateUUID()
-	if a.Version() != 4 || b.Version() != 4 {
-		t.Fatalf("expected v4, got %d and %d", a.Version(), b.Version())
+func TestGenerateUUIDProducesMonotonicV7(t *testing.T) {
+	prev := GenerateUUID()
+	if prev.Version() != 7 {
+		t.Fatalf("expected v7, got %d", prev.Version())
 	}
-	if a == b {
-		t.Fatal("expected distinct UUIDs")
+	if prev.Variant() != uuid.RFC4122 {
+		t.Fatalf("expected RFC4122 variant, got %v", prev.Variant())
+	}
+	for i := 0; i < 100; i++ {
+		cur := GenerateUUID()
+		if cur.Version() != 7 || cur.Variant() != uuid.RFC4122 {
+			t.Fatalf("iter %d: expected v7/RFC4122, got v%d/%v", i, cur.Version(), cur.Variant())
+		}
+		if bytes.Compare(prev[:], cur[:]) >= 0 {
+			t.Fatalf("iter %d: expected strict monotonic ordering: prev=%s cur=%s", i, prev, cur)
+		}
+		prev = cur
+	}
+
+	suffix8 := UUIDRandomSuffix(prev, 8)
+	suffix6 := UUIDRandomSuffix(prev, 6)
+	simple := strings.ReplaceAll(prev.String(), "-", "")
+	if len(suffix8) != 8 || suffix8 != simple[len(simple)-8:] {
+		t.Fatalf("unexpected 8-char suffix %q for %s", suffix8, prev)
+	}
+	if len(suffix6) != 6 || suffix6 != simple[len(simple)-6:] {
+		t.Fatalf("unexpected 6-char suffix %q for %s", suffix6, prev)
 	}
 }
 
 func TestParseUUIDID(t *testing.T) {
+	v7 := GenerateUUID()
+	parsedV7, err := ParseUUIDID(v7.String(), "Blog")
+	if err != nil || parsedV7 != v7 {
+		t.Fatalf("v7 parse = (%s, %v)", parsedV7, err)
+	}
 	id, err := ParseUUIDID("550e8400-e29b-41d4-a716-446655440000", "Blog")
 	if err != nil || id.String() != "550e8400-e29b-41d4-a716-446655440000" {
 		t.Fatalf("got (%s, %v)", id, err)

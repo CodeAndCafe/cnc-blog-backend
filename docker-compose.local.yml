@@ -1,0 +1,174 @@
+# =============================================================================
+# CNC Blog Backend - Full Local Development Stack (Pure Go API)
+# Includes: PostgreSQL 18 + SeaweedFS (Master/Volume/Filer/S3) + LiveKit SFU + Go API
+# Usage:
+#   docker compose -f docker-compose.local.yml up -d --build
+#   docker compose -f docker-compose.local.yml down
+# =============================================================================
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    container_name: cnc-blog-postgres
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:54329:5432"
+    environment:
+      POSTGRES_USER: cnc_blog
+      POSTGRES_PASSWORD: cnc_blog_pw
+      POSTGRES_DB: cnc_blog
+    volumes:
+      - cnc_blog_pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cnc_blog -d cnc_blog"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    container_name: cnc-blog-seaweedfs
+    restart: unless-stopped
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        cat <<'EOF' > /tmp/s3.json
+        {
+          "identities": [
+            {
+              "name": "cnc-blog-local",
+              "credentials": [
+                {
+                  "accessKey": "cnc_local_access_key",
+                  "secretKey": "cnc_local_secret_key"
+                }
+              ],
+              "actions": ["Admin", "Read", "List", "Tagging", "Write"]
+            },
+            {
+              "name": "anonymous",
+              "actions": ["Read:cnc-blog/blog/*", "Read:cnc-blog/stickers/*"]
+            }
+          ]
+        }
+        EOF
+        exec weed server -dir=/data -ip=seaweedfs -ip.bind=0.0.0.0 -master.port=9333 -volume.port=8080 -volume.max=0 -filer -filer.port=8888 -s3 -s3.port=8333 -s3.config=/tmp/s3.json
+    ports:
+      - "127.0.0.1:8333:8333"
+      - "127.0.0.1:8888:8888"
+      - "127.0.0.1:9333:9333"
+    volumes:
+      - cnc_blog_seaweedfs:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8888/ || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
+
+  seaweedfs-init:
+    image: chrislusf/seaweedfs:latest
+    container_name: cnc-blog-seaweedfs-init
+    restart: "no"
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        out="$$(printf 's3.bucket.create -name cnc-blog\n' | weed shell -master=seaweedfs:9333 -filer=seaweedfs:8888 2>&1)" || {
+          echo "$$out"
+          printf 's3.bucket.list\n' | weed shell -master=seaweedfs:9333 -filer=seaweedfs:8888 | grep -q 'cnc-blog'
+        }
+        echo "$$out"
+
+  livekit:
+    image: livekit/livekit-server:v1.14
+    container_name: cnc-blog-livekit
+    restart: unless-stopped
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:-cnc_local_lk_key}: ${LIVEKIT_API_SECRET:-cnc_local_lk_secret_0123456789abcdef}"
+      LIVEKIT_CONFIG: |
+        port: 7880
+        rtc:
+          tcp_port: 7881
+          port_range_start: 50000
+          port_range_end: 50020
+          use_external_ip: false
+        room:
+          empty_timeout: 60
+          max_participants: 50
+        logging:
+          level: info
+        webhook:
+          api_key: "${LIVEKIT_API_KEY:-cnc_local_lk_key}"
+          urls:
+            - "http://api:3001/api/livekit/webhook"
+    ports:
+      - "127.0.0.1:7880:7880"
+      - "127.0.0.1:7881:7881/tcp"
+      - "127.0.0.1:50000-50020:50000-50020/udp"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:7880/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        CNC_RELEASE_TAG: local
+    container_name: cnc-blog-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      seaweedfs-init:
+        condition: service_completed_successfully
+      livekit:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3001:3001"
+    environment:
+      NODE_ENV: "development"
+      PORT: "3001"
+      HOST_NAME: "0.0.0.0"
+      IMAGES_DIR: "/app/data/images"
+      DATABASE_URL: "postgres://cnc_blog:cnc_blog_pw@postgres:5432/cnc_blog"
+      ACCESS_TOKEN_SECRET: "${ACCESS_TOKEN_SECRET:-cnc-blog-local-access-token-secret-change-me}"
+      SESSION_SECRET: "${SESSION_SECRET:-cnc-blog-local-session-secret-change-me}"
+      CORS_ORIGIN: "${CORS_ORIGIN:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001}"
+      APP_URL: "${APP_URL:-http://localhost:3000}"
+      BACKEND_URL: "${BACKEND_URL:-http://localhost:3001}"
+      LIVEKIT_URL: "${LIVEKIT_URL:-ws://localhost:7880}"
+      LIVEKIT_API_KEY: "${LIVEKIT_API_KEY:-cnc_local_lk_key}"
+      LIVEKIT_API_SECRET: "${LIVEKIT_API_SECRET:-cnc_local_lk_secret_0123456789abcdef}"
+      S3_ENDPOINT: "${S3_ENDPOINT:-http://seaweedfs:8333}"
+      S3_PUBLIC_URL: "${S3_PUBLIC_URL:-http://localhost:8333/cnc-blog}"
+      S3_BUCKET: "${S3_BUCKET:-cnc-blog}"
+      S3_CHAT_BUCKET: "${S3_CHAT_BUCKET:-cnc-blog}"
+      S3_REGION: "${S3_REGION:-us-east-1}"
+      S3_ACCESS_KEY_ID: "${S3_ACCESS_KEY_ID:-cnc_local_access_key}"
+      S3_SECRET_ACCESS_KEY: "${S3_SECRET_ACCESS_KEY:-cnc_local_secret_key}"
+      RAUTHY_ISSUER: "${RAUTHY_ISSUER:-}"
+      RAUTHY_CLIENT_ID: "${RAUTHY_CLIENT_ID:-}"
+      RAUTHY_CLIENT_SECRET: "${RAUTHY_CLIENT_SECRET:-}"
+      RAUTHY_CALLBACK_URL: "${RAUTHY_CALLBACK_URL:-}"
+    volumes:
+      - cnc_blog_images:/app/data/images
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3001/health >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+volumes:
+  cnc_blog_pgdata:
+  cnc_blog_seaweedfs:
+  cnc_blog_images:

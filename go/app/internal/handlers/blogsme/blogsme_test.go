@@ -368,7 +368,7 @@ func TestAuthenticatedRoutesEnforceJWTValidationAndUUIDValidation(t *testing.T) 
 	token, appErr := middleware.SignJWT(middleware.JwtUser{
 		Username: "testuser",
 		Email:    "test@example.com",
-		ID:       uuid.New(),
+		ID:       base.GenerateUUID(),
 	}, secret)
 	if appErr != nil || token == "" {
 		t.Fatalf("SignJWT failed: %v", appErr)

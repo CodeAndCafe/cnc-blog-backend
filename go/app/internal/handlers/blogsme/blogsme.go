@@ -302,7 +302,7 @@ func listBlogs(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 	apperr.WriteExpressJSON(w, http.StatusOK, renderBlogDocs(docs))
 }
 
-// POST /api/Blogs (authenticated): validate fields, allocate UUID v4, generate Hook #2 slug,
+// POST /api/Blogs (authenticated): validate fields, allocate UUID v7, generate Hook #2 slug,
 // insert into PostgreSQL blogs, and return 201.
 func createBlog(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 	authUser, appErr := middleware.AuthenticateRequest(r, st.Config.AccessTokenSecret)

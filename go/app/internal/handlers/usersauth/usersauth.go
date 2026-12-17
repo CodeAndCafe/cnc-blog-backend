@@ -332,6 +332,14 @@ func login(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 	apperr.StatusMessage(http.StatusUnauthorized, "Username or password is not valid").WriteResponse(w)
 }
 
+type profileResponse struct {
+	Username       string    `json:"username"`
+	Email          string    `json:"email"`
+	ID             uuid.UUID `json:"id"`
+	FullName       string    `json:"fullName,omitempty"`
+	AvatarImageURL string    `json:"avatarImageUrl,omitempty"`
+}
+
 // GET /api/Users/Profile (validateTokenHandler + UserController.profile).
 func profile(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 	authUser, appErr := middleware.AuthenticateRequest(r, st.Config.AccessTokenSecret)
@@ -339,7 +347,23 @@ func profile(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 		appErr.WriteResponse(w)
 		return
 	}
-	apperr.WriteExpressJSON(w, http.StatusOK, authUser)
+	resp := profileResponse{
+		Username: authUser.Username,
+		Email:    authUser.Email,
+		ID:       authUser.ID,
+	}
+	if st != nil && st.DB != nil {
+		u, findErr := user.FindByID(r.Context(), st.DB, authUser.ID)
+		if findErr == nil && u != nil {
+			resp.Username = u.Username
+			resp.Email = u.Email
+			resp.FullName = strings.TrimSpace(u.FullName)
+			if u.AvatarImageURL != nil {
+				resp.AvatarImageURL = user.SanitizeImageURL(*u.AvatarImageURL)
+			}
+		}
+	}
+	apperr.WriteExpressJSON(w, http.StatusOK, resp)
 }
 
 func unconfiguredRauthyErr() *apperr.AppError {
@@ -1073,8 +1097,7 @@ func rauthyCallback(w http.ResponseWriter, r *http.Request, st *state.AppState) 
 	if existing == nil {
 		finalUsername := prof.username
 		if found, err := user.FindByUsername(r.Context(), st.DB, finalUsername); err == nil && found != nil {
-			simple := strings.ReplaceAll(base.GenerateUUID().String(), "-", "")
-			finalUsername = finalUsername + "_" + simple[:6]
+			finalUsername = finalUsername + "_" + base.UUIDRandomSuffix(base.GenerateUUID(), 6)
 		}
 
 		placeholderPW, err := generateSSOPlaceholderPassword()

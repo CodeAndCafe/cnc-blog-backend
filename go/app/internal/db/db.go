@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	_ "embed"
 	"fmt"
 	"net"
 	"net/url"
@@ -31,10 +32,70 @@ const (
 	SchemaAdvisoryLockID  = 738291045
 )
 
-// SchemaSQL is the verbatim idempotent PostgreSQL DDL + migrations + seed guard from rust/app/src/units/util/db.rs.
+//go:embed migrate_uuid_v4_to_v7.sql
+var UUIDv7MigrationSQL string
+
+// SchemaSQL creates the PostgreSQL schema idempotently with RFC 9562 UUID v7 defaults and migrations.
 const SchemaSQL = `
+CREATE OR REPLACE FUNCTION cnc_uuidv7(ts TIMESTAMPTZ DEFAULT clock_timestamp())
+RETURNS UUID
+LANGUAGE sql
+VOLATILE
+AS $$
+    WITH ms AS (
+        SELECT
+            LEAST(
+                GREATEST(floor(extract(epoch FROM COALESCE(ts, clock_timestamp())) * 1000)::bigint, 0),
+                281474976710655::bigint
+            ) AS val,
+            uuid_send(gen_random_uuid()) AS rnd
+    ),
+    patched AS (
+        SELECT overlay(
+            rnd
+            placing substring(int8send(val) FROM 3 FOR 6)
+            from 1 for 6
+        ) AS b
+        FROM ms
+    )
+    SELECT encode(
+        set_byte(
+            set_byte(b, 6, (get_byte(b, 6) & 15) | 112),
+            8, (get_byte(b, 8) & 63) | 128
+        ),
+        'hex'
+    )::uuid
+    FROM patched;
+$$;
+
+CREATE OR REPLACE FUNCTION cnc_uuidv4_to_v7(tbl TEXT, old_id UUID, ts TIMESTAMPTZ)
+RETURNS UUID
+LANGUAGE sql
+STABLE
+STRICT
+AS $$
+    WITH raw AS (
+        SELECT overlay(
+            substring(sha256(convert_to(tbl || ':' || old_id::text, 'UTF8')) FROM 1 FOR 16)
+            placing substring(int8send(LEAST(
+                GREATEST(floor(extract(epoch FROM ts) * 1000)::bigint, 0),
+                281474976710655::bigint
+            )) FROM 3 FOR 6)
+            from 1 for 6
+        ) AS b
+    )
+    SELECT encode(
+        set_byte(
+            set_byte(b, 6, (get_byte(b, 6) & 15) | 112),
+            8, (get_byte(b, 8) & 63) | 128
+        ),
+        'hex'
+    )::uuid
+    FROM raw;
+$$;
+
 CREATE TABLE IF NOT EXISTS users (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    id UUID PRIMARY KEY DEFAULT cnc_uuidv7(),
     username TEXT NOT NULL,
     email TEXT UNIQUE NOT NULL,
     password TEXT,
@@ -58,7 +119,7 @@ CREATE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email));
 CREATE INDEX IF NOT EXISTS idx_users_sso ON users (auth_provider, auth_provider_id) WHERE auth_provider_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS posts (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    id UUID PRIMARY KEY DEFAULT cnc_uuidv7(),
     user_id UUID REFERENCES users(id) ON DELETE SET NULL,
     title TEXT NOT NULL,
     content TEXT NOT NULL,
@@ -83,7 +144,7 @@ CREATE INDEX IF NOT EXISTS idx_posts_slug_active ON posts (slug) WHERE deleted =
 CREATE INDEX IF NOT EXISTS idx_posts_user_id_active ON posts (user_id, created_at DESC, id DESC) WHERE deleted = FALSE;
 
 CREATE TABLE IF NOT EXISTS blogs (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    id UUID PRIMARY KEY DEFAULT cnc_uuidv7(),
     user_id UUID REFERENCES users(id) ON DELETE SET NULL,
     name TEXT NOT NULL,
     description TEXT,
@@ -112,7 +173,7 @@ CREATE TABLE IF NOT EXISTS cvs (
 CREATE INDEX IF NOT EXISTS idx_cvs_username_lower ON cvs (username_lower);
 
 CREATE TABLE IF NOT EXISTS interviews (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    id UUID PRIMARY KEY DEFAULT cnc_uuidv7(),
     user_id UUID REFERENCES users(id) ON DELETE SET NULL,
     author_username TEXT NOT NULL DEFAULT '',
     author_full_name TEXT NOT NULL DEFAULT '',
@@ -143,7 +204,7 @@ CREATE INDEX IF NOT EXISTS idx_interviews_slug_active ON interviews (slug) WHERE
 CREATE INDEX IF NOT EXISTS idx_interviews_company_lower ON interviews (LOWER(company)) WHERE deleted = FALSE;
 
 CREATE TABLE IF NOT EXISTS comments (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    id UUID PRIMARY KEY DEFAULT cnc_uuidv7(),
     post_id UUID NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
     post_slug TEXT NOT NULL,
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -167,7 +228,7 @@ CREATE INDEX IF NOT EXISTS idx_comments_post_id_active ON comments (post_id, cre
 CREATE INDEX IF NOT EXISTS idx_comments_parent_id_active ON comments (parent_id, created_at ASC, id ASC) WHERE deleted = FALSE;
 
 CREATE TABLE IF NOT EXISTS notifications (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    id UUID PRIMARY KEY DEFAULT cnc_uuidv7(),
     recipient_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     actor_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     actor_username TEXT NOT NULL,
@@ -187,7 +248,7 @@ CREATE INDEX IF NOT EXISTS idx_notifications_recipient_created ON notifications 
 CREATE INDEX IF NOT EXISTS idx_notifications_recipient_unread ON notifications (recipient_user_id) WHERE is_read = FALSE;
 
 CREATE TABLE IF NOT EXISTS chat_conversations (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    id UUID PRIMARY KEY DEFAULT cnc_uuidv7(),
     kind TEXT NOT NULL CHECK (kind IN ('direct', 'group')),
     title TEXT NOT NULL DEFAULT '',
     avatar_url TEXT NOT NULL DEFAULT '',
@@ -221,7 +282,7 @@ ALTER TABLE chat_members ADD COLUMN IF NOT EXISTS nickname TEXT NOT NULL DEFAULT
 CREATE INDEX IF NOT EXISTS idx_chat_members_user_id ON chat_members (user_id, conversation_id);
 
 CREATE TABLE IF NOT EXISTS chat_messages (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    id UUID PRIMARY KEY DEFAULT cnc_uuidv7(),
     conversation_id UUID NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
     sender_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     sender_username TEXT NOT NULL,
@@ -247,7 +308,7 @@ ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS sticker_id TEXT;
 CREATE INDEX IF NOT EXISTS idx_chat_messages_conversation_created ON chat_messages (conversation_id, created_at ASC, id ASC);
 
 CREATE TABLE IF NOT EXISTS chat_calls (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    id UUID PRIMARY KEY DEFAULT cnc_uuidv7(),
     conversation_id UUID NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
     room_name TEXT NOT NULL UNIQUE,
     call_type TEXT NOT NULL CHECK (call_type IN ('audio', 'video')),
@@ -286,7 +347,7 @@ CREATE INDEX IF NOT EXISTS idx_chat_call_participants_user_state
     ON chat_call_participants (user_id, state);
 
 CREATE TABLE IF NOT EXISTS chat_attachments (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    id UUID PRIMARY KEY DEFAULT cnc_uuidv7(),
     conversation_id UUID NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
     message_id UUID NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
     uploader_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -318,11 +379,30 @@ CREATE TABLE IF NOT EXISTS chat_message_reactions (
 CREATE INDEX IF NOT EXISTS idx_chat_message_reactions_message_id
     ON chat_message_reactions (message_id, created_at ASC);
 
+DELETE FROM interviews
+WHERE user_id IS NULL
+  AND id IN (
+      'a1b2c3d4-0001-4000-8000-000000000101'::uuid,
+      'a1b2c3d4-0002-4000-8000-000000000102'::uuid,
+      'a1b2c3d4-0003-4000-8000-000000000103'::uuid
+  );
+
+ALTER TABLE users ALTER COLUMN id SET DEFAULT cnc_uuidv7();
+ALTER TABLE posts ALTER COLUMN id SET DEFAULT cnc_uuidv7();
+ALTER TABLE blogs ALTER COLUMN id SET DEFAULT cnc_uuidv7();
+ALTER TABLE interviews ALTER COLUMN id SET DEFAULT cnc_uuidv7();
+ALTER TABLE comments ALTER COLUMN id SET DEFAULT cnc_uuidv7();
+ALTER TABLE notifications ALTER COLUMN id SET DEFAULT cnc_uuidv7();
+ALTER TABLE chat_conversations ALTER COLUMN id SET DEFAULT cnc_uuidv7();
+ALTER TABLE chat_messages ALTER COLUMN id SET DEFAULT cnc_uuidv7();
+ALTER TABLE chat_calls ALTER COLUMN id SET DEFAULT cnc_uuidv7();
+ALTER TABLE chat_attachments ALTER COLUMN id SET DEFAULT cnc_uuidv7();
+
 DO $$
 DECLARE
     v_hieulm_id UUID;
     v_minhnguyen_id UUID;
-    v_group_id UUID := 'c0c0a111-0001-4000-8000-000000000201'::uuid;
+    v_group_id UUID := cnc_uuidv7();
 BEGIN
     SELECT id INTO v_hieulm_id FROM users WHERE username = 'hieulm' LIMIT 1;
     SELECT id INTO v_minhnguyen_id FROM users WHERE username = 'minhnguyen' LIMIT 1;
@@ -353,13 +433,66 @@ BEGIN
     END IF;
 END $$;
 
-DELETE FROM interviews
-WHERE user_id IS NULL
-  AND id IN (
-      'a1b2c3d4-0001-4000-8000-000000000101'::uuid,
-      'a1b2c3d4-0002-4000-8000-000000000102'::uuid,
-      'a1b2c3d4-0003-4000-8000-000000000103'::uuid
-  );
+DO $$
+BEGIN
+    UPDATE users u
+    SET
+        avatar_image_url = NULLIF(BTRIM(cv.profile->>'avatarUrl'), ''),
+        updated_at = NOW()
+    FROM cvs cv
+    WHERE cv.user_id = u.id
+      AND NULLIF(BTRIM(cv.profile->>'avatarUrl'), '') IS NOT NULL
+      AND BTRIM(cv.profile->>'avatarUrl') !~* '^https?://([^/]+\.)?dicebear\.com/'
+      AND (
+          NULLIF(BTRIM(COALESCE(u.avatar_image_url, '')), '') IS NULL
+          OR BTRIM(u.avatar_image_url) ~* '^https?://([^/]+\.)?dicebear\.com/'
+      )
+      AND u.avatar_image_url IS DISTINCT FROM NULLIF(BTRIM(cv.profile->>'avatarUrl'), '');
+
+    UPDATE chat_messages m
+    SET
+        sender_avatar_url = COALESCE(NULLIF(BTRIM(u.avatar_image_url), ''), m.sender_avatar_url),
+        sender_full_name = COALESCE(NULLIF(BTRIM(u.full_name), ''), m.sender_full_name)
+    FROM users u
+    WHERE u.id = m.sender_id
+      AND (
+          (NULLIF(BTRIM(u.avatar_image_url), '') IS NOT NULL AND m.sender_avatar_url IS DISTINCT FROM BTRIM(u.avatar_image_url))
+          OR (NULLIF(BTRIM(u.full_name), '') IS NOT NULL AND m.sender_full_name IS DISTINCT FROM BTRIM(u.full_name))
+      );
+
+    UPDATE comments c
+    SET
+        author_avatar_url = COALESCE(NULLIF(BTRIM(u.avatar_image_url), ''), c.author_avatar_url),
+        author_full_name = COALESCE(NULLIF(BTRIM(u.full_name), ''), c.author_full_name)
+    FROM users u
+    WHERE u.id = c.user_id
+      AND (
+          (NULLIF(BTRIM(u.avatar_image_url), '') IS NOT NULL AND c.author_avatar_url IS DISTINCT FROM BTRIM(u.avatar_image_url))
+          OR (NULLIF(BTRIM(u.full_name), '') IS NOT NULL AND c.author_full_name IS DISTINCT FROM BTRIM(u.full_name))
+      );
+
+    UPDATE notifications n
+    SET
+        actor_avatar_url = COALESCE(NULLIF(BTRIM(u.avatar_image_url), ''), n.actor_avatar_url),
+        actor_full_name = COALESCE(NULLIF(BTRIM(u.full_name), ''), n.actor_full_name)
+    FROM users u
+    WHERE u.id = n.actor_user_id
+      AND (
+          (NULLIF(BTRIM(u.avatar_image_url), '') IS NOT NULL AND n.actor_avatar_url IS DISTINCT FROM BTRIM(u.avatar_image_url))
+          OR (NULLIF(BTRIM(u.full_name), '') IS NOT NULL AND n.actor_full_name IS DISTINCT FROM BTRIM(u.full_name))
+      );
+
+    UPDATE interviews i
+    SET
+        author_avatar_url = COALESCE(NULLIF(BTRIM(u.avatar_image_url), ''), i.author_avatar_url),
+        author_full_name = COALESCE(NULLIF(BTRIM(u.full_name), ''), i.author_full_name)
+    FROM users u
+    WHERE u.id = i.user_id
+      AND (
+          (NULLIF(BTRIM(u.avatar_image_url), '') IS NOT NULL AND i.author_avatar_url IS DISTINCT FROM BTRIM(u.avatar_image_url))
+          OR (NULLIF(BTRIM(u.full_name), '') IS NOT NULL AND i.author_full_name IS DISTINCT FROM BTRIM(u.full_name))
+      );
+END $$;
 `
 
 func hasExplicitConnectTimeout(databaseURL string) bool {
@@ -401,11 +534,14 @@ func BuildPoolConfig(databaseURL string) (*pgxpool.Config, error) {
 	}
 	poolCfg.ConnConfig.DialFunc = dialer.DialContext
 
-	// Match deadpool_postgres RecyclingMethod::Verified (ping idle connections before reuse).
-	poolCfg.BeforeAcquire = func(ctx context.Context, conn *pgx.Conn) bool {
-		pingCtx, cancel := context.WithTimeout(ctx, PoolRecycleTimeout)
-		defer cancel()
-		return conn.Ping(pingCtx) == nil
+	// Maintain warm connections and verify idle connections in the background rather than
+	// executing a synchronous round-trip Ping() on every pool Acquire.
+	poolCfg.MinConns = 2
+	poolCfg.MaxConnIdleTime = 5 * time.Minute
+	poolCfg.MaxConnLifetime = 30 * time.Minute
+	poolCfg.HealthCheckPeriod = 30 * time.Second
+	poolCfg.BeforeAcquire = func(_ context.Context, conn *pgx.Conn) bool {
+		return !conn.IsClosed()
 	}
 
 	return poolCfg, nil
@@ -454,9 +590,13 @@ func ConnectDB(ctx context.Context, cfg *config.AppConfig) (*pgxpool.Pool, error
 	return pool, nil
 }
 
-// EnsureSchema creates all PostgreSQL tables and indexes idempotently using a transaction advisory lock.
+// EnsureSchema creates all PostgreSQL tables, switches defaults to UUID v7, migrates any legacy UUIDs,
+// and guards concurrent startups under a transaction advisory lock.
 func EnsureSchema(ctx context.Context, conn *pgxpool.Conn) error {
-	lockedSQL := fmt.Sprintf("BEGIN;\nSELECT pg_advisory_xact_lock(%d);\n%s\nCOMMIT;", SchemaAdvisoryLockID, SchemaSQL)
+	lockedSQL := fmt.Sprintf(
+		"BEGIN;\nSELECT pg_advisory_xact_lock(%d);\n%s\n%s\nCOMMIT;",
+		SchemaAdvisoryLockID, SchemaSQL, UUIDv7MigrationSQL,
+	)
 	if _, err := conn.Exec(ctx, lockedSQL); err != nil {
 		_, _ = conn.Exec(ctx, "ROLLBACK;")
 		return fmt.Errorf("failed to initialize PostgreSQL schema: %w", err)

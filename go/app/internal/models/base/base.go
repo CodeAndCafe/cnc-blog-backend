@@ -1,5 +1,5 @@
 // Package base provides shared model utilities ported from rust/app/src/units/util/models/mod.rs:
-// JS ISO timestamp formatting, V8-compatible f64 JSON conversion, UUID v4 generation & parsing,
+// JS ISO timestamp formatting, V8-compatible f64 JSON conversion, UUID v7 generation & parsing,
 // and a minimal DBTX interface matching *pgxpool.Pool, *pgxpool.Conn, *pgx.Conn, and pgx.Tx.
 package base
 
@@ -81,9 +81,19 @@ func JSF64ToJSON(v float64) any {
 	return v
 }
 
-// GenerateUUID generates a cryptographically random UUID v4 identifier.
+// GenerateUUID generates a time-ordered RFC 9562 UUID v7 identifier.
 func GenerateUUID() uuid.UUID {
-	return uuid.New()
+	return uuid.Must(uuid.NewV7())
+}
+
+// UUIDRandomSuffix returns the trailing n hex characters of id (excluding hyphens), which live
+// in the random rand_b bits of UUID v7 rather than the leading Unix millisecond timestamp bits.
+func UUIDRandomSuffix(id uuid.UUID, n int) string {
+	simple := strings.ReplaceAll(id.String(), "-", "")
+	if n <= 0 || n >= len(simple) {
+		return simple
+	}
+	return simple[len(simple)-n:]
 }
 
 // ParseUUIDID parses a UUID string (canonical hyphenated, simple 32-hex, braced, or urn)
