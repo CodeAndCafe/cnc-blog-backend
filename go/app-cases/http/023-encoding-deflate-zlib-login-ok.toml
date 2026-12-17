@@ -1,0 +1,19 @@
+[request]
+method = "POST"
+path = "/api/Users/Login"
+body_base64 = "eJyrViotTi3KS8xNVbJSSszJTE5V0lEqSCwuLs8vSlGyUgqAMg2NjBWVagF4tA+E"
+
+[request.headers]
+content-encoding = "deflate"
+content-type = "application/json"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "accept-encoding, Origin"

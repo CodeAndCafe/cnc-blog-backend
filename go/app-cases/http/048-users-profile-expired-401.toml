@@ -1,0 +1,17 @@
+[request]
+method = "GET"
+path = "/api/Users/Profile"
+
+[request.headers]
+authorization = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyIjp7InVzZXJuYW1lIjoiYWxpY2UiLCJlbWFpbCI6ImFsaWNlQGV4YW1wbGUuY29tIiwiaWQiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMDEifSwiaWF0IjoxMDAwMDAwLCJleHAiOjEwMDAwMDF9.O4RtVA4K1fw7uxJwFStSXBHfH5-qRMP-OvK-83Dt_VE"
+
+[response]
+status = 401
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "accept-encoding, Origin"

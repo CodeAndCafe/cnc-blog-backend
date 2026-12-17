@@ -1,0 +1,438 @@
+// Package user provides the PostgreSQL users table model and parameterized query helpers
+// ported from rust/app/src/units/util/models/user.rs.
+package user
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
+)
+
+const userSelectColumns = "id, username, email, password, full_name, date_of_birth, " +
+	"avatar_image_url, auth_provider, auth_provider_id, is_sso_user, last_seen_at, created_at, updated_at, version"
+
+const maxImageURLChars = 2048
+
+func truncateRunes(s string, maxChars int) string {
+	count := 0
+	for i := range s {
+		if count == maxChars {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
+// SanitizeImageURL allows ONLY https://, http://, or single leading '/' relative paths
+// (rejecting //, /\, mailto:, tel:, javascript:, data:, control characters, and missing hosts).
+func SanitizeImageURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	for _, r := range trimmed {
+		if unicode.IsControl(r) {
+			return ""
+		}
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://") {
+		parsed, err := url.Parse(trimmed)
+		if err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Hostname() != "" {
+			return truncateRunes(trimmed, maxImageURLChars)
+		}
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "//") && !strings.HasPrefix(trimmed, `/\`) {
+		return truncateRunes(trimmed, maxImageURLChars)
+	}
+	return ""
+}
+
+// EscapeLikePattern escapes SQL LIKE/ILIKE wildcard characters (\, %, _).
+func EscapeLikePattern(raw string) string {
+	var out strings.Builder
+	out.Grow(len(raw))
+	for _, ch := range raw {
+		if ch == '\\' || ch == '%' || ch == '_' {
+			out.WriteByte('\\')
+		}
+		out.WriteRune(ch)
+	}
+	return out.String()
+}
+
+// UserDoc is a persistent users record backed by native PostgreSQL UUID.
+type UserDoc struct {
+	ID             uuid.UUID  `json:"id"`
+	Username       string     `json:"username"`
+	Email          string     `json:"email"`
+	Password       *string    `json:"password,omitempty"`
+	FullName       string     `json:"fullName"`
+	DateOfBirth    *string    `json:"dateOfBirth,omitempty"`
+	AvatarImageURL *string    `json:"avatarImageUrl,omitempty"`
+	AuthProvider   *string    `json:"authProvider"`
+	AuthProviderID *string    `json:"authProviderId,omitempty"`
+	IsSSOUser      bool       `json:"isSSOUser"`
+	LastSeenAt     *time.Time `json:"lastSeenAt,omitempty"`
+	CreatedAt      time.Time  `json:"createdAt"`
+	UpdatedAt      time.Time  `json:"updatedAt"`
+	Version        int32      `json:"__v"`
+}
+
+func scanUserRow(row pgx.Row) (*UserDoc, error) {
+	var u UserDoc
+	err := row.Scan(
+		&u.ID,
+		&u.Username,
+		&u.Email,
+		&u.Password,
+		&u.FullName,
+		&u.DateOfBirth,
+		&u.AvatarImageURL,
+		&u.AuthProvider,
+		&u.AuthProviderID,
+		&u.IsSSOUser,
+		&u.LastSeenAt,
+		&u.CreatedAt,
+		&u.UpdatedAt,
+		&u.Version,
+	)
+	if err != nil {
+		return nil, err
+	}
+	u.CreatedAt = u.CreatedAt.UTC()
+	u.UpdatedAt = u.UpdatedAt.UTC()
+	if u.LastSeenAt != nil {
+		utc := u.LastSeenAt.UTC()
+		u.LastSeenAt = &utc
+	}
+	return &u, nil
+}
+
+func queryOptUser(ctx context.Context, q base.DBTX, sql string, args ...any) (*UserDoc, *apperr.AppError) {
+	u, err := scanUserRow(q.QueryRow(ctx, sql, args...))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	return u, nil
+}
+
+func queryUsers(ctx context.Context, q base.DBTX, sql string, args ...any) ([]UserDoc, *apperr.AppError) {
+	rows, err := q.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	defer rows.Close()
+
+	out := []UserDoc{}
+	for rows.Next() {
+		u, err := scanUserRow(rows)
+		if err != nil {
+			return nil, apperr.Internal(err.Error())
+		}
+		out = append(out, *u)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	return out, nil
+}
+
+// FindByIDClient finds a user by UUID id using an existing pool, connection, or transaction.
+func FindByIDClient(ctx context.Context, q base.DBTX, id uuid.UUID) (*UserDoc, *apperr.AppError) {
+	return queryOptUser(ctx, q, "SELECT "+userSelectColumns+" FROM users WHERE id = $1 LIMIT 1", id)
+}
+
+// FindByID finds a user by UUID id.
+func FindByID(ctx context.Context, q base.DBTX, id uuid.UUID) (*UserDoc, *apperr.AppError) {
+	return FindByIDClient(ctx, q, id)
+}
+
+// FindByIDs batch-loads users by UUID list (WHERE id = ANY($1)).
+func FindByIDs(ctx context.Context, q base.DBTX, ids []uuid.UUID) ([]UserDoc, *apperr.AppError) {
+	if len(ids) == 0 {
+		return []UserDoc{}, nil
+	}
+	return queryUsers(ctx, q, "SELECT "+userSelectColumns+" FROM users WHERE id = ANY($1)", ids)
+}
+
+// SearchDirectory searches the user directory for chat (excluding excludeUserID),
+// matching username or full_name, with limit clamped to [1, 100].
+func SearchDirectory(ctx context.Context, q base.DBTX, excludeUserID uuid.UUID, query *string, limit int64) ([]UserDoc, *apperr.AppError) {
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	trimmed := ""
+	if query != nil {
+		trimmed = strings.TrimSpace(*query)
+	}
+	if trimmed != "" {
+		escaped := EscapeLikePattern(trimmed)
+		containsPattern := "%" + escaped + "%"
+		prefixPattern := escaped + "%"
+		sql := "SELECT " + userSelectColumns + " FROM users " +
+			"WHERE id <> $1 " +
+			`AND (username ILIKE $2 ESCAPE '\' OR full_name ILIKE $2 ESCAPE '\') ` +
+			"ORDER BY (LOWER(username) = LOWER($3)) DESC, " +
+			`(username ILIKE $4 ESCAPE '\') DESC, ` +
+			"LOWER(CASE WHEN full_name <> '' THEN full_name ELSE username END) ASC, " +
+			"username ASC " +
+			"LIMIT $5"
+		return queryUsers(ctx, q, sql, excludeUserID, containsPattern, trimmed, prefixPattern, limit)
+	}
+	sql := "SELECT " + userSelectColumns + " FROM users " +
+		"WHERE id <> $1 " +
+		"ORDER BY LOWER(CASE WHEN full_name <> '' THEN full_name ELSE username END) ASC, " +
+		"username ASC " +
+		"LIMIT $2"
+	return queryUsers(ctx, q, sql, excludeUserID, limit)
+}
+
+// FindByUsername finds a user by exact username match.
+func FindByUsername(ctx context.Context, q base.DBTX, username string) (*UserDoc, *apperr.AppError) {
+	return queryOptUser(ctx, q, "SELECT "+userSelectColumns+" FROM users WHERE username = $1 LIMIT 1", username)
+}
+
+// FindByUsernameCaseInsensitive finds a user by username, preferring an exact-case match first.
+func FindByUsernameCaseInsensitive(ctx context.Context, q base.DBTX, username string) (*UserDoc, *apperr.AppError) {
+	sql := "SELECT " + userSelectColumns + " FROM users " +
+		"WHERE LOWER(username) = LOWER($1) " +
+		"ORDER BY (username = $1) DESC LIMIT 1"
+	return queryOptUser(ctx, q, sql, username)
+}
+
+// FindByUsernamesCaseInsensitive finds all users whose LOWER(username) matches any entry in usernames.
+func FindByUsernamesCaseInsensitive(ctx context.Context, q base.DBTX, usernames []string) ([]UserDoc, *apperr.AppError) {
+	if len(usernames) == 0 {
+		return []UserDoc{}, nil
+	}
+	lowered := make([]string, 0, len(usernames))
+	for _, u := range usernames {
+		t := strings.ToLower(strings.TrimSpace(u))
+		if t != "" {
+			lowered = append(lowered, t)
+		}
+	}
+	if len(lowered) == 0 {
+		return []UserDoc{}, nil
+	}
+	sql := "SELECT " + userSelectColumns + " FROM users WHERE LOWER(username) = ANY($1)"
+	return queryUsers(ctx, q, sql, lowered)
+}
+
+// FindByEmail finds a user by exact email.
+func FindByEmail(ctx context.Context, q base.DBTX, email string) (*UserDoc, *apperr.AppError) {
+	return queryOptUser(ctx, q, "SELECT "+userSelectColumns+" FROM users WHERE email = $1 LIMIT 1", email)
+}
+
+// FindByEmailCaseInsensitive finds a user by email, preferring an exact-case match first.
+func FindByEmailCaseInsensitive(ctx context.Context, q base.DBTX, email string) (*UserDoc, *apperr.AppError) {
+	sql := "SELECT " + userSelectColumns + " FROM users " +
+		"WHERE LOWER(email) = LOWER($1) " +
+		"ORDER BY (email = $1) DESC LIMIT 1"
+	return queryOptUser(ctx, q, sql, email)
+}
+
+// Insert inserts a new user record into PostgreSQL users.
+func (u *UserDoc) Insert(ctx context.Context, q base.DBTX) *apperr.AppError {
+	_, err := q.Exec(
+		ctx,
+		"INSERT INTO users ( "+
+			"id, username, email, password, full_name, date_of_birth, "+
+			"avatar_image_url, auth_provider, auth_provider_id, is_sso_user, "+
+			"created_at, updated_at, version "+
+			") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+		u.ID,
+		u.Username,
+		u.Email,
+		u.Password,
+		u.FullName,
+		u.DateOfBirth,
+		u.AvatarImageURL,
+		u.AuthProvider,
+		u.AuthProviderID,
+		u.IsSSOUser,
+		u.CreatedAt,
+		u.UpdatedAt,
+		u.Version,
+	)
+	if err != nil {
+		return apperr.Internal(err.Error())
+	}
+	return nil
+}
+
+// SSOProviderLink pairs auth_provider and auth_provider_id when updating an SSO login.
+type SSOProviderLink struct {
+	Provider   string
+	ProviderID string
+}
+
+// UpdateSSOLogin updates full_name (and optionally SSO provider link) during OIDC login.
+func UpdateSSOLogin(ctx context.Context, q base.DBTX, id uuid.UUID, fullName string, setProvider *SSOProviderLink) *apperr.AppError {
+	var err error
+	if setProvider != nil {
+		_, err = q.Exec(
+			ctx,
+			"UPDATE users SET full_name = $1, auth_provider = $2, auth_provider_id = $3, updated_at = NOW() WHERE id = $4",
+			fullName, setProvider.Provider, setProvider.ProviderID, id,
+		)
+	} else {
+		_, err = q.Exec(
+			ctx,
+			"UPDATE users SET full_name = $1, updated_at = NOW() WHERE id = $2",
+			fullName, id,
+		)
+	}
+	if err != nil {
+		return apperr.Internal(err.Error())
+	}
+	return nil
+}
+
+// UpdateProfileSyncClient syncs optional full_name and/or avatar_image_url updates back to users.
+func UpdateProfileSyncClient(ctx context.Context, q base.DBTX, id uuid.UUID, fullName, avatarURL *string) *apperr.AppError {
+	var err error
+	switch {
+	case fullName != nil && avatarURL != nil:
+		_, err = q.Exec(ctx, "UPDATE users SET full_name = $1, avatar_image_url = $2, updated_at = NOW() WHERE id = $3", *fullName, *avatarURL, id)
+	case fullName != nil:
+		_, err = q.Exec(ctx, "UPDATE users SET full_name = $1, updated_at = NOW() WHERE id = $2", *fullName, id)
+	case avatarURL != nil:
+		_, err = q.Exec(ctx, "UPDATE users SET avatar_image_url = $1, updated_at = NOW() WHERE id = $2", *avatarURL, id)
+	default:
+		_, err = q.Exec(ctx, "UPDATE users SET updated_at = NOW() WHERE id = $1", id)
+	}
+	if err != nil {
+		return apperr.Internal(err.Error())
+	}
+	return nil
+}
+
+// UpdateProfileSync is an alias of UpdateProfileSyncClient.
+func UpdateProfileSync(ctx context.Context, q base.DBTX, id uuid.UUID, fullName, avatarURL *string) *apperr.AppError {
+	return UpdateProfileSyncClient(ctx, q, id, fullName, avatarURL)
+}
+
+// TouchLastSeenAtClient sets users.last_seen_at = NOW() for a single user and returns the persisted timestamp.
+func TouchLastSeenAtClient(ctx context.Context, q base.DBTX, userID uuid.UUID) (*time.Time, *apperr.AppError) {
+	var ts *time.Time
+	err := q.QueryRow(
+		ctx,
+		"UPDATE users SET last_seen_at = NOW() WHERE id = $1 RETURNING last_seen_at",
+		userID,
+	).Scan(&ts)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	if ts != nil {
+		utc := ts.UTC()
+		return &utc, nil
+	}
+	return nil, nil
+}
+
+// TouchLastSeenAt is an alias of TouchLastSeenAtClient.
+func TouchLastSeenAt(ctx context.Context, q base.DBTX, userID uuid.UUID) (*time.Time, *apperr.AppError) {
+	return TouchLastSeenAtClient(ctx, q, userID)
+}
+
+// TouchLastSeenAtBatchClient batch-updates users.last_seen_at = NOW() for multiple users.
+func TouchLastSeenAtBatchClient(ctx context.Context, q base.DBTX, userIDs []uuid.UUID) (map[uuid.UUID]time.Time, *apperr.AppError) {
+	if len(userIDs) == 0 {
+		return map[uuid.UUID]time.Time{}, nil
+	}
+	rows, err := q.Query(
+		ctx,
+		"UPDATE users SET last_seen_at = NOW() WHERE id = ANY($1) RETURNING id, last_seen_at",
+		userIDs,
+	)
+	if err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	defer rows.Close()
+
+	updated := make(map[uuid.UUID]time.Time)
+	for rows.Next() {
+		var id uuid.UUID
+		var ts *time.Time
+		if err := rows.Scan(&id, &ts); err != nil {
+			return nil, apperr.Internal(err.Error())
+		}
+		if ts != nil {
+			updated[id] = ts.UTC()
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	return updated, nil
+}
+
+// FindLastSeenAt fetches users.last_seen_at for a single user.
+func FindLastSeenAt(ctx context.Context, q base.DBTX, userID uuid.UUID) (*time.Time, *apperr.AppError) {
+	var ts *time.Time
+	err := q.QueryRow(ctx, "SELECT last_seen_at FROM users WHERE id = $1 LIMIT 1", userID).Scan(&ts)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	if ts != nil {
+		utc := ts.UTC()
+		return &utc, nil
+	}
+	return nil, nil
+}
+
+// ListLastSeenAtClient batch-fetches users.last_seen_at for a slice of user UUIDs.
+func ListLastSeenAtClient(ctx context.Context, q base.DBTX, userIDs []uuid.UUID) (map[uuid.UUID]*time.Time, *apperr.AppError) {
+	if len(userIDs) == 0 {
+		return map[uuid.UUID]*time.Time{}, nil
+	}
+	rows, err := q.Query(ctx, "SELECT id, last_seen_at FROM users WHERE id = ANY($1)", userIDs)
+	if err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	defer rows.Close()
+
+	out := make(map[uuid.UUID]*time.Time)
+	for rows.Next() {
+		var id uuid.UUID
+		var ts *time.Time
+		if err := rows.Scan(&id, &ts); err != nil {
+			return nil, apperr.Internal(err.Error())
+		}
+		if ts != nil {
+			utc := ts.UTC()
+			out[id] = &utc
+		} else {
+			out[id] = nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	return out, nil
+}

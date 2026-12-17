@@ -1,42 +1,24 @@
 # syntax=docker/dockerfile:1
 
 # =============================================================================
-# CNC Blog Backend — Pure Rust Production Dockerfile (Non-Root, Env-Only Config)
+# CNC Blog Backend — Pure Go Production Dockerfile (Non-Root, Env-Only Config)
 # Built via GitHub Actions CI/CD -> GHCR -> Pulled by Coolify (Sop4Banh pattern)
 # =============================================================================
 
-# ---------- Stage 1: Rust Release Builder ----------
-FROM rust:1.100.1-bookworm AS builder
+# ---------- Stage 1: Go Static Binary Builder ----------
+FROM golang:1.26-bookworm AS builder
 
-WORKDIR /build
+WORKDIR /src/go/app
 
-ARG CARGO_BUILD_JOBS=2
-ARG CARGO_RELEASE_LTO=false
-ARG CARGO_RELEASE_CGU=16
-ENV CARGO_PROFILE_RELEASE_LTO="${CARGO_RELEASE_LTO}" \
-    CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_RELEASE_CGU}" \
-    CARGO_PROFILE_RELEASE_DEBUG=0 \
-    CARGO_NET_GIT_FETCH_WITH_CLI=true \
-    RUSTFLAGS="-C link-arg=-Wl,--no-keep-memory"
+# Layer A: Cache Go module downloads independently of source edits
+COPY go/app/go.mod go/app/go.sum ./
+RUN go mod download
 
-# Layer A: Pre-compile third-party crates into a cacheable BuildKit layer
-COPY rust/util-rs/Cargo.toml rust/util-rs/Cargo.lock ./rust/util-rs/
-COPY rust/app/Cargo.toml rust/app/Cargo.lock ./rust/app/
+# Layer B: Compile Pure Go static server binary (CGO_ENABLED=0)
+COPY go/app/cmd ./cmd
+COPY go/app/internal ./internal
 
-RUN set -eu \
-    && mkdir -p rust/util-rs/src rust/app/src \
-    && printf '%s\n' '#![allow(unused)]' > rust/util-rs/src/lib.rs \
-    && printf '%s\n' 'fn main() {}' > rust/app/src/main.rs \
-    && cargo build --release --locked --manifest-path rust/app/Cargo.toml --bin server --jobs "${CARGO_BUILD_JOBS}" \
-    && cargo clean --release --manifest-path rust/app/Cargo.toml -p util-rs -p server \
-    && rm -rf rust/util-rs/src rust/app/src rust/app/target/release/server*
-
-# Layer B: Compile actual Pure Rust sources
-COPY rust/util-rs/src ./rust/util-rs/src
-COPY rust/app/src ./rust/app/src
-
-RUN cargo build --release --locked --manifest-path rust/app/Cargo.toml --bin server --jobs "${CARGO_BUILD_JOBS}" \
-    && strip /build/rust/app/target/release/server
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /build/server ./cmd/server
 
 # ---------- Stage 2: Minimal Non-Root Production Runtime ----------
 FROM debian:bookworm-slim AS runtime
@@ -44,7 +26,7 @@ FROM debian:bookworm-slim AS runtime
 ARG CNC_RELEASE_TAG=local
 
 LABEL org.opencontainers.image.title="cnc-blog-backend" \
-      org.opencontainers.image.description="CNC Blog Pure Rust Backend API (Axum + PostgreSQL)" \
+      org.opencontainers.image.description="CNC Blog Pure Go Backend API (net/http + PostgreSQL)" \
       org.opencontainers.image.source="https://github.com/CodeAndCafe/cnc-blog-backend" \
       org.opencontainers.image.version="${CNC_RELEASE_TAG}"
 
@@ -57,7 +39,7 @@ RUN apt-get update \
     && chown -R cncblog:cncblog /app \
     && chmod 0755 /app /app/data /app/data/images /app/src /app/src/images
 
-COPY --from=builder --chown=root:root --chmod=0555 /build/rust/app/target/release/server /usr/local/bin/server
+COPY --from=builder --chown=root:root --chmod=0555 /build/server /usr/local/bin/server
 
 # Only non-secret runtime mechanics; all app/DB/CORS/URL/secret config MUST come from container env vars.
 ENV TZ=UTC \

@@ -1,0 +1,16 @@
+[request]
+method = "POST"
+path = "/health"
+
+[response]
+status = 404
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+allow = "GET,HEAD"
+content-security-policy = "default-src 'none'"
+content-type = "text/html; charset=utf-8"
+vary = "Origin"
+x-content-type-options = "nosniff"

@@ -1,0 +1,17 @@
+[request]
+method = "OPTIONS"
+path = "/api/unknown"
+
+[request.headers]
+origin = "http://evil.example"
+
+[response]
+status = 204
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-methods = "GET,HEAD,PUT,PATCH,POST,DELETE"
+access-control-allow-origin = "http://localhost:3000"
+access-control-max-age = "86400"
+vary = "Origin"

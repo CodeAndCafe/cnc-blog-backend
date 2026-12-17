@@ -1,0 +1,19 @@
+[request]
+method = "POST"
+path = "/api/chat/conversations/55555555-5555-4555-8555-555555555501/attachments"
+body_base64 = "LS0tLS0tY25jR29QYXJpdHlCb3VuZGFyeTAwMQ0KQ29udGVudC1EaXNwb3NpdGlvbjogZm9ybS1kYXRhOyBuYW1lPSJjb250ZW50Ig0KDQpTZWUgYXR0YWNoZWQNCi0tLS0tLWNuY0dvUGFyaXR5Qm91bmRhcnkwMDENCkNvbnRlbnQtRGlzcG9zaXRpb246IGZvcm0tZGF0YTsgbmFtZT0iZmlsZSI7IGZpbGVuYW1lPSJub3RlLnR4dCINCkNvbnRlbnQtVHlwZTogdGV4dC9wbGFpbg0KDQpoZWxsbyBhdHRhY2htZW50DQotLS0tLS1jbmNHb1Bhcml0eUJvdW5kYXJ5MDAxLS0NCg=="
+
+[request.headers]
+authorization = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyIjp7InVzZXJuYW1lIjoiYWxpY2UiLCJlbWFpbCI6ImFsaWNlQGV4YW1wbGUuY29tIiwiaWQiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMDEifSwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDB9.ZhQmKZiWkm-vQ_Psk1pgHZyJj1P4wbfYAh949YY1Ci4"
+content-type = "multipart/form-data; boundary=----cncGoParityBoundary001"
+
+[response]
+status = 201
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"

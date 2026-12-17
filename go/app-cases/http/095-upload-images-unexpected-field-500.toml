@@ -1,0 +1,18 @@
+[request]
+method = "POST"
+path = "/api/upload/images"
+body_base64 = "LS0tLS0tY25jR29QYXJpdHlCb3VuZGFyeTAwMQ0KQ29udGVudC1EaXNwb3NpdGlvbjogZm9ybS1kYXRhOyBuYW1lPSJ3cm9uZyI7IGZpbGVuYW1lPSJzYW1wbGUudHh0Ig0KQ29udGVudC1UeXBlOiB0ZXh0L3BsYWluDQoNCmhlbGxvLXVwbG9hZA0KLS0tLS0tY25jR29QYXJpdHlCb3VuZGFyeTAwMS0tDQo="
+
+[request.headers]
+content-type = "multipart/form-data; boundary=----cncGoParityBoundary001"
+
+[response]
+status = 500
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"

@@ -1,0 +1,19 @@
+[request]
+method = "POST"
+path = "/api/posts/seeded-rust-post/comments"
+body = "{\"content\":\"Replying back to @bob\",\"replyToCommentId\":\"44444444-4444-4444-8444-444444444403\"}"
+
+[request.headers]
+authorization = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyIjp7InVzZXJuYW1lIjoiYWxpY2UiLCJlbWFpbCI6ImFsaWNlQGV4YW1wbGUuY29tIiwiaWQiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMDEifSwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDB9.ZhQmKZiWkm-vQ_Psk1pgHZyJj1P4wbfYAh949YY1Ci4"
+content-type = "application/json"
+
+[response]
+status = 201
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "accept-encoding, Origin"

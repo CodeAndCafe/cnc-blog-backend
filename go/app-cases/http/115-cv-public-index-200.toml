@@ -1,0 +1,15 @@
+[request]
+method = "GET"
+path = "/api/cv"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+cache-control = "public, max-age=60"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "accept-encoding, Origin"

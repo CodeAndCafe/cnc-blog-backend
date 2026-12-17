@@ -1,0 +1,19 @@
+[request]
+method = "PUT"
+path = "/api/me/cv"
+body = "{\"isPublished\":true,\"fullName\":\"Outsider Updated\",\"headline\":\"Systems Engineer\",\"tagline\":\"Go & Rust\",\"bio\":\"Short bio\",\"theme\":{\"layout\":\"bento\",\"accentColor\":\"#026aa2\",\"coverStyle\":\"grid\",\"showPosts\":true},\"socialLinks\":[{\"id\":\"gh\",\"platform\":\"github\",\"label\":\"GitHub\",\"url\":\"https://github.com/example\"}],\"blocks\":[{\"id\":\"b1\",\"type\":\"rich_canvas\",\"title\":\"About\",\"visible\":true,\"span\":\"full\",\"styleVariant\":\"card\",\"data\":{\"html\":\"<p>Hello & welcome</p>\"}}],\"syncAccountProfile\":false}"
+
+[request.headers]
+authorization = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyIjp7InVzZXJuYW1lIjoib3V0c2lkZXIiLCJlbWFpbCI6Im91dHNpZGVyQGV4YW1wbGUuY29tIiwiaWQiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMDMifSwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDB9.FeHIFDMUZFkFNsntd45V-0Cev9NMTVKdhZDI4UN67Rk"
+content-type = "application/json"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "accept-encoding, Origin"

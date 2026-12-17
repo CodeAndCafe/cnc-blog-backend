@@ -1,0 +1,18 @@
+[request]
+method = "GET"
+path = "/api/cv/bob"
+
+[request.headers]
+authorization = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyIjp7InVzZXJuYW1lIjoiYm9iIiwiZW1haWwiOiJib2JAZXhhbXBsZS5jb20iLCJpZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTEwMiJ9LCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6NDEwMjQ0NDgwMH0.Lo65pujkNzdETaTqEIayfktOsx58hhX0f6qazyPSY3I"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+cache-control = "private, no-store"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "accept-encoding, Origin"

@@ -1,0 +1,19 @@
+[request]
+method = "PUT"
+path = "/api/posts/22222222-2222-4222-8222-222222222201"
+body = "{\"title\":\"Hack\"}"
+
+[request.headers]
+authorization = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyIjp7InVzZXJuYW1lIjoib3V0c2lkZXIiLCJlbWFpbCI6Im91dHNpZGVyQGV4YW1wbGUuY29tIiwiaWQiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMDMifSwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDB9.FeHIFDMUZFkFNsntd45V-0Cev9NMTVKdhZDI4UN67Rk"
+content-type = "application/json"
+
+[response]
+status = 403
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "accept-encoding, Origin"

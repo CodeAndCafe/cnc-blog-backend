@@ -1,0 +1,20 @@
+[request]
+method = "GET"
+path = "/api/chat/attachments/77777777-7777-4777-8777-777777777702/download?inline=1&token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyIjp7InVzZXJuYW1lIjoiYWxpY2UiLCJlbWFpbCI6ImFsaWNlQGV4YW1wbGUuY29tIiwiaWQiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMDEifSwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDB9.ZhQmKZiWkm-vQ_Psk1pgHZyJj1P4wbfYAh949YY1Ci4"
+
+[response]
+status = 200
+binary = true
+optional_headers = []
+
+[response.headers]
+accept-ranges = "bytes"
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+access-control-expose-headers = "Content-Disposition, Content-Length, Content-Range, Accept-Ranges"
+cache-control = "private, max-age=3600"
+content-disposition = "inline; filename=\"pixel.png\"; filename*=UTF-8''pixel.png"
+content-security-policy = "sandbox"
+content-type = "image/png"
+vary = "Origin"
+x-content-type-options = "nosniff"

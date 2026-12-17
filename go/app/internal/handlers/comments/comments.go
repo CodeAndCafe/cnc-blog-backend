@@ -1,0 +1,736 @@
+// Package comments implements real-time post comments, 2-level threaded replies, likes,
+// notification fan-out, and SSE live comment stream ported from
+// rust/app/src/units/util/handlers/comments.rs.
+package comments
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/comment"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/cv"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/notification"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/post"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
+)
+
+const sseKeepAliveInterval = 15 * time.Second
+
+// RegisterJSONRoutes registers JSON CRUD & like routes (mounted under JSON body limit + compression).
+func RegisterJSONRoutes(mux *http.ServeMux, st *state.AppState) {
+	mux.HandleFunc("GET /api/posts/{slug}/comments", func(w http.ResponseWriter, r *http.Request) {
+		listPostComments(w, r, st)
+	})
+	mux.HandleFunc("POST /api/posts/{slug}/comments", func(w http.ResponseWriter, r *http.Request) {
+		createPostComment(w, r, st)
+	})
+	mux.HandleFunc("PUT /api/comments/{id}", func(w http.ResponseWriter, r *http.Request) {
+		updateComment(w, r, st)
+	})
+	mux.HandleFunc("DELETE /api/comments/{id}", func(w http.ResponseWriter, r *http.Request) {
+		deleteComment(w, r, st)
+	})
+	mux.HandleFunc("POST /api/comments/{id}/like", func(w http.ResponseWriter, r *http.Request) {
+		toggleCommentLike(w, r, st)
+	})
+}
+
+// RegisterSSERoutes registers the long-lived SSE stream route (mounted WITHOUT JSON body limit/compression).
+func RegisterSSERoutes(mux *http.ServeMux, st *state.AppState) {
+	mux.HandleFunc("GET /api/posts/{slug}/comments/stream", func(w http.ResponseWriter, r *http.Request) {
+		streamPostComments(w, r, st)
+	})
+}
+
+type createCommentRequest struct {
+	Content          string  `json:"content"`
+	ParentID         *string `json:"parentId"`
+	ReplyToCommentID *string `json:"replyToCommentId"`
+}
+
+type updateCommentRequest struct {
+	Content string `json:"content"`
+}
+
+type commentListResponse struct {
+	PostID     uuid.UUID                 `json:"postId"`
+	PostSlug   string                    `json:"postSlug"`
+	TotalCount int                       `json:"totalCount"`
+	Comments   []comment.CommentViewJSON `json:"comments"`
+}
+
+type commentMutationResponse struct {
+	Message string                  `json:"message"`
+	Comment comment.CommentViewJSON `json:"comment"`
+}
+
+type commentDeleteResponse struct {
+	Message    string      `json:"message"`
+	DeletedIDs []uuid.UUID `json:"deletedIds"`
+}
+
+type commentLikeResponse struct {
+	CommentID uuid.UUID `json:"commentId"`
+	LikeCount int       `json:"likeCount"`
+	HasLiked  bool      `json:"hasLiked"`
+}
+
+type commentConnectedEvent struct {
+	PostID   uuid.UUID `json:"postId"`
+	PostSlug string    `json:"postSlug"`
+}
+
+func parseOptionalCommentUUID(raw *string) (*uuid.UUID, *apperr.AppError) {
+	if raw == nil {
+		return nil, nil
+	}
+	trimmed := strings.TrimSpace(*raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	id, appErr := base.ParseUUIDID(trimmed, "Comment")
+	if appErr != nil {
+		return nil, appErr
+	}
+	return &id, nil
+}
+
+func optionalViewerID(r *http.Request, secret string) *uuid.UUID {
+	tok, ok := middleware.ExtractBearerToken(r.Header.Get("Authorization"))
+	if !ok {
+		return nil
+	}
+	u, err := middleware.VerifyJWT(tok, secret)
+	if err != nil {
+		return nil
+	}
+	id := u.ID
+	return &id
+}
+
+func resolveAuthorProfile(ctx context.Context, st *state.AppState, userID uuid.UUID) (string, string, string, *apperr.AppError) {
+	u, appErr := user.FindByID(ctx, st.DB, userID)
+	if appErr != nil {
+		return "", "", "", appErr
+	}
+	if u == nil {
+		return "", "", "", apperr.StatusMessage(http.StatusUnauthorized, "User account not found")
+	}
+	fullName := u.FullName
+	if strings.TrimSpace(fullName) == "" {
+		fullName = u.Username
+	}
+	avatar := ""
+	if u.AvatarImageURL != nil {
+		avatar = *u.AvatarImageURL
+	}
+	return u.Username, fullName, cv.SanitizeURL(avatar), nil
+}
+
+func listPostComments(w http.ResponseWriter, r *http.Request, st *state.AppState) {
+	ctx := r.Context()
+	p, appErr := post.FindMetaActiveByIDOrSlug(ctx, st.DB, r.PathValue("slug"))
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	if p == nil {
+		apperr.StatusMessage(http.StatusNotFound, "Post not found").WriteResponse(w)
+		return
+	}
+	viewerID := optionalViewerID(r, st.Config.AccessTokenSecret)
+	docs, appErr := comment.ListActiveByPost(ctx, st.DB, p.ID)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	tree := comment.BuildCommentTree(docs, viewerID)
+	totalCount := 0
+	for i := range tree {
+		totalCount += 1 + len(tree[i].Replies)
+	}
+	apperr.WriteExpressJSON(w, http.StatusOK, commentListResponse{
+		PostID:     p.ID,
+		PostSlug:   p.Slug,
+		TotalCount: totalCount,
+		Comments:   tree,
+	})
+}
+
+func writePing(w http.ResponseWriter) error {
+	if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+		return err
+	}
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+	return nil
+}
+
+func serveCommentSSE(w http.ResponseWriter, ctx context.Context, hub *realtime.RealtimeHub, postID uuid.UUID, postSlug string, keepAlive time.Duration) {
+	sub := hub.SubscribeComments()
+	defer sub.Close()
+
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache, no-transform")
+	h.Set("X-Accel-Buffering", "no")
+	h.Del("ETag")
+	w.WriteHeader(http.StatusOK)
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+
+	if hub.IsShuttingDown() {
+		return
+	}
+	connBytes, err := apperr.MarshalJSONNoEscape(commentConnectedEvent{PostID: postID, PostSlug: postSlug})
+	if err != nil {
+		connBytes = []byte("{}")
+	}
+	if err := realtime.WriteSSEEvent(w, "connected", string(connBytes)); err != nil {
+		return
+	}
+
+	ticker := time.NewTicker(keepAlive)
+	defer ticker.Stop()
+	shutdownCh := hub.ShutdownChan()
+
+	for {
+		select {
+		case <-shutdownCh:
+			return
+		case <-ctx.Done():
+			return
+		default:
+		}
+		select {
+		case <-shutdownCh:
+			return
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := writePing(w); err != nil {
+				return
+			}
+		case <-sub.Notify():
+			for {
+				if hub.IsShuttingDown() {
+					return
+				}
+				ev, lagged, ok := sub.TryRecv()
+				if lagged > 0 {
+					if err := realtime.WriteSSEEvent(w, realtime.SSEResyncEvent, realtime.SSEResyncData); err != nil {
+						return
+					}
+					continue
+				}
+				if !ok {
+					break
+				}
+				if ev.PostID == postID {
+					if payload, mErr := apperr.MarshalJSONNoEscape(ev); mErr == nil {
+						if err := realtime.WriteSSEEvent(w, "comment", string(payload)); err != nil {
+							return
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func streamPostComments(w http.ResponseWriter, r *http.Request, st *state.AppState) {
+	ctx := r.Context()
+	p, appErr := post.FindMetaActiveByIDOrSlug(ctx, st.DB, r.PathValue("slug"))
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	if p == nil {
+		apperr.StatusMessage(http.StatusNotFound, "Post not found").WriteResponse(w)
+		return
+	}
+	serveCommentSSE(w, ctx, st.Realtime, p.ID, p.Slug, sseKeepAliveInterval)
+}
+
+func createPostComment(w http.ResponseWriter, r *http.Request, st *state.AppState) {
+	authUser, appErr := middleware.AuthenticateRequest(r, st.Config.AccessTokenSecret)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	body, appErr := apperr.DecodeAppJSON[createCommentRequest](r)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	ctx := r.Context()
+	p, appErr := post.FindMetaActiveByIDOrSlug(ctx, st.DB, r.PathValue("slug"))
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	if p == nil {
+		apperr.StatusMessage(http.StatusNotFound, "Post not found").WriteResponse(w)
+		return
+	}
+
+	content, appErr := comment.SanitizeCommentContent(body.Content)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	mentionedUsernames := comment.ExtractMentionedUsernames(content)
+
+	replyToParam, appErr := parseOptionalCommentUUID(body.ReplyToCommentID)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	parentParam, appErr := parseOptionalCommentUUID(body.ParentID)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	targetLookupID := replyToParam
+	if targetLookupID == nil {
+		targetLookupID = parentParam
+	}
+
+	var targetComment *comment.CommentDoc
+	if targetLookupID != nil {
+		found, fErr := comment.FindActiveByID(ctx, st.DB, *targetLookupID)
+		if fErr != nil {
+			fErr.WriteResponse(w)
+			return
+		}
+		if found == nil || found.PostID != p.ID {
+			apperr.StatusMessage(http.StatusNotFound, "Target comment not found").WriteResponse(w)
+			return
+		}
+		targetComment = found
+	}
+
+	var parentID, replyToCommentID, replyToUserID *uuid.UUID
+	var replyToUsername, replyToFullName *string
+	if targetComment != nil {
+		if targetComment.UserID != authUser.ID && strings.TrimSpace(targetComment.AuthorUsername) != "" {
+			already := false
+			for _, u := range mentionedUsernames {
+				if strings.EqualFold(u, targetComment.AuthorUsername) {
+					already = true
+					break
+				}
+			}
+			if !already {
+				mentionedUsernames = append(mentionedUsernames, targetComment.AuthorUsername)
+			}
+		}
+		rootID := targetComment.ID
+		if targetComment.ParentID != nil {
+			rootID = *targetComment.ParentID
+		}
+		parentID = &rootID
+		tid := targetComment.ID
+		replyToCommentID = &tid
+		tuid := targetComment.UserID
+		replyToUserID = &tuid
+		tun := targetComment.AuthorUsername
+		replyToUsername = &tun
+		tfn := targetComment.AuthorFullName
+		replyToFullName = &tfn
+	}
+
+	authorUsername, authorFullName, authorAvatarURL, appErr := resolveAuthorProfile(ctx, st, authUser.ID)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+
+	now := time.Now().UTC()
+	doc := comment.CommentDoc{
+		ID:                 base.GenerateUUID(),
+		PostID:             p.ID,
+		PostSlug:           p.Slug,
+		UserID:             authUser.ID,
+		AuthorUsername:     authorUsername,
+		AuthorFullName:     authorFullName,
+		AuthorAvatarURL:    authorAvatarURL,
+		ParentID:           parentID,
+		ReplyToCommentID:   replyToCommentID,
+		ReplyToUserID:      replyToUserID,
+		ReplyToUsername:    replyToUsername,
+		ReplyToFullName:    replyToFullName,
+		MentionedUsernames: mentionedUsernames,
+		Content:            content,
+		LikeUserIDs:        []uuid.UUID{},
+		Deleted:            false,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}
+	if appErr := doc.Insert(ctx, st.DB); appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+
+	notified := map[uuid.UUID]struct{}{authUser.ID: {}}
+	preview := notification.MakeNotificationPreview(content)
+	var pending []notification.NotificationDoc
+
+	if targetComment != nil {
+		if _, seen := notified[targetComment.UserID]; !seen {
+			notified[targetComment.UserID] = struct{}{}
+			pending = append(pending, notification.NotificationDoc{
+				ID:              base.GenerateUUID(),
+				RecipientUserID: targetComment.UserID,
+				ActorUserID:     authUser.ID,
+				ActorUsername:   authorUsername,
+				ActorFullName:   authorFullName,
+				ActorAvatarURL:  authorAvatarURL,
+				Kind:            "reply",
+				PostID:          p.ID,
+				PostSlug:        p.Slug,
+				PostTitle:       p.Title,
+				CommentID:       doc.ID,
+				Preview:         preview,
+				IsRead:          false,
+				CreatedAt:       now,
+			})
+		}
+	}
+
+	if len(mentionedUsernames) > 0 {
+		mentionedUsers, mErr := user.FindByUsernamesCaseInsensitive(ctx, st.DB, mentionedUsernames)
+		if mErr != nil {
+			mErr.WriteResponse(w)
+			return
+		}
+		for i := range mentionedUsers {
+			mu := mentionedUsers[i]
+			if _, seen := notified[mu.ID]; !seen {
+				notified[mu.ID] = struct{}{}
+				pending = append(pending, notification.NotificationDoc{
+					ID:              base.GenerateUUID(),
+					RecipientUserID: mu.ID,
+					ActorUserID:     authUser.ID,
+					ActorUsername:   authorUsername,
+					ActorFullName:   authorFullName,
+					ActorAvatarURL:  authorAvatarURL,
+					Kind:            "mention",
+					PostID:          p.ID,
+					PostSlug:        p.Slug,
+					PostTitle:       p.Title,
+					CommentID:       doc.ID,
+					Preview:         preview,
+					IsRead:          false,
+					CreatedAt:       now,
+				})
+			}
+		}
+	}
+
+	if p.UserID != nil {
+		if _, seen := notified[*p.UserID]; !seen {
+			notified[*p.UserID] = struct{}{}
+			pending = append(pending, notification.NotificationDoc{
+				ID:              base.GenerateUUID(),
+				RecipientUserID: *p.UserID,
+				ActorUserID:     authUser.ID,
+				ActorUsername:   authorUsername,
+				ActorFullName:   authorFullName,
+				ActorAvatarURL:  authorAvatarURL,
+				Kind:            "post_comment",
+				PostID:          p.ID,
+				PostSlug:        p.Slug,
+				PostTitle:       p.Title,
+				CommentID:       doc.ID,
+				Preview:         preview,
+				IsRead:          false,
+				CreatedAt:       now,
+			})
+		}
+	}
+
+	for i := range pending {
+		n := pending[i]
+		if nErr := n.Insert(ctx, st.DB); nErr != nil {
+			nErr.WriteResponse(w)
+			return
+		}
+		unread, cErr := notification.CountUnread(ctx, st.DB, n.RecipientUserID)
+		if cErr != nil {
+			cErr.WriteResponse(w)
+			return
+		}
+		nid := n.ID
+		st.Realtime.PublishNotification(realtime.NotificationStreamEvent{
+			RecipientUserID: n.RecipientUserID,
+			Kind:            "notification_created",
+			UnreadCount:     unread,
+			Notification:    n.ToViewJSON(),
+			NotificationID:  &nid,
+		})
+	}
+
+	zeroLikes := 0
+	st.Realtime.PublishComment(realtime.CommentStreamEvent{
+		Kind:        "comment_created",
+		PostID:      p.ID,
+		PostSlug:    p.Slug,
+		CommentID:   doc.ID,
+		ParentID:    doc.ParentID,
+		Comment:     doc.ToViewJSON(nil, []comment.CommentViewJSON{}),
+		LikeCount:   &zeroLikes,
+		ActorUserID: authUser.ID,
+	})
+
+	viewerID := authUser.ID
+	apperr.WriteExpressJSON(w, http.StatusCreated, commentMutationResponse{
+		Message: "Comment posted successfully",
+		Comment: doc.ToViewJSON(&viewerID, []comment.CommentViewJSON{}),
+	})
+}
+
+func updateComment(w http.ResponseWriter, r *http.Request, st *state.AppState) {
+	authUser, appErr := middleware.AuthenticateRequest(r, st.Config.AccessTokenSecret)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	commentID, appErr := base.ParseUUIDID(r.PathValue("id"), "Comment")
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	body, appErr := apperr.DecodeAppJSON[updateCommentRequest](r)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	ctx := r.Context()
+	existing, appErr := comment.FindActiveByID(ctx, st.DB, commentID)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	if existing == nil {
+		apperr.StatusMessage(http.StatusNotFound, "Comment not found").WriteResponse(w)
+		return
+	}
+	if existing.UserID != authUser.ID {
+		apperr.StatusMessage(http.StatusForbidden, "You are not authorized to edit this comment").WriteResponse(w)
+		return
+	}
+	content, appErr := comment.SanitizeCommentContent(body.Content)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	mentions := comment.ExtractMentionedUsernames(content)
+	updated, appErr := comment.UpdateContent(ctx, st.DB, existing.ID, content, mentions)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	if updated == nil {
+		apperr.StatusMessage(http.StatusNotFound, "Comment not found").WriteResponse(w)
+		return
+	}
+
+	likes := len(updated.LikeUserIDs)
+	st.Realtime.PublishComment(realtime.CommentStreamEvent{
+		Kind:        "comment_updated",
+		PostID:      updated.PostID,
+		PostSlug:    updated.PostSlug,
+		CommentID:   updated.ID,
+		ParentID:    updated.ParentID,
+		Comment:     updated.ToViewJSON(nil, []comment.CommentViewJSON{}),
+		LikeCount:   &likes,
+		ActorUserID: authUser.ID,
+	})
+
+	viewerID := authUser.ID
+	apperr.WriteExpressJSON(w, http.StatusOK, commentMutationResponse{
+		Message: "Comment updated successfully",
+		Comment: updated.ToViewJSON(&viewerID, []comment.CommentViewJSON{}),
+	})
+}
+
+func deleteComment(w http.ResponseWriter, r *http.Request, st *state.AppState) {
+	authUser, appErr := middleware.AuthenticateRequest(r, st.Config.AccessTokenSecret)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	commentID, appErr := base.ParseUUIDID(r.PathValue("id"), "Comment")
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	ctx := r.Context()
+	existing, appErr := comment.FindActiveByID(ctx, st.DB, commentID)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	if existing == nil {
+		apperr.StatusMessage(http.StatusNotFound, "Comment not found").WriteResponse(w)
+		return
+	}
+	isCommentOwner := existing.UserID == authUser.ID
+	isPostOwner := false
+	if !isCommentOwner {
+		pm, pErr := post.FindMetaByID(ctx, st.DB, existing.PostID)
+		if pErr != nil {
+			pErr.WriteResponse(w)
+			return
+		}
+		isPostOwner = pm != nil && pm.UserID != nil && *pm.UserID == authUser.ID
+	}
+	if !isCommentOwner && !isPostOwner {
+		apperr.StatusMessage(http.StatusForbidden, "You are not authorized to delete this comment").WriteResponse(w)
+		return
+	}
+	deletedIDs, appErr := comment.SoftDeleteWithChildren(ctx, st.DB, existing.ID)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	st.Realtime.PublishComment(realtime.CommentStreamEvent{
+		Kind:        "comment_deleted",
+		PostID:      existing.PostID,
+		PostSlug:    existing.PostSlug,
+		CommentID:   existing.ID,
+		ParentID:    existing.ParentID,
+		DeletedIDs:  deletedIDs,
+		ActorUserID: authUser.ID,
+	})
+	apperr.WriteExpressJSON(w, http.StatusOK, commentDeleteResponse{
+		Message:    "Comment deleted successfully",
+		DeletedIDs: deletedIDs,
+	})
+}
+
+func toggleCommentLike(w http.ResponseWriter, r *http.Request, st *state.AppState) {
+	authUser, appErr := middleware.AuthenticateRequest(r, st.Config.AccessTokenSecret)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	commentID, appErr := base.ParseUUIDID(r.PathValue("id"), "Comment")
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	ctx := r.Context()
+	existing, appErr := comment.FindActiveByID(ctx, st.DB, commentID)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	if existing == nil {
+		apperr.StatusMessage(http.StatusNotFound, "Comment not found").WriteResponse(w)
+		return
+	}
+	likeCount, hasLiked, found, appErr := comment.ToggleLike(ctx, st.DB, existing.ID, authUser.ID)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	if !found {
+		apperr.StatusMessage(http.StatusNotFound, "Comment not found").WriteResponse(w)
+		return
+	}
+
+	if hasLiked && existing.UserID != authUser.ID {
+		alreadyUnread, hErr := notification.HasUnreadLikeNotification(ctx, st.DB, existing.UserID, authUser.ID, existing.ID)
+		if hErr != nil {
+			hErr.WriteResponse(w)
+			return
+		}
+		if !alreadyUnread {
+			actor, uErr := user.FindByID(ctx, st.DB, authUser.ID)
+			if uErr != nil {
+				uErr.WriteResponse(w)
+				return
+			}
+			if actor != nil {
+				postTitle := ""
+				if pm, pErr := post.FindMetaByID(ctx, st.DB, existing.PostID); pErr != nil {
+					pErr.WriteResponse(w)
+					return
+				} else if pm != nil {
+					postTitle = pm.Title
+				}
+				actorFullName := actor.FullName
+				if strings.TrimSpace(actorFullName) == "" {
+					actorFullName = actor.Username
+				}
+				actorAvatar := ""
+				if actor.AvatarImageURL != nil {
+					actorAvatar = *actor.AvatarImageURL
+				}
+				notif := notification.NotificationDoc{
+					ID:              base.GenerateUUID(),
+					RecipientUserID: existing.UserID,
+					ActorUserID:     authUser.ID,
+					ActorUsername:   actor.Username,
+					ActorFullName:   actorFullName,
+					ActorAvatarURL:  cv.SanitizeURL(actorAvatar),
+					Kind:            "comment_like",
+					PostID:          existing.PostID,
+					PostSlug:        existing.PostSlug,
+					PostTitle:       postTitle,
+					CommentID:       existing.ID,
+					Preview:         notification.MakeNotificationPreview(existing.Content),
+					IsRead:          false,
+					CreatedAt:       time.Now().UTC(),
+				}
+				if iErr := notif.Insert(ctx, st.DB); iErr != nil {
+					iErr.WriteResponse(w)
+					return
+				}
+				unread, cErr := notification.CountUnread(ctx, st.DB, notif.RecipientUserID)
+				if cErr != nil {
+					cErr.WriteResponse(w)
+					return
+				}
+				nid := notif.ID
+				st.Realtime.PublishNotification(realtime.NotificationStreamEvent{
+					RecipientUserID: notif.RecipientUserID,
+					Kind:            "notification_created",
+					UnreadCount:     unread,
+					Notification:    notif.ToViewJSON(),
+					NotificationID:  &nid,
+				})
+			}
+		}
+	}
+
+	lc := likeCount
+	st.Realtime.PublishComment(realtime.CommentStreamEvent{
+		Kind:        "comment_liked",
+		PostID:      existing.PostID,
+		PostSlug:    existing.PostSlug,
+		CommentID:   existing.ID,
+		ParentID:    existing.ParentID,
+		LikeCount:   &lc,
+		ActorUserID: authUser.ID,
+	})
+	apperr.WriteExpressJSON(w, http.StatusOK, commentLikeResponse{
+		CommentID: existing.ID,
+		LikeCount: likeCount,
+		HasLiked:  hasLiked,
+	})
+}

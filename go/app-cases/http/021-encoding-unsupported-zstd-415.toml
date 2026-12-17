@@ -1,0 +1,18 @@
+[request]
+method = "POST"
+path = "/api/Users/Login"
+body = "{}"
+
+[request.headers]
+content-encoding = "zstd"
+content-type = "application/json"
+
+[response]
+status = 415
+optional_headers = []
+
+[response.headers]
+accept-encoding = "gzip,deflate,br"
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+vary = "Origin"

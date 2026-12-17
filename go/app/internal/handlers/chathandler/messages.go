@@ -1,0 +1,501 @@
+package chathandler
+
+import (
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/google/uuid"
+
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/chat"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/post"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/stickers"
+)
+
+func derefStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// validateSendStickerRequest validates optional sticker fields against the static catalog.
+func validateSendStickerRequest(rawPackID, rawStickerID *string) (*stickers.StickerSpec, *apperr.AppError) {
+	packID := trimmedNonEmptyPtr(rawPackID)
+	stickerID := trimmedNonEmptyPtr(rawStickerID)
+	if packID == nil && stickerID == nil {
+		return nil, nil
+	}
+	if packID == nil || stickerID == nil {
+		return nil, apperr.StatusMessage(http.StatusBadRequest, "Both stickerPackId and stickerId are required")
+	}
+	spec, ok := stickers.FindSticker(*packID, *stickerID)
+	if !ok {
+		return nil, apperr.StatusMessage(http.StatusBadRequest, "Invalid sticker packId or stickerId")
+	}
+	return spec, nil
+}
+
+// writeStickerRateLimitedResponse writes the 429 Too Many Requests response for sticker anti-spam.
+func writeStickerRateLimitedResponse(w http.ResponseWriter, retryAfterMs uint64) {
+	retryAfterSecs := retryAfterMs / 1000
+	if retryAfterMs%1000 != 0 {
+		retryAfterSecs++
+	}
+	if retryAfterSecs < 1 {
+		retryAfterSecs = 1
+	}
+	h := w.Header()
+	h.Set("Retry-After", strconv.FormatUint(retryAfterSecs, 10))
+	h.Set("Access-Control-Expose-Headers", "Retry-After")
+	apperr.WriteExpressJSON(w, http.StatusTooManyRequests, stickerRateLimitedResponse{
+		Error:        stickerRateLimitedError,
+		Message:      stickerRateLimitedMessage,
+		RetryAfterMs: retryAfterMs,
+	})
+}
+
+// GET /api/chat/conversations/{id}/messages?limit=50 — fetch recent messages chronologically.
+func listMessages(w http.ResponseWriter, r *http.Request, st *state.AppState) *apperr.AppError {
+	authUser, appErr := authenticateBearer(r, st)
+	if appErr != nil {
+		return appErr
+	}
+	convID, appErr := base.ParseUUIDID(r.PathValue("id"), "Conversation")
+	if appErr != nil {
+		return appErr
+	}
+	qv, appErr := parseQueryValues(r)
+	if appErr != nil {
+		return appErr
+	}
+	limitPtr, appErr := parseOptionalInt64Query(qv, "limit")
+	if appErr != nil {
+		return appErr
+	}
+	limit := defaultMessagesLimit
+	if limitPtr != nil {
+		limit = *limitPtr
+	}
+	limit = clampInt64(limit, 1, maxMessagesLimit)
+
+	ctx := r.Context()
+	conn, appErr := acquireConn(ctx, st)
+	if appErr != nil {
+		return appErr
+	}
+	defer conn.Release()
+
+	conv, appErr := RequireConversationMemberClient(ctx, conn, convID, authUser.ID)
+	if appErr != nil {
+		return appErr
+	}
+	conversation, appErr := loadConversationViewForViewerClient(ctx, conn, st.Presence, conv, authUser.ID)
+	if appErr != nil {
+		return appErr
+	}
+	messageDocs, appErr := chat.ListRecentMessagesClient(ctx, conn, convID, limit)
+	if appErr != nil {
+		return appErr
+	}
+	messageIDs := make([]uuid.UUID, len(messageDocs))
+	for i := range messageDocs {
+		messageIDs[i] = messageDocs[i].ID
+	}
+	attachmentsMap, appErr := chat.ListAttachmentsForMessagesClient(ctx, conn, messageIDs)
+	if appErr != nil {
+		return appErr
+	}
+	reactionsMap, appErr := chat.ListReactionsForMessagesClient(ctx, conn, messageIDs, authUser.ID)
+	if appErr != nil {
+		return appErr
+	}
+	nicknameByUser := make(map[uuid.UUID]string, len(conversation.Members))
+	for i := range conversation.Members {
+		if conversation.Members[i].Nickname != nil {
+			nicknameByUser[conversation.Members[i].ID] = *conversation.Members[i].Nickname
+		}
+	}
+	stickerBaseURL := st.Config.StickerBaseURL()
+	messages := make([]chat.ChatMessageViewJSON, 0, len(messageDocs))
+	for i := range messageDocs {
+		doc := &messageDocs[i]
+		var senderNickname *string
+		if nick, ok := nicknameByUser[doc.SenderID]; ok {
+			n := nick
+			senderNickname = &n
+		}
+		messages = append(messages, doc.ToViewJSONFull(
+			senderNickname,
+			attachmentsMap[doc.ID],
+			reactionsMap[doc.ID],
+			stickerBaseURL,
+		))
+	}
+
+	apperr.SetCacheControl(w, apperr.CacheControlPrivateNoStore)
+	writeJSONForRequest(w, r, http.StatusOK, conversationMessagesResponse{
+		Conversation: conversation,
+		Messages:     messages,
+	})
+	return nil
+}
+
+// POST /api/chat/conversations/{id}/messages — send plain-text, shared-post, or sticker message.
+func sendMessage(w http.ResponseWriter, r *http.Request, st *state.AppState) *apperr.AppError {
+	authUser, appErr := authenticateBearer(r, st)
+	if appErr != nil {
+		return appErr
+	}
+	rawID := r.PathValue("id")
+	body, appErr := apperr.DecodeAppJSON[sendMessageRequest](r)
+	if appErr != nil {
+		return appErr
+	}
+
+	convID, appErr := base.ParseUUIDID(rawID, "Conversation")
+	if appErr != nil {
+		return appErr
+	}
+	content := chat.SanitizeMessageContent(derefStr(body.Content))
+	stickerSpec, appErr := validateSendStickerRequest(body.StickerPackID, body.StickerID)
+	if appErr != nil {
+		return appErr
+	}
+	sharedPostRef := trimmedNonEmptyPtr(body.SharedPostRef)
+
+	if stickerSpec != nil && sharedPostRef != nil {
+		return apperr.StatusMessage(http.StatusBadRequest, "Cannot combine a sticker with a shared post")
+	}
+	if content == "" && sharedPostRef == nil && stickerSpec == nil {
+		return apperr.StatusMessage(http.StatusBadRequest, "Message content, sharedPostRef, or sticker is required")
+	}
+
+	ctx := r.Context()
+	conn, appErr := acquireConn(ctx, st)
+	if appErr != nil {
+		return appErr
+	}
+	defer func() {
+		if conn != nil {
+			conn.Release()
+		}
+	}()
+
+	members, sender, appErr := chat.LoadMembersAndVerifySenderClient(ctx, conn, convID, authUser.ID)
+	if appErr != nil {
+		return appErr
+	}
+	chat.HydrateParticipants(st.Presence, members)
+
+	var sharedPost *chat.SharedPostInsert
+	if sharedPostRef != nil {
+		p, appErr := post.FindActiveSummaryByIDOrSlugClient(ctx, conn, *sharedPostRef)
+		if appErr != nil {
+			return appErr
+		}
+		if p == nil {
+			return apperr.StatusMessage(http.StatusNotFound, "Shared post not found")
+		}
+		sp, appErr := buildSharedPostInsertClient(ctx, conn, p)
+		if appErr != nil {
+			return appErr
+		}
+		sharedPost = &sp
+	}
+
+	if stickerSpec != nil && st.StickerRateLimiter != nil {
+		if retryAfterMs, ok := st.StickerRateLimiter.CheckAndRecord(authUser.ID.String(), convID.String()); !ok {
+			writeStickerRateLimitedResponse(w, retryAfterMs)
+			return nil
+		}
+	}
+
+	var sharedTitle, stickerLabelVI *string
+	if sharedPost != nil {
+		t := sharedPost.Title
+		sharedTitle = &t
+	}
+	if stickerSpec != nil {
+		l := stickerSpec.LabelVI
+		stickerLabelVI = &l
+	}
+	preview := chat.MakeMessagePreviewWithSticker(content, sharedTitle, stickerLabelVI)
+
+	msgDoc, updatedConv, appErr := chat.InsertMessageAndTouchConversationClient(
+		ctx, conn, convID, sender, content, sharedPost, stickerSpec, preview,
+	)
+	if appErr != nil {
+		return appErr
+	}
+
+	var senderNickname *string
+	for i := range members {
+		if members[i].ID == msgDoc.SenderID && members[i].Nickname != nil {
+			n := *members[i].Nickname
+			senderNickname = &n
+			break
+		}
+	}
+	stickerBaseURL := st.Config.StickerBaseURL()
+	msgView := msgDoc.ToViewJSONFull(senderNickname, []chat.ChatAttachmentViewJSON{}, []chat.ChatReactionSummaryJSON{}, stickerBaseURL)
+	conversation := updatedConv.ToViewJSON(authUser.ID, members, 0)
+
+	bgConn := conn
+	conn = nil
+	spawnMessageCreatedBroadcast(ctx, st, bgConn, *updatedConv, members, authUser.ID, msgView)
+
+	apperr.WriteExpressJSON(w, http.StatusCreated, sendMessageResponse{
+		Message:      msgView,
+		Conversation: conversation,
+	})
+	return nil
+}
+
+// POST /api/chat/forward-post — forward a blog post to DMs, groups, and/or directly to the post author.
+func forwardPost(w http.ResponseWriter, r *http.Request, st *state.AppState) *apperr.AppError {
+	authUser, appErr := authenticateBearer(r, st)
+	if appErr != nil {
+		return appErr
+	}
+	body, appErr := apperr.DecodeAppJSON[forwardPostRequest](r)
+	if appErr != nil {
+		return appErr
+	}
+
+	trimmedRef := strings.TrimSpace(body.PostRef)
+	if trimmedRef == "" {
+		return apperr.StatusMessage(http.StatusBadRequest, "postRef is required")
+	}
+
+	ctx := r.Context()
+	p, appErr := post.FindActiveSummaryByIDOrSlug(ctx, st.DB, trimmedRef)
+	if appErr != nil {
+		return appErr
+	}
+	if p == nil {
+		return apperr.StatusMessage(http.StatusNotFound, "Post not found")
+	}
+
+	var authorDMTarget *uuid.UUID
+	if body.DMAuthor {
+		if p.UserID == nil {
+			return apperr.StatusMessage(http.StatusBadRequest, "Post does not have a linked author")
+		}
+		if *p.UserID == authUser.ID {
+			return apperr.StatusMessage(http.StatusBadRequest, "Cannot direct-message yourself as the post author")
+		}
+		id := *p.UserID
+		authorDMTarget = &id
+	}
+
+	explicitConvIDs, dmRecipientIDs, appErr := prepareForwardTargets(
+		authUser.ID, authorDMTarget, body.ConversationIDs, body.RecipientUserIDs,
+	)
+	if appErr != nil {
+		return appErr
+	}
+
+	for _, cid := range explicitConvIDs {
+		if _, appErr := requireConversationMember(ctx, st, cid, authUser.ID); appErr != nil {
+			return appErr
+		}
+	}
+
+	if len(dmRecipientIDs) > 0 {
+		foundUsers, appErr := user.FindByIDs(ctx, st.DB, dmRecipientIDs)
+		if appErr != nil {
+			return appErr
+		}
+		foundSet := make(map[uuid.UUID]struct{}, len(foundUsers))
+		for i := range foundUsers {
+			foundSet[foundUsers[i].ID] = struct{}{}
+		}
+		for _, uid := range dmRecipientIDs {
+			if _, ok := foundSet[uid]; !ok {
+				msg := "Recipient user not found"
+				if authorDMTarget != nil && *authorDMTarget == uid {
+					msg = "Post author account not found"
+				}
+				return apperr.StatusMessage(http.StatusNotFound, msg)
+			}
+		}
+	}
+
+	sender, appErr := resolveChatUser(ctx, st, authUser.ID)
+	if appErr != nil {
+		return appErr
+	}
+	sharedPost, appErr := buildSharedPostInsert(ctx, st, p)
+	if appErr != nil {
+		return appErr
+	}
+	content := chat.SanitizeMessageContent(derefStr(body.Content))
+	preview := chat.MakeMessagePreview(content, &sharedPost.Title)
+
+	targetConvIDs := make([]uuid.UUID, 0, len(dmRecipientIDs)+len(explicitConvIDs))
+	seenConvs := make(map[uuid.UUID]struct{}, len(dmRecipientIDs)+len(explicitConvIDs))
+
+	for _, uid := range dmRecipientIDs {
+		convID, _, appErr := chat.FindOrCreateDirect(ctx, st.DB, authUser.ID, uid)
+		if appErr != nil {
+			return appErr
+		}
+		if _, ok := seenConvs[convID]; !ok {
+			seenConvs[convID] = struct{}{}
+			targetConvIDs = append(targetConvIDs, convID)
+		}
+	}
+	for _, cid := range explicitConvIDs {
+		if _, ok := seenConvs[cid]; !ok {
+			seenConvs[cid] = struct{}{}
+			targetConvIDs = append(targetConvIDs, cid)
+		}
+	}
+
+	conversations := make([]chat.ChatConversationViewJSON, 0, len(targetConvIDs))
+	messages := make([]chat.ChatMessageViewJSON, 0, len(targetConvIDs))
+
+	conn, appErr := acquireConn(ctx, st)
+	if appErr != nil {
+		return appErr
+	}
+	defer conn.Release()
+
+	stickerBaseURL := st.Config.StickerBaseURL()
+	for _, convID := range targetConvIDs {
+		msgDoc, updatedConv, appErr := chat.InsertMessageAndTouchConversationClient(
+			ctx, conn, convID, &sender, content, &sharedPost, nil, preview,
+		)
+		if appErr != nil {
+			return appErr
+		}
+		senderNickname, _ := chat.GetMemberNicknameClient(ctx, conn, convID, authUser.ID)
+		msgView := msgDoc.ToViewJSONFull(senderNickname, []chat.ChatAttachmentViewJSON{}, []chat.ChatReactionSummaryJSON{}, stickerBaseURL)
+		convView, bErr := BroadcastAndLoadConversationWithClient(ctx, st, conn, updatedConv, authUser.ID, "message_created", &msgView)
+		if bErr != nil {
+			slog.Warn("Post-commit forward broadcast/reload failed; returning committed message",
+				"conversation_id", convID,
+				"message_id", msgView.ID,
+				"error", bErr.Message,
+			)
+			convView = updatedConv.ToViewJSON(authUser.ID, []chat.ChatParticipantJSON{}, 0)
+		}
+		conversations = append(conversations, convView)
+		messages = append(messages, msgView)
+	}
+
+	apperr.WriteExpressJSON(w, http.StatusCreated, forwardPostResponse{
+		ForwardedCount: len(messages),
+		Conversations:  conversations,
+		Messages:       messages,
+	})
+	return nil
+}
+
+// POST /api/chat/messages/{id}/reactions — toggle caller's emoji reaction on a chat message.
+func toggleMessageReaction(w http.ResponseWriter, r *http.Request, st *state.AppState) *apperr.AppError {
+	authUser, appErr := authenticateBearer(r, st)
+	if appErr != nil {
+		return appErr
+	}
+	rawID := r.PathValue("id")
+	body, appErr := apperr.DecodeAppJSON[toggleReactionRequest](r)
+	if appErr != nil {
+		return appErr
+	}
+
+	messageID, appErr := base.ParseUUIDID(rawID, "Message")
+	if appErr != nil {
+		return appErr
+	}
+	emoji, appErr := chat.ValidateReactionEmoji(body.Emoji)
+	if appErr != nil {
+		return appErr
+	}
+
+	ctx := r.Context()
+	conn, appErr := acquireConn(ctx, st)
+	if appErr != nil {
+		return appErr
+	}
+	defer conn.Release()
+
+	msg, appErr := chat.FindMessageByIDClient(ctx, conn, messageID)
+	if appErr != nil {
+		return appErr
+	}
+	if msg == nil {
+		return apperr.StatusMessage(http.StatusNotFound, "Message not found")
+	}
+	if _, appErr := RequireConversationMemberClient(ctx, conn, msg.ConversationID, authUser.ID); appErr != nil {
+		return appErr
+	}
+
+	reacted, callerReactions, appErr := chat.ToggleMessageReactionClient(ctx, conn, messageID, authUser.ID, emoji)
+	if appErr != nil {
+		return appErr
+	}
+	if callerReactions == nil {
+		callerReactions = []chat.ChatReactionSummaryJSON{}
+	}
+
+	// Best-effort post-commit SSE broadcast tailored per member (reactedByMe & totalUnread).
+	if st.Realtime != nil {
+		membersMap, bErr := chat.ListMembersForConversationsClient(ctx, conn, []uuid.UUID{msg.ConversationID})
+		if bErr == nil {
+			members := membersMap[msg.ConversationID]
+			memberIDs := make([]uuid.UUID, len(members))
+			for i := range members {
+				memberIDs[i] = members[i].ID
+			}
+			var totalUnreadMap map[uuid.UUID]uint64
+			totalUnreadMap, bErr = chat.CountTotalUnreadForUsersClient(ctx, conn, memberIDs)
+			if bErr == nil {
+				for i := range members {
+					memberID := members[i].ID
+					memberReactions := callerReactions
+					if memberID != authUser.ID {
+						memberReactions = chat.PersonalizeReactionSummaries(callerReactions, memberID)
+					}
+					if memberReactions == nil {
+						memberReactions = []chat.ChatReactionSummaryJSON{}
+					}
+					st.Realtime.PublishChat(realtime.ChatStreamEvent{
+						RecipientUserID: memberID,
+						Kind:            "message_reaction_updated",
+						TotalUnread:     totalUnreadMap[memberID],
+						ConversationID:  uuidPtr(msg.ConversationID),
+						MessageID:       uuidPtr(messageID),
+						ActorUserID:     uuidPtr(authUser.ID),
+						Emoji:           strPtr(emoji),
+						Reacted:         boolPtr(reacted),
+						Reactions:       memberReactions,
+					})
+				}
+			}
+		}
+		if bErr != nil {
+			slog.Warn("Post-commit reaction SSE broadcast failed; returning committed toggle",
+				"conversation_id", msg.ConversationID,
+				"message_id", messageID,
+				"error", bErr.Message,
+			)
+		}
+	}
+
+	apperr.WriteExpressJSON(w, http.StatusOK, toggleReactionResponse{
+		ConversationID: msg.ConversationID,
+		MessageID:      messageID,
+		Emoji:          emoji,
+		Reacted:        reacted,
+		Reactions:      callerReactions,
+	})
+	return nil
+}

@@ -1,0 +1,18 @@
+[request]
+method = "POST"
+path = "/api/Users"
+body = "{\"username\":\"badpw\",\"email\":\"badpw@example.com\",\"password\":12345,\"confirmPassword\":12345,\"fullName\":\"Bad PW\",\"dateOfBirth\":\"2000-01-01\",\"avatarImageUrl\":\"https://example.com/a.png\"}"
+
+[request.headers]
+content-type = "application/json"
+
+[response]
+status = 500
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "accept-encoding, Origin"

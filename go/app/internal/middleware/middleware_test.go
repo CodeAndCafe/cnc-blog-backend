@@ -1,0 +1,361 @@
+package middleware
+
+import (
+	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/andybalholm/brotli"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+)
+
+func TestJWTSignVerifyAndZeroLeeway(t *testing.T) {
+	secret := "test-recording-secret-key"
+	user := JwtUser{
+		Username: "testuser",
+		Email:    "test@example.com",
+		ID:       uuid.New(),
+	}
+	tok, appErr := SignJWT(user, secret)
+	if appErr != nil || tok == "" {
+		t.Fatalf("SignJWT = (%q, %v)", tok, appErr)
+	}
+	got, appErr := VerifyJWT(tok, secret)
+	if appErr != nil || got != user {
+		t.Fatalf("VerifyJWT = (%+v, %v)", got, appErr)
+	}
+	if _, appErr := VerifyJWT(tok, "wrong-secret"); appErr == nil || appErr.StatusCode() != 401 {
+		t.Fatalf("expected 401 on wrong secret, got %v", appErr)
+	}
+
+	// Legacy integer ID JWT must be rejected.
+	legacyTok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"user": map[string]any{"username": "testuser", "email": "test@example.com", "id": 1},
+		"iat":  1700000000,
+		"exp":  4102444800,
+	}).SignedString([]byte(secret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, appErr := VerifyJWT(legacyTok, secret); appErr == nil {
+		t.Fatal("expected legacy integer ID JWT rejected")
+	}
+
+	// Token expired by 1 second must fail (leeway = 0).
+	expiredExp := time.Now().Unix() - 1
+	iat := int64(1000000)
+	expTok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, TokenClaims{
+		User: &user,
+		Iat:  &iat,
+		Exp:  &expiredExp,
+	}).SignedString([]byte(secret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, appErr := VerifyJWT(expTok, secret); appErr == nil {
+		t.Fatal("expected expired JWT rejected")
+	}
+}
+
+func TestExtractBearerAndBcryptAndCookieSigner(t *testing.T) {
+	if tok, ok := ExtractBearerToken("Bearer abc.def.ghi"); !ok || tok != "abc.def.ghi" {
+		t.Fatalf("got (%q, %v)", tok, ok)
+	}
+	for _, bad := range []string{"Bearer ", "Basic xyz", ""} {
+		if _, ok := ExtractBearerToken(bad); ok {
+			t.Errorf("expected reject for %q", bad)
+		}
+	}
+
+	hash, appErr := HashPassword("Secret123!")
+	if appErr != nil || !strings.HasPrefix(hash, "$2b$10$") {
+		t.Fatalf("HashPassword = (%q, %v)", hash, appErr)
+	}
+	if !VerifyPassword("Secret123!", hash) {
+		t.Fatal("expected password verify true")
+	}
+	if VerifyPassword("WrongPass", hash) || VerifyPassword("Secret123!", "not-a-hash") {
+		t.Fatal("expected invalid password/hash false")
+	}
+
+	signer := DeriveCookieKey("default-session-secret")
+	// Cross-check against manual RFC 5869 HKDF-Expand(from_prk=SHA256(secret), info=COOKIE_KEYS_INFO) T(1).
+	master := sha256.Sum256([]byte("default-session-secret"))
+	mac := hmac.New(sha256.New, master[:])
+	mac.Write([]byte("COOKIE;SIGNED:HMAC-SHA256;PRIVATE:AEAD-AES-256-GCM"))
+	mac.Write([]byte{0x01})
+	wantSignKey := mac.Sum(nil)
+	if !bytes.Equal(signer.SigningKey(), wantSignKey) {
+		t.Fatal("Derived signing key does not match Rust cookie::Key::derive_from HKDF-Expand T(1)")
+	}
+	if bytes.Equal(signer.SigningKey(), signer.EncryptionKey()) {
+		t.Fatal("signing and encryption keys must differ")
+	}
+
+	signed := signer.Sign("state:verifier:123456")
+	if len(signed) != 44+len("state:verifier:123456") {
+		t.Fatalf("unexpected signed len %d", len(signed))
+	}
+	if _, err := base64.StdEncoding.DecodeString(signed[:44]); err != nil {
+		t.Fatalf("prefix not standard base64: %v", err)
+	}
+	if raw, ok := signer.Verify(signed); !ok || raw != "state:verifier:123456" {
+		t.Fatalf("Verify = (%q, %v)", raw, ok)
+	}
+	if _, ok := signer.Verify(signed[:44] + "tampered"); ok {
+		t.Fatal("expected tampered cookie rejected")
+	}
+	if _, ok := DeriveCookieKey("other").Verify(signed); ok {
+		t.Fatal("expected wrong-key cookie rejected")
+	}
+}
+
+func TestNormalizeExpressPathAndRedact(t *testing.T) {
+	cases := [][2]string{
+		{"/api/Posts", "/api/posts"},
+		{"/api/PoStS/", "/api/posts"},
+		{"/api/Posts//", "/api/posts/"},
+		{"/api/Posts/Caf%C3%A9%20Rust", "/api/posts/Caf%C3%A9%20Rust"},
+		{"/api/Categories/RustLang", "/api/categories/RustLang"},
+		{"/api/Blogs/650000000000000000000001/ReStOrE", "/api/blogs/650000000000000000000001/restore"},
+		{"/api/Users/Profile/", "/api/users/profile"},
+		{"/api/Upload/Images", "/api/upload/images"},
+		{"/api/Me/Stored/Blogs", "/api/me/stored/blogs"},
+		{"/api/Me/Posts/", "/api/me/posts"},
+		{"/api/Me/CV/", "/api/me/cv"},
+		{"/api/CV/HieuLM/", "/api/cv/HieuLM"},
+		{"/api/Interviews/My-Slug-1/", "/api/interviews/My-Slug-1"},
+		{"/api/Interviews/670000000000000000000101/HeLpFuL", "/api/interviews/670000000000000000000101/helpful"},
+		{"/api/Posts/My-Post-Slug/CoMmEnTs/StReAm", "/api/posts/My-Post-Slug/comments/stream"},
+		{"/api/Comments/550E8400-E29B-41D4-A716-446655440000/LiKe/", "/api/comments/550E8400-E29B-41D4-A716-446655440000/like"},
+		{"/api/Notifications/StReAm/", "/api/notifications/stream"},
+		{"/api/Notifications/ReAd-AlL/", "/api/notifications/read-all"},
+		{"/api/Notifications/550E8400-E29B-41D4-A716-446655440000/ReAd", "/api/notifications/550E8400-E29B-41D4-A716-446655440000/read"},
+		{"/api/Chat/Presence/Heartbeat/", "/api/chat/presence/heartbeat"},
+		{"/api/Chat/Calls/Config/", "/api/chat/calls/config"},
+		{"/api/Chat/Calls/Active/", "/api/chat/calls/active"},
+		{"/api/Chat/Conversations/550E8400-E29B-41D4-A716-446655440000/Members/550E8400-E29B-41D4-A716-446655440001/Nickname/", "/api/chat/conversations/550E8400-E29B-41D4-A716-446655440000/members/550E8400-E29B-41D4-A716-446655440001/nickname"},
+		{"/api/Chat/Conversations/550E8400-E29B-41D4-A716-446655440000/Call/Start/", "/api/chat/conversations/550E8400-E29B-41D4-A716-446655440000/call/start"},
+		{"/api/LiveKit/Webhook/", "/api/livekit/webhook"},
+		{"/IMAGES/MyFile.PNG", "/images/MyFile.PNG"},
+		{"/HeAlTh", "/health"},
+		{"/Auth/Rauthy/Callback", "/auth/rauthy/callback"},
+	}
+	for _, tc := range cases {
+		if got := NormalizeExpressPath(tc[0]); got != tc[1] {
+			t.Errorf("NormalizeExpressPath(%q) = %q, want %q", tc[0], got, tc[1])
+		}
+	}
+
+	if got := RedactURIToken("/api/notifications/stream?%74oken=secret-jwt&x=1#c"); got != "/api/notifications/stream?%74oken=[REDACTED]&x=1#c" {
+		t.Fatalf("RedactURIToken = %q", got)
+	}
+	if got := RedactURIToken("/api/posts?pageNumber=1"); got != "/api/posts?pageNumber=1" {
+		t.Fatalf("RedactURIToken unchanged = %q", got)
+	}
+}
+
+func TestExpressAppCORSAnd404And405(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/posts", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/", ExpressNotFoundHandler)
+
+	app := NewExpressApp(WrapServeMux(mux), "https://codeandcafe.com, https://www.codeandcafe.com")
+
+	// Preflight 204
+	pre := httptest.NewRequest(http.MethodOptions, "/api/Posts", nil)
+	pre.Header.Set("Origin", "https://www.codeandcafe.com")
+	pre.Header.Set("Access-Control-Request-Headers", "authorization,content-type")
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, pre)
+	if rec.Code != http.StatusNoContent ||
+		rec.Header().Get("Access-Control-Allow-Origin") != "https://www.codeandcafe.com" ||
+		rec.Header().Get("Access-Control-Allow-Headers") != "authorization,content-type" ||
+		rec.Header().Get("Vary") != "Origin, Access-Control-Request-Headers" ||
+		rec.Header().Get("Content-Length") != "" {
+		t.Fatalf("preflight = %d %v", rec.Code, rec.Header())
+	}
+
+	// Case-insensitive GET without Origin -> unconditional first origin
+	req := httptest.NewRequest(http.MethodGet, "/api/PoStS/", nil)
+	rec2 := httptest.NewRecorder()
+	app.ServeHTTP(rec2, req)
+	if rec2.Code != 200 || rec2.Header().Get("Access-Control-Allow-Origin") != "https://codeandcafe.com" || rec2.Body.String() != "ok" {
+		t.Fatalf("get = %d %v %q", rec2.Code, rec2.Header(), rec2.Body.String())
+	}
+
+	// Wrong method -> Express 404 HTML (not ServeMux 405)
+	badMethod := httptest.NewRequest(http.MethodDelete, "/api/Posts", nil)
+	rec3 := httptest.NewRecorder()
+	app.ServeHTTP(rec3, badMethod)
+	if rec3.Code != 404 || !strings.Contains(rec3.Body.String(), "Cannot DELETE /api/Posts") {
+		t.Fatalf("405->404 got %d %q", rec3.Code, rec3.Body.String())
+	}
+
+	// Double trailing slash -> 404 HTML (not 301 redirect)
+	dbl := httptest.NewRequest(http.MethodGet, "/api/Posts//", nil)
+	rec4 := httptest.NewRecorder()
+	app.ServeHTTP(rec4, dbl)
+	if rec4.Code != 404 || !strings.Contains(rec4.Body.String(), "Cannot GET /api/Posts//") {
+		t.Fatalf("double slash got %d %q", rec4.Code, rec4.Body.String())
+	}
+}
+
+func TestCompressionAndDecompressionMiddleware(t *testing.T) {
+	echo := RequestDecompressionMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		_, _ = w.Write(b)
+	}))
+
+	payload := []byte(strings.Repeat("hello-cnc-blog-", 20))
+
+	// gzip
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write(payload)
+	_ = gw.Close()
+	rGz := httptest.NewRequest(http.MethodPost, "/", &gzBuf)
+	rGz.Header.Set("Content-Encoding", "gzip")
+	wGz := httptest.NewRecorder()
+	echo.ServeHTTP(wGz, rGz)
+	if wGz.Code != 200 || !bytes.Equal(wGz.Body.Bytes(), payload) {
+		t.Fatalf("gzip got %d len=%d", wGz.Code, wGz.Body.Len())
+	}
+
+	// zlib deflate
+	var zBuf bytes.Buffer
+	zw := zlib.NewWriter(&zBuf)
+	_, _ = zw.Write(payload)
+	_ = zw.Close()
+	rZ := httptest.NewRequest(http.MethodPost, "/", &zBuf)
+	rZ.Header.Set("Content-Encoding", "deflate")
+	wZ := httptest.NewRecorder()
+	echo.ServeHTTP(wZ, rZ)
+	if wZ.Code != 200 || !bytes.Equal(wZ.Body.Bytes(), payload) {
+		t.Fatalf("zlib deflate got %d len=%d", wZ.Code, wZ.Body.Len())
+	}
+
+	// raw deflate (RFC 1951, not zlib RFC 1950) is rejected with 400 (matching tower-http ZlibDecoder)
+	var fBuf bytes.Buffer
+	fw, _ := flate.NewWriter(&fBuf, flate.DefaultCompression)
+	_, _ = fw.Write(payload)
+	_ = fw.Close()
+	rF := httptest.NewRequest(http.MethodPost, "/", &fBuf)
+	rF.Header.Set("Content-Encoding", "deflate")
+	wF := httptest.NewRecorder()
+	echo.ServeHTTP(wF, rF)
+	if wF.Code != http.StatusBadRequest {
+		t.Fatalf("raw deflate expected 400, got %d", wF.Code)
+	}
+
+	// brotli
+	var brBuf bytes.Buffer
+	bw := brotli.NewWriter(&brBuf)
+	_, _ = bw.Write(payload)
+	_ = bw.Close()
+	rBr := httptest.NewRequest(http.MethodPost, "/", &brBuf)
+	rBr.Header.Set("Content-Encoding", "br")
+	wBr := httptest.NewRecorder()
+	echo.ServeHTTP(wBr, rBr)
+	if wBr.Code != 200 || !bytes.Equal(wBr.Body.Bytes(), payload) {
+		t.Fatalf("br got %d len=%d", wBr.Code, wBr.Body.Len())
+	}
+
+	// unsupported -> 415 with empty body and Accept-Encoding: gzip,deflate,br
+	rBad := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("x"))
+	rBad.Header.Set("Content-Encoding", "zstd")
+	wBad := httptest.NewRecorder()
+	echo.ServeHTTP(wBad, rBad)
+	if wBad.Code != http.StatusUnsupportedMediaType || wBad.Body.Len() != 0 || wBad.Header().Get("Accept-Encoding") != "gzip,deflate,br" {
+		t.Fatalf("expected 415 empty + Accept-Encoding, got %d body=%q ae=%q", wBad.Code, wBad.Body.String(), wBad.Header().Get("Accept-Encoding"))
+	}
+
+	// Response compression (br preferred over gzip)
+	comp := CompressionMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = w.Write(payload)
+	}))
+	rOut := httptest.NewRequest(http.MethodGet, "/", nil)
+	rOut.Header.Set("Accept-Encoding", "gzip, br")
+	wOut := httptest.NewRecorder()
+	comp.ServeHTTP(wOut, rOut)
+	if wOut.Header().Get("Content-Encoding") != "br" || wOut.Header().Get("Vary") != "accept-encoding" {
+		t.Fatalf("expected br + Vary: accept-encoding, got ce=%q vary=%q", wOut.Header().Get("Content-Encoding"), wOut.Header().Get("Vary"))
+	}
+	dec, _ := io.ReadAll(brotli.NewReader(wOut.Body))
+	if !bytes.Equal(dec, payload) {
+		t.Fatalf("decompressed br mismatch")
+	}
+
+	// Identity response >= 32B still emits lowercase Vary: accept-encoding (then ExpressApp appends ", Origin").
+	wrapped := NewExpressApp(comp, "http://localhost:3000")
+	rID := httptest.NewRequest(http.MethodGet, "/", nil)
+	wID := httptest.NewRecorder()
+	wrapped.ServeHTTP(wID, rID)
+	if wID.Header().Get("Content-Encoding") != "" || wID.Header().Get("Vary") != "accept-encoding, Origin" {
+		t.Fatalf("identity >=32B got ce=%q vary=%q", wID.Header().Get("Content-Encoding"), wID.Header().Get("Vary"))
+	}
+
+	// Small response (< 32B) emits only Vary: Origin (no accept-encoding).
+	small := NewExpressApp(CompressionMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = w.Write([]byte(`{"configured":false}`))
+	})), "http://localhost:3000")
+	rSmall := httptest.NewRequest(http.MethodGet, "/", nil)
+	wSmall := httptest.NewRecorder()
+	small.ServeHTTP(wSmall, rSmall)
+	if wSmall.Header().Get("Vary") != "Origin" {
+		t.Fatalf("small <32B got vary=%q", wSmall.Header().Get("Vary"))
+	}
+}
+
+func TestStaticImagesHandler(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "note.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".secret"), []byte("nope"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h := NewStaticImagesHandler(dir)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/images/note.txt", nil))
+	if rec.Code != 200 || rec.Header().Get("Cache-Control") != "public, max-age=31536000, immutable" ||
+		!strings.Contains(rec.Header().Get("Content-Type"), "charset=utf-8") ||
+		!strings.HasPrefix(rec.Header().Get("ETag"), `W/"`) {
+		t.Fatalf("static ok = %d %v", rec.Code, rec.Header())
+	}
+
+	recDot := httptest.NewRecorder()
+	h.ServeHTTP(recDot, httptest.NewRequest(http.MethodGet, "/images/.secret", nil))
+	if recDot.Code != 404 {
+		t.Fatalf("dotfile should 404, got %d", recDot.Code)
+	}
+
+	recPost := httptest.NewRecorder()
+	h.ServeHTTP(recPost, httptest.NewRequest(http.MethodPost, "/images/note.txt", nil))
+	if recPost.Code != 404 {
+		t.Fatalf("POST static should 404, got %d", recPost.Code)
+	}
+}

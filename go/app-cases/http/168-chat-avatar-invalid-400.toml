@@ -1,0 +1,19 @@
+[request]
+method = "POST"
+path = "/api/chat/conversations/55555555-5555-4555-8555-555555555502/avatar"
+body_base64 = "LS0tLS0tY25jR29QYXJpdHlCb3VuZGFyeTAwMQ0KQ29udGVudC1EaXNwb3NpdGlvbjogZm9ybS1kYXRhOyBuYW1lPSJmaWxlIjsgZmlsZW5hbWU9ImJhZC5zdmciDQpDb250ZW50LVR5cGU6IGltYWdlL3N2Zyt4bWwNCg0KPHN2Zy8+DQotLS0tLS1jbmNHb1Bhcml0eUJvdW5kYXJ5MDAxLS0NCg=="
+
+[request.headers]
+authorization = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyIjp7InVzZXJuYW1lIjoiYWxpY2UiLCJlbWFpbCI6ImFsaWNlQGV4YW1wbGUuY29tIiwiaWQiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMDEifSwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDB9.ZhQmKZiWkm-vQ_Psk1pgHZyJj1P4wbfYAh949YY1Ci4"
+content-type = "multipart/form-data; boundary=----cncGoParityBoundary001"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"

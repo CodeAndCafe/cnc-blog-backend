@@ -1,0 +1,19 @@
+[request]
+method = "POST"
+path = "/api/livekit/webhook"
+body = "{\"event\":\"room_finished\"}"
+
+[request.headers]
+content-type = "application/webhook+json"
+
+[response]
+status = 503
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-origin = "http://localhost:3000"
+cache-control = "private, no-store"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"
