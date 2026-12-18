@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/utilrs"
 )
 
@@ -151,11 +152,13 @@ func snapshotFromSessions(userSessions map[string]presenceSession, checkCutoff b
 	}
 }
 
-// PresenceHub is a thread-safe in-memory store of active foreground presence sessions per user.
+// PresenceHub is a thread-safe store of active foreground presence sessions per user,
+// backed by Valkey when attached with automatic fallback to local memory.
 type PresenceHub struct {
 	mu       sync.RWMutex
 	sessions map[uuid.UUID]map[string]presenceSession
 	ttl      time.Duration
+	redis    *redisclient.Client
 }
 
 // PresenceStore aliases PresenceHub for callers referring to the store by either name.
@@ -181,6 +184,12 @@ func (h *PresenceHub) Heartbeat(userID uuid.UUID, sessionID string, client Prese
 
 // HeartbeatAt is the deterministic variant of Heartbeat using caller-supplied now.
 func (h *PresenceHub) HeartbeatAt(userID uuid.UUID, sessionID string, client PresenceClient, active bool, now time.Time) PresenceTransition {
+	if rc := h.getRedis(); rc != nil {
+		if tr, ok := h.redisHeartbeatAt(rc, userID, sessionID, client, active, now); ok {
+			return tr
+		}
+	}
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -249,6 +258,12 @@ func (h *PresenceHub) RemoveSession(userID uuid.UUID, sessionID string) Presence
 
 // RemoveSessionAt is the deterministic variant of RemoveSession using caller-supplied now.
 func (h *PresenceHub) RemoveSessionAt(userID uuid.UUID, sessionID string, now time.Time) PresenceTransition {
+	if rc := h.getRedis(); rc != nil {
+		if tr, ok := h.redisHeartbeatAt(rc, userID, sessionID, ClientWeb, false, now); ok {
+			return tr
+		}
+	}
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -283,9 +298,57 @@ func (h *PresenceHub) Snapshot(userID uuid.UUID) PresenceSnapshot {
 
 // SnapshotAt is the deterministic variant of Snapshot using caller-supplied now.
 func (h *PresenceHub) SnapshotAt(userID uuid.UUID, now time.Time) PresenceSnapshot {
+	if rc := h.getRedis(); rc != nil {
+		if snap, ok := h.redisSnapshotAt(rc, userID, now); ok {
+			return snap
+		}
+	}
+
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return snapshotFromSessions(h.sessions[userID], true, now, h.ttl)
+}
+
+// Snapshots reads current effective presence snapshots for userIDs in a single batch when backed by Redis.
+func (h *PresenceHub) Snapshots(userIDs []uuid.UUID) map[uuid.UUID]PresenceSnapshot {
+	return h.SnapshotsAt(userIDs, time.Now())
+}
+
+// SnapshotsAt is the deterministic variant of Snapshots using caller-supplied now.
+func (h *PresenceHub) SnapshotsAt(userIDs []uuid.UUID, now time.Time) map[uuid.UUID]PresenceSnapshot {
+	out := make(map[uuid.UUID]PresenceSnapshot, len(userIDs))
+	if h == nil || len(userIDs) == 0 {
+		return out
+	}
+
+	seen := make(map[uuid.UUID]struct{}, len(userIDs))
+	uniqueIDs := make([]uuid.UUID, 0, len(userIDs))
+	for _, uid := range userIDs {
+		if uid == uuid.Nil {
+			continue
+		}
+		if _, dup := seen[uid]; dup {
+			continue
+		}
+		seen[uid] = struct{}{}
+		uniqueIDs = append(uniqueIDs, uid)
+	}
+	if len(uniqueIDs) == 0 {
+		return out
+	}
+
+	if rc := h.getRedis(); rc != nil {
+		if res, ok := h.redisSnapshotsAt(rc, uniqueIDs, now); ok {
+			return res
+		}
+	}
+
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, uid := range uniqueIDs {
+		out[uid] = snapshotFromSessions(h.sessions[uid], true, now, h.ttl)
+	}
+	return out
 }
 
 // SweepExpired expires all sessions older than ttl and returns every user whose presence changed.
@@ -295,6 +358,12 @@ func (h *PresenceHub) SweepExpired() []PresenceTransition {
 
 // SweepExpiredAt is the deterministic variant of SweepExpired using caller-supplied now.
 func (h *PresenceHub) SweepExpiredAt(now time.Time) []PresenceTransition {
+	if rc := h.getRedis(); rc != nil {
+		if transitions, ok := h.redisSweepExpiredAt(rc, now); ok {
+			return transitions
+		}
+	}
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -333,11 +402,23 @@ func (h *PresenceHub) SweepExpiredAt(now time.Time) []PresenceTransition {
 	return transitions
 }
 
-// HydrateTarget provides a callback to hydrate any user/participant slice with a single read lock
+// WithSnapshotReader provides a callback to hydrate any user/participant slice cleanly
 // without introducing a package import cycle between presence and models.
 func (h *PresenceHub) WithSnapshotReader(fn func(lookup func(uuid.UUID) PresenceSnapshot, nowISO string)) {
 	now := time.Now()
 	nowISO := utilrs.FormatJSISO(now)
+	if h.getRedis() != nil {
+		memo := make(map[uuid.UUID]PresenceSnapshot)
+		fn(func(userID uuid.UUID) PresenceSnapshot {
+			if snap, ok := memo[userID]; ok {
+				return snap
+			}
+			snap := h.SnapshotAt(userID, now)
+			memo[userID] = snap
+			return snap
+		}, nowISO)
+		return
+	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	fn(func(userID uuid.UUID) PresenceSnapshot {

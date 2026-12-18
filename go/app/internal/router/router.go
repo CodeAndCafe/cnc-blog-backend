@@ -25,6 +25,7 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/chat"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 )
 
@@ -287,6 +288,15 @@ func InitExpressApp(ctx context.Context) (*middleware.ExpressApp, *state.AppStat
 	st, err := state.BuildState(ctx)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	if st.Redis != nil {
+		st.Realtime.StartRedisBridge(ctx, st.Redis)
+		rc := st.Redis
+		middleware.SetTokenRevocationChecker(func(checkCtx context.Context, jti string) bool {
+			return redisclient.Exists(checkCtx, rc, redisclient.KeyJWTRevoked(jti))
+		})
+	} else {
+		middleware.SetTokenRevocationChecker(nil)
 	}
 	bridge := NewChatBridge()
 	callshandler.SpawnCallReaper(ctx, st, bridge)

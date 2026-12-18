@@ -3,10 +3,14 @@ package redisclient
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9/maintnotifications"
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/config"
@@ -122,5 +126,181 @@ func TestClientRedactionNilSafetyAndPingError(t *testing.T) {
 	defer cancel()
 	if pingErr := c.Ping(pingCtx); pingErr == nil {
 		t.Fatal("expected Ping to unreachable address to return an error")
+	}
+}
+
+func TestKeyBuildersClientIPAndNilFailOpen(t *testing.T) {
+	k1 := KeyPostsList(3, "page=1&limit=10")
+	k2 := KeyPostsList(3, "page=2&limit=10")
+	if k1 == k2 || !strings.HasPrefix(k1, "cnc:v1:posts:v3:list:") {
+		t.Fatalf("unexpected post list keys: %q %q", k1, k2)
+	}
+	if KeyCVDetail("Alice", true) != KeyCVDetail("  alice ", true) {
+		t.Fatal("expected case/whitespace-normalized CV detail key")
+	}
+	cvKey := KeyCVDetail("alice", false)
+	if !strings.HasPrefix(cvKey, "cnc:v1:cv:u:") || strings.Contains(cvKey, ":pv") || !strings.HasSuffix(cvKey, ":p0") {
+		t.Fatalf("CV key must be fixed (non-versioned), got %q", cvKey)
+	}
+	if KeyCVIndex != "cnc:v1:cv:idx" {
+		t.Fatalf("unexpected KeyCVIndex: %q", KeyCVIndex)
+	}
+	if KeyMobileReleaseAndroid != "cnc:v1:mobile:release:android" {
+		t.Fatalf("unexpected KeyMobileReleaseAndroid: %q", KeyMobileReleaseAndroid)
+	}
+	if TTLMobileRelease != 5*time.Minute {
+		t.Fatalf("unexpected TTLMobileRelease: %v", TTLMobileRelease)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/users/login", nil)
+	req.RemoteAddr = "10.0.0.5:43210"
+	if got := ClientIP(req); got != "10.0.0.5" {
+		t.Fatalf("RemoteAddr IP = %q", got)
+	}
+	req.Header.Set("X-Forwarded-For", "invalid-ip, 203.0.113.9")
+	if got := ClientIP(req); got != "10.0.0.5" {
+		t.Fatalf("invalid XFF should fall back to RemoteAddr, got %q", got)
+	}
+	req.Header.Set("X-Forwarded-For", "198.51.100.7, 10.0.0.1")
+	if got := ClientIP(req); got != "198.51.100.7" {
+		t.Fatalf("XFF first IP = %q", got)
+	}
+	req.Header.Set("CF-Connecting-IP", "203.0.113.42")
+	if got := ClientIP(req); got != "203.0.113.42" {
+		t.Fatalf("CF-Connecting-IP = %q", got)
+	}
+
+	ctx := context.Background()
+	if _, ok := GetJSON[CachedUserProfile](ctx, nil, "k"); ok {
+		t.Fatal("expected GetJSON miss on nil client")
+	}
+	if ver := GetVersion(ctx, nil, KeyPostsVersion); ver != 0 {
+		t.Fatalf("expected GetVersion=0 on nil client, got %d", ver)
+	}
+	if Exists(ctx, nil, "k") {
+		t.Fatal("expected Exists=false on nil client")
+	}
+	if acq, ok := SetNX(ctx, nil, "k", "v", time.Second); acq || ok {
+		t.Fatalf("expected SetNX=(false,false) on nil client, got (%v,%v)", acq, ok)
+	}
+	release, run := AcquireLock(ctx, nil, "job", "inst", time.Second)
+	if !run {
+		t.Fatal("expected AcquireLock fail-open run=true on nil client")
+	}
+	release()
+
+	rec := httptest.NewRecorder()
+	if !EnforceRateLimit(rec, req, nil, "login:ip", "127.0.0.1", 1, time.Minute) || rec.Code != 200 {
+		t.Fatalf("expected EnforceRateLimit fail-open allow on nil client, code=%d", rec.Code)
+	}
+}
+
+func TestRedisPrimitivesIntegration(t *testing.T) {
+	redisURL := strings.TrimSpace(os.Getenv("TEST_REDIS_URL"))
+	if redisURL == "" {
+		t.Skip("TEST_REDIS_URL not set; skipping Redis integration test")
+	}
+	rc, err := New(config.RedisConfig{URL: redisURL})
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	ctx := context.Background()
+	t.Cleanup(func() {
+		_ = rc.Raw().FlushDB(context.Background()).Err()
+		_ = rc.Close()
+	})
+	if err := rc.Raw().FlushDB(ctx).Err(); err != nil {
+		t.Fatalf("FlushDB failed: %v", err)
+	}
+
+	// Posts cache strictly 7 days; public CV cache indefinite (TTL = -1).
+	postKey := KeyPostsList(GetVersion(ctx, rc, KeyPostsVersion), "page=1&limit=5")
+	SetJSONExact(ctx, rc, postKey, map[string]int{"total": 5}, TTLPosts)
+	postTTL, err := rc.Raw().TTL(ctx, postKey).Result()
+	if err != nil || postTTL <= 0 || postTTL > TTLPosts {
+		t.Fatalf("unexpected postTTL: %v (err=%v)", postTTL, err)
+	}
+
+	cvKey := KeyCVDetail("Alice", false)
+	uid := uuid.Must(uuid.NewV7())
+	SetJSONExact(ctx, rc, cvKey, CachedUserProfile{ID: uid, Username: "Alice"}, TTLCV)
+	cvTTL, err := rc.Raw().TTL(ctx, cvKey).Result()
+	if err != nil || cvTTL != -1 {
+		t.Fatalf("expected indefinite CV TTL=-1, got %v (err=%v)", cvTTL, err)
+	}
+	gotCV, ok := GetJSON[CachedUserProfile](ctx, rc, cvKey)
+	if !ok || gotCV.ID != uid || gotCV.Username != "Alice" {
+		t.Fatalf("GetJSON(cvKey) = (%+v, %v)", gotCV, ok)
+	}
+
+	// Version bump + MGetStrings.
+	BumpVersion(ctx, rc, KeyPostsVersion)
+	if v := GetVersion(ctx, rc, KeyPostsVersion); v != 1 {
+		t.Fatalf("expected KeyPostsVersion=1, got %d", v)
+	}
+	mvals, ok := MGetStrings(ctx, rc, []string{cvKey, "cnc:v1:missing"})
+	if !ok || len(mvals) != 2 || mvals[0] == nil || mvals[1] != nil {
+		t.Fatalf("unexpected MGetStrings result: ok=%v vals=%v", ok, mvals)
+	}
+
+	// GetDelString one-time consume & SetNX idempotency.
+	if !SetString(ctx, rc, KeyOIDCState("state1"), "verifier1", time.Minute) {
+		t.Fatal("SetString failed")
+	}
+	if v, ok := GetDelString(ctx, rc, KeyOIDCState("state1")); !ok || v != "verifier1" {
+		t.Fatalf("GetDelString #1 = (%q, %v)", v, ok)
+	}
+	if v, ok := GetDelString(ctx, rc, KeyOIDCState("state1")); ok || v != "" {
+		t.Fatalf("GetDelString #2 expected miss, got (%q, %v)", v, ok)
+	}
+
+	if acq, ok := SetNX(ctx, rc, KeyLiveKitEvent("evt-1"), "1", time.Minute); !ok || !acq {
+		t.Fatalf("SetNX #1 = (%v, %v)", acq, ok)
+	}
+	if acq, ok := SetNX(ctx, rc, KeyLiveKitEvent("evt-1"), "1", time.Minute); !ok || acq {
+		t.Fatalf("SetNX #2 expected duplicate, got (%v, %v)", acq, ok)
+	}
+
+	// Distributed lock mutual exclusion & release.
+	rel1, run1 := AcquireLock(ctx, rc, "call_reaper", "inst-a", 10*time.Second)
+	_, run2 := AcquireLock(ctx, rc, "call_reaper", "inst-b", 10*time.Second)
+	if !run1 || run2 {
+		t.Fatalf("expected lock exclusion (run1=%v run2=%v)", run1, run2)
+	}
+	rel1()
+	rel3, run3 := AcquireLock(ctx, rc, "call_reaper", "inst-b", 10*time.Second)
+	if !run3 {
+		t.Fatal("expected inst-b to acquire lock after release")
+	}
+	rel3()
+
+	// Sliding window rate limiter including two calls at identical timestamp.
+	now := time.Now().UTC()
+	rlKey := KeyRateLimit("test", "user-1")
+	if _, allow, used := AllowSlidingWindow(ctx, rc, rlKey, 2, 10*time.Second, now); !used || !allow {
+		t.Fatalf("sliding #1 = (allow=%v used=%v)", allow, used)
+	}
+	if _, allow, used := AllowSlidingWindow(ctx, rc, rlKey, 2, 10*time.Second, now); !used || !allow {
+		t.Fatalf("sliding #2 same-ms = (allow=%v used=%v)", allow, used)
+	}
+	if retryMs, allow, used := AllowSlidingWindow(ctx, rc, rlKey, 2, 10*time.Second, now); !used || allow || retryMs == 0 {
+		t.Fatalf("sliding #3 expected block, got (retry=%d allow=%v used=%v)", retryMs, allow, used)
+	}
+
+	// Distributed sticker limiter cooldown & burst.
+	if _, allow, used := AllowSticker(ctx, rc, uid.String(), "conv-1", 400*time.Millisecond, 10*time.Second, 3, now); !used || !allow {
+		t.Fatalf("sticker #1 failed: allow=%v used=%v", allow, used)
+	}
+	if retryMs, allow, _ := AllowSticker(ctx, rc, uid.String(), "conv-1", 400*time.Millisecond, 10*time.Second, 3, now.Add(200*time.Millisecond)); allow || retryMs != 200 {
+		t.Fatalf("sticker cooldown = (%d, %v), want (200, false)", retryMs, allow)
+	}
+	if _, allow, _ := AllowSticker(ctx, rc, uid.String(), "conv-1", 400*time.Millisecond, 10*time.Second, 3, now.Add(400*time.Millisecond)); !allow {
+		t.Fatal("sticker #2 at 400ms expected allowed")
+	}
+	if _, allow, _ := AllowSticker(ctx, rc, uid.String(), "conv-1", 400*time.Millisecond, 10*time.Second, 3, now.Add(800*time.Millisecond)); !allow {
+		t.Fatal("sticker #3 at 800ms expected allowed")
+	}
+	if retryMs, allow, _ := AllowSticker(ctx, rc, uid.String(), "conv-1", 400*time.Millisecond, 10*time.Second, 3, now.Add(1200*time.Millisecond)); allow || retryMs < 8000 {
+		t.Fatalf("sticker burst cap = (%d, %v), want retry >= 8000", retryMs, allow)
 	}
 }

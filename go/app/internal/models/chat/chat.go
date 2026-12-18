@@ -741,9 +741,27 @@ func PersonalizeReactionSummaries(summaries []ChatReactionSummaryJSON, viewerID 
 }
 
 // HydrateParticipants overlays live IsOnline, OnlineClients, and fresh LastSeenAt onto participant DTOs
-// under a single read lock via hub.WithSnapshotReader (preserving persisted LastSeenAt for offline users).
+// using batched snapshot retrieval when multiple users are hydrated.
 func HydrateParticipants(hub *presence.PresenceHub, participants []ChatParticipantJSON) {
 	if hub == nil || len(participants) == 0 {
+		return
+	}
+	if len(participants) > 1 {
+		ids := make([]uuid.UUID, len(participants))
+		for i := range participants {
+			ids[i] = participants[i].ID
+		}
+		snaps := hub.Snapshots(ids)
+		nowISO := base.FormatJSISO(time.Now())
+		for i := range participants {
+			snap := snaps[participants[i].ID]
+			participants[i].IsOnline = snap.IsOnline
+			participants[i].OnlineClients = cloneNonNilStrings(snap.OnlineClients)
+			if snap.IsOnline {
+				ts := nowISO
+				participants[i].LastSeenAt = &ts
+			}
+		}
 		return
 	}
 	hub.WithSnapshotReader(func(lookup func(uuid.UUID) presence.PresenceSnapshot, nowISO string) {
@@ -760,9 +778,31 @@ func HydrateParticipants(hub *presence.PresenceHub, participants []ChatParticipa
 }
 
 // HydrateParticipantsMap overlays live presence onto every conversation member list in a batch map
-// under a single read lock via hub.WithSnapshotReader.
+// using a single batched snapshot lookup across all unique user IDs.
 func HydrateParticipantsMap(hub *presence.PresenceHub, m map[uuid.UUID][]ChatParticipantJSON) {
 	if hub == nil || len(m) == 0 {
+		return
+	}
+	ids := make([]uuid.UUID, 0)
+	for _, participants := range m {
+		for i := range participants {
+			ids = append(ids, participants[i].ID)
+		}
+	}
+	if len(ids) > 1 {
+		snaps := hub.Snapshots(ids)
+		nowISO := base.FormatJSISO(time.Now())
+		for _, participants := range m {
+			for i := range participants {
+				snap := snaps[participants[i].ID]
+				participants[i].IsOnline = snap.IsOnline
+				participants[i].OnlineClients = cloneNonNilStrings(snap.OnlineClients)
+				if snap.IsOnline {
+					ts := nowISO
+					participants[i].LastSeenAt = &ts
+				}
+			}
+		}
 		return
 	}
 	hub.WithSnapshotReader(func(lookup func(uuid.UUID) presence.PresenceSnapshot, nowISO string) {
@@ -781,9 +821,27 @@ func HydrateParticipantsMap(hub *presence.PresenceHub, m map[uuid.UUID][]ChatPar
 }
 
 // HydrateDirectoryUsers overlays live IsOnline, OnlineClients, and fresh LastSeenAt onto user directory DTOs
-// under a single read lock via hub.WithSnapshotReader (preserving persisted LastSeenAt for offline users).
+// using batched snapshot retrieval when multiple users are hydrated.
 func HydrateDirectoryUsers(hub *presence.PresenceHub, users []ChatUserDirectoryJSON) {
 	if hub == nil || len(users) == 0 {
+		return
+	}
+	if len(users) > 1 {
+		ids := make([]uuid.UUID, len(users))
+		for i := range users {
+			ids[i] = users[i].ID
+		}
+		snaps := hub.Snapshots(ids)
+		nowISO := base.FormatJSISO(time.Now())
+		for i := range users {
+			snap := snaps[users[i].ID]
+			users[i].IsOnline = snap.IsOnline
+			users[i].OnlineClients = cloneNonNilStrings(snap.OnlineClients)
+			if snap.IsOnline {
+				ts := nowISO
+				users[i].LastSeenAt = &ts
+			}
+		}
 		return
 	}
 	hub.WithSnapshotReader(func(lookup func(uuid.UUID) presence.PresenceSnapshot, nowISO string) {

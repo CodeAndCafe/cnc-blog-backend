@@ -21,6 +21,7 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/post"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 )
 
@@ -270,6 +271,9 @@ func createPostComment(w http.ResponseWriter, r *http.Request, st *state.AppStat
 		appErr.WriteResponse(w)
 		return
 	}
+	if !redisclient.EnforceRateLimit(w, r, st.Redis, "comment:user", authUser.ID.String(), 20, time.Minute) {
+		return
+	}
 	body, appErr := apperr.DecodeAppJSON[createCommentRequest](r)
 	if appErr != nil {
 		appErr.WriteResponse(w)
@@ -473,6 +477,7 @@ func createPostComment(w http.ResponseWriter, r *http.Request, st *state.AppStat
 			cErr.WriteResponse(w)
 			return
 		}
+		redisclient.SetUint64(ctx, st.Redis, redisclient.KeyNotifUnread(n.RecipientUserID), unread, redisclient.TTLUnread)
 		nid := n.ID
 		st.Realtime.PublishNotification(realtime.NotificationStreamEvent{
 			RecipientUserID: n.RecipientUserID,
@@ -706,6 +711,7 @@ func toggleCommentLike(w http.ResponseWriter, r *http.Request, st *state.AppStat
 					cErr.WriteResponse(w)
 					return
 				}
+				redisclient.SetUint64(ctx, st.Redis, redisclient.KeyNotifUnread(notif.RecipientUserID), unread, redisclient.TTLUnread)
 				nid := notif.ID
 				st.Realtime.PublishNotification(realtime.NotificationStreamEvent{
 					RecipientUserID: notif.RecipientUserID,

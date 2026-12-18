@@ -2,6 +2,7 @@ package systemupload
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -62,6 +63,7 @@ func buildTestApp(t *testing.T, st *state.AppState) *middleware.ExpressApp {
 	)
 	mux.Handle("GET /health", jsonHandler)
 	mux.Handle("GET /health/ready", jsonHandler)
+	mux.Handle("GET /api/mobile-app/release", jsonHandler)
 	mux.Handle("/api/about", jsonHandler)
 	mux.Handle("/api/about/{rest...}", jsonHandler)
 
@@ -920,5 +922,180 @@ func TestHealthReadyEndpoint(t *testing.T) {
 	}
 	if strings.Contains(degRec.Body.String(), "127.0.0.1") || strings.Contains(degRec.Body.String(), "secret") {
 		t.Fatalf("degraded body leaked internal host or secret: %q", degRec.Body.String())
+	}
+}
+
+func TestMobileAppReleaseEndpoint(t *testing.T) {
+	// 1. S3 disabled -> 404
+	stNoS3 := newTestState(t, t.TempDir(), nil, nil)
+	appNoS3 := buildTestApp(t, stNoS3)
+	recNoS3 := httptest.NewRecorder()
+	appNoS3.ServeHTTP(recNoS3, httptest.NewRequest(http.MethodGet, "/api/mobile-app/release", nil))
+	if recNoS3.Code != http.StatusNotFound {
+		t.Fatalf("S3 disabled status = %d, want 404", recNoS3.Code)
+	}
+
+	// 2. Mock S3 server scenarios
+	var mu sync.Mutex
+	s3Requests := 0
+	s3Mode := "ok"
+	const prettyManifest = "{\n  \"versionName\": \"1.2.2\",\n  \"versionCode\": 8\n}"
+	const wantCompacted = `{"versionName":"1.2.2","versionCode":8}`
+
+	mockS3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		s3Requests++
+		mode := s3Mode
+		mu.Unlock()
+
+		if r.Method != http.MethodGet || r.RequestURI != "/cnc-blog/releases/android/latest.json" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		switch mode {
+		case "not_found":
+			w.WriteHeader(http.StatusNotFound)
+		case "invalid":
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "not-json")
+		default:
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, prettyManifest)
+		}
+	}))
+	defer mockS3.Close()
+
+	s3Cfg := config.S3Config{
+		Endpoint:        mockS3.URL,
+		PublicURL:       "https://s3.codeandcafe.com/cnc-blog",
+		Bucket:          "cnc-blog",
+		ChatBucket:      "cnc-blog-chat",
+		Region:          "us-east-1",
+		AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+		SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+	}
+	s3Client, err := s3.NewS3Client(s3Cfg)
+	if err != nil {
+		t.Fatalf("NewS3Client: %v", err)
+	}
+
+	// Without Redis attached: test GET 200, Cache-Control, ETag, 304, HEAD, 404, 502
+	st := newTestState(t, t.TempDir(), nil, s3Client)
+	app := buildTestApp(t, st)
+
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/mobile-app/release", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/mobile-app/release status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+	}
+	if rec.Body.String() != wantCompacted {
+		t.Fatalf("body = %q, want %q", rec.Body.String(), wantCompacted)
+	}
+	if gotCC := rec.Header().Get("Cache-Control"); gotCC != mobileReleaseCacheControl {
+		t.Fatalf("Cache-Control = %q, want %q", gotCC, mobileReleaseCacheControl)
+	}
+	etag := rec.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("expected non-empty ETag on GET /api/mobile-app/release")
+	}
+
+	condReq := httptest.NewRequest(http.MethodGet, "/api/mobile-app/release", nil)
+	condReq.Header.Set("If-None-Match", etag)
+	condRec := httptest.NewRecorder()
+	app.ServeHTTP(condRec, condReq)
+	if condRec.Code != http.StatusNotModified || condRec.Body.Len() != 0 {
+		t.Fatalf("If-None-Match = %d len=%d, want 304 empty body", condRec.Code, condRec.Body.Len())
+	}
+
+	headRec := httptest.NewRecorder()
+	app.ServeHTTP(headRec, httptest.NewRequest(http.MethodHead, "/api/mobile-app/release", nil))
+	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 {
+		t.Fatalf("HEAD = %d len=%d, want 200 empty body", headRec.Code, headRec.Body.Len())
+	}
+	if headRec.Header().Get("ETag") != etag {
+		t.Fatalf("HEAD ETag = %q, want %q", headRec.Header().Get("ETag"), etag)
+	}
+	if headRec.Header().Get("Content-Length") != fmt.Sprintf("%d", len(wantCompacted)) {
+		t.Fatalf("HEAD Content-Length = %q, want %d", headRec.Header().Get("Content-Length"), len(wantCompacted))
+	}
+
+	// S3 404 -> 404; S3 invalid JSON -> 502
+	mu.Lock()
+	s3Mode = "not_found"
+	mu.Unlock()
+	nfRec := httptest.NewRecorder()
+	app.ServeHTTP(nfRec, httptest.NewRequest(http.MethodGet, "/api/mobile-app/release", nil))
+	if nfRec.Code != http.StatusNotFound {
+		t.Fatalf("S3 404 status = %d, want 404", nfRec.Code)
+	}
+
+	mu.Lock()
+	s3Mode = "invalid"
+	mu.Unlock()
+	badRec := httptest.NewRecorder()
+	app.ServeHTTP(badRec, httptest.NewRequest(http.MethodGet, "/api/mobile-app/release", nil))
+	if badRec.Code != http.StatusBadGateway {
+		t.Fatalf("S3 invalid JSON status = %d, want 502", badRec.Code)
+	}
+
+	// 3. Redis-backed caching check (when TEST_REDIS_URL is configured)
+	testRedisURL := strings.TrimSpace(os.Getenv("TEST_REDIS_URL"))
+	if testRedisURL == "" {
+		return
+	}
+	rc, rErr := redisclient.New(config.RedisConfig{URL: testRedisURL})
+	if rErr != nil {
+		t.Fatalf("redisclient.New failed: %v", rErr)
+	}
+	t.Cleanup(func() {
+		_ = rc.Close()
+	})
+
+	bgCtx := context.Background()
+	redisclient.Delete(bgCtx, rc, redisclient.KeyMobileReleaseAndroid)
+	t.Cleanup(func() {
+		redisclient.Delete(bgCtx, rc, redisclient.KeyMobileReleaseAndroid)
+	})
+
+	mu.Lock()
+	s3Mode = "ok"
+	s3Requests = 0
+	mu.Unlock()
+
+	stRedis := newTestState(t, t.TempDir(), nil, s3Client)
+	stRedis.Redis = rc
+	appRedis := buildTestApp(t, stRedis)
+
+	firstRec := httptest.NewRecorder()
+	appRedis.ServeHTTP(firstRec, httptest.NewRequest(http.MethodGet, "/api/mobile-app/release", nil))
+	if firstRec.Code != http.StatusOK || firstRec.Body.String() != wantCompacted {
+		t.Fatalf("first Redis GET = %d body=%q, want 200 %q", firstRec.Code, firstRec.Body.String(), wantCompacted)
+	}
+	mu.Lock()
+	afterFirst := s3Requests
+	mu.Unlock()
+	if afterFirst != 1 {
+		t.Fatalf("after first GET, s3Requests = %d, want 1", afterFirst)
+	}
+
+	ttl, ttlErr := rc.Raw().TTL(bgCtx, redisclient.KeyMobileReleaseAndroid).Result()
+	if ttlErr != nil {
+		t.Fatalf("Redis TTL check failed: %v", ttlErr)
+	}
+	if ttl < time.Second || ttl > redisclient.TTLMobileRelease {
+		t.Fatalf("cached TTL = %v, want between 1s and %v", ttl, redisclient.TTLMobileRelease)
+	}
+
+	secondRec := httptest.NewRecorder()
+	appRedis.ServeHTTP(secondRec, httptest.NewRequest(http.MethodGet, "/api/mobile-app/release", nil))
+	if secondRec.Code != http.StatusOK || secondRec.Body.String() != wantCompacted {
+		t.Fatalf("second Redis GET = %d body=%q, want 200 %q", secondRec.Code, secondRec.Body.String(), wantCompacted)
+	}
+	mu.Lock()
+	afterSecond := s3Requests
+	mu.Unlock()
+	if afterSecond != 1 {
+		t.Fatalf("second GET hit S3 (s3Requests = %d, want 1)", afterSecond)
 	}
 }

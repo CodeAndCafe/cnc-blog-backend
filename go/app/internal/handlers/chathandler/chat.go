@@ -27,6 +27,7 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/presence"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/stickers"
 )
@@ -571,7 +572,98 @@ func BroadcastAndLoadConversationWithClient(
 	if appErr != nil {
 		return chat.ChatConversationViewJSON{}, appErr
 	}
+	if kind == "message_created" && st != nil && st.Redis != nil {
+		for _, uid := range memberIDs {
+			redisclient.SetUint64(ctx, st.Redis, redisclient.KeyChatUnread(uid), unreadMap[uid].Total, redisclient.TTLUnread)
+		}
+	}
 	return publishConversationEvents(st.Realtime, conv, members, unreadMap, callerID, kind, message), nil
+}
+
+func cachedConversationPeerIDs(
+	ctx context.Context,
+	st *state.AppState,
+	q base.DBTX,
+	userID uuid.UUID,
+) ([]uuid.UUID, *apperr.AppError) {
+	if st != nil && st.Redis != nil {
+		if cached, ok := redisclient.GetJSON[[]uuid.UUID](ctx, st.Redis, redisclient.KeyChatPeers(userID)); ok {
+			if cached == nil {
+				return []uuid.UUID{}, nil
+			}
+			return cached, nil
+		}
+	}
+	ids, appErr := chat.ListConversationPeerIDsClient(ctx, q, userID)
+	if appErr != nil {
+		return nil, appErr
+	}
+	if ids == nil {
+		ids = []uuid.UUID{}
+	}
+	if st != nil && st.Redis != nil {
+		redisclient.SetJSON(ctx, st.Redis, redisclient.KeyChatPeers(userID), ids, redisclient.TTLChatPeers)
+	}
+	return ids, nil
+}
+
+func invalidateChatPeers(ctx context.Context, st *state.AppState, userIDs ...uuid.UUID) {
+	if st == nil || st.Redis == nil || len(userIDs) == 0 {
+		return
+	}
+	seen := make(map[uuid.UUID]struct{}, len(userIDs))
+	keys := make([]string, 0, len(userIDs))
+	for _, uid := range userIDs {
+		if uid == uuid.Nil {
+			continue
+		}
+		if _, dup := seen[uid]; dup {
+			continue
+		}
+		seen[uid] = struct{}{}
+		keys = append(keys, redisclient.KeyChatPeers(uid))
+	}
+	redisclient.Delete(ctx, st.Redis, keys...)
+}
+
+func cachedTotalUnread(
+	ctx context.Context,
+	st *state.AppState,
+	q base.DBTX,
+	userID uuid.UUID,
+) (uint64, *apperr.AppError) {
+	if st != nil && st.Redis != nil {
+		if cached, ok := redisclient.GetUint64(ctx, st.Redis, redisclient.KeyChatUnread(userID)); ok {
+			return cached, nil
+		}
+	}
+	total, appErr := chat.CountTotalUnreadClient(ctx, q, userID)
+	if appErr != nil {
+		return 0, appErr
+	}
+	if st != nil && st.Redis != nil {
+		redisclient.SetUint64(ctx, st.Redis, redisclient.KeyChatUnread(userID), total, redisclient.TTLUnread)
+	}
+	return total, nil
+}
+
+func invalidateChatUnread(ctx context.Context, st *state.AppState, userIDs ...uuid.UUID) {
+	if st == nil || st.Redis == nil || len(userIDs) == 0 {
+		return
+	}
+	seen := make(map[uuid.UUID]struct{}, len(userIDs))
+	keys := make([]string, 0, len(userIDs))
+	for _, uid := range userIDs {
+		if uid == uuid.Nil {
+			continue
+		}
+		if _, dup := seen[uid]; dup {
+			continue
+		}
+		seen[uid] = struct{}{}
+		keys = append(keys, redisclient.KeyChatUnread(uid))
+	}
+	redisclient.Delete(ctx, st.Redis, keys...)
 }
 
 func broadcastAndLoadConversation(

@@ -11,6 +11,7 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/chat"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 )
 
@@ -54,7 +55,7 @@ func listConversations(w http.ResponseWriter, r *http.Request, st *state.AppStat
 		return appErr
 	}
 	chat.HydrateParticipantsMap(st.Presence, membersMap)
-	totalUnread, appErr := chat.CountTotalUnreadClient(ctx, conn, authUser.ID)
+	totalUnread, appErr := cachedTotalUnread(ctx, st, conn, authUser.ID)
 	if appErr != nil {
 		return appErr
 	}
@@ -124,6 +125,9 @@ func createOrGetDirect(w http.ResponseWriter, r *http.Request, st *state.AppStat
 	convID, created, appErr := chat.FindOrCreateDirect(ctx, st.DB, authUser.ID, peer.ID)
 	if appErr != nil {
 		return appErr
+	}
+	if created {
+		invalidateChatPeers(ctx, st, authUser.ID, peer.ID)
 	}
 
 	var conversation chat.ChatConversationViewJSON
@@ -213,6 +217,10 @@ func createGroup(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 	if appErr != nil {
 		return appErr
 	}
+	groupPeers := make([]uuid.UUID, 0, 1+len(validOthers))
+	groupPeers = append(groupPeers, authUser.ID)
+	groupPeers = append(groupPeers, validOthers...)
+	invalidateChatPeers(ctx, st, groupPeers...)
 	conversation, appErr := broadcastAndLoadConversation(ctx, st, convID, authUser.ID, "conversation_created", nil)
 	if appErr != nil {
 		return appErr
@@ -296,6 +304,12 @@ func addGroupMembers(w http.ResponseWriter, r *http.Request, st *state.AppState)
 		if appErr := chat.AddMembers(ctx, st.DB, convID, newIDs); appErr != nil {
 			return appErr
 		}
+		allPeers := make([]uuid.UUID, 0, len(existingMembers)+len(newIDs))
+		for i := range existingMembers {
+			allPeers = append(allPeers, existingMembers[i].ID)
+		}
+		allPeers = append(allPeers, newIDs...)
+		invalidateChatPeers(ctx, st, allPeers...)
 	}
 
 	conversation, appErr := broadcastAndLoadConversation(ctx, st, convID, authUser.ID, "conversation_updated", nil)
@@ -458,6 +472,7 @@ func markConversationRead(w http.ResponseWriter, r *http.Request, st *state.AppS
 	if appErr != nil {
 		return appErr
 	}
+	redisclient.SetUint64(ctx, st.Redis, redisclient.KeyChatUnread(authUser.ID), callerTotalUnread, redisclient.TTLUnread)
 	lastReadISO := base.FormatJSISO(*readAt)
 
 	if st.Realtime != nil {

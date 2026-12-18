@@ -1,0 +1,149 @@
+package redisclient
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+const (
+	// TTLPosts caps cached public post feeds and detail responses at strictly 1 week.
+	TTLPosts = 7 * 24 * time.Hour
+
+	// TTLCategories caps cached category autocomplete queries.
+	TTLCategories = 24 * time.Hour
+
+	// TTLCV keeps public CV caches indefinitely (TTL = 0) until CV/author content changes.
+	TTLCV time.Duration = 0
+
+	// TTLUserProfile caches user profile / avatar metadata briefly across posts, profile, and chat.
+	TTLUserProfile = 10 * time.Minute
+
+	// TTLChatPeers caches conversation peer IDs used on foreground presence broadcasts.
+	TTLChatPeers = 2 * time.Minute
+
+	// TTLUnread caches per-user chat and notification unread counters between mutations.
+	TTLUnread = 60 * time.Second
+
+	// TTLLiveKitEvent deduplicates retried LiveKit webhook events.
+	TTLLiveKitEvent = 10 * time.Minute
+
+	// TTLOIDCState bounds short-lived server-side PKCE verification entries.
+	TTLOIDCState = 10 * time.Minute
+
+	// TTLMobileRelease caps the cached Android release manifest (matches S3 max-age=300).
+	TTLMobileRelease = 5 * time.Minute
+
+	// DefaultOpTimeout bounds short cache, lock, and rate-limit Redis operations.
+	DefaultOpTimeout = 1 * time.Second
+
+	// KeyPostsVersion tracks post feed/detail/category cache epoch (no TTL so volatile-lru never evicts it).
+	KeyPostsVersion = "cnc:v1:posts:ver"
+
+	// KeyCVIndex caches GET /api/cv indefinitely until any public CV changes.
+	KeyCVIndex = "cnc:v1:cv:idx"
+
+	// KeyMobileReleaseAndroid caches GET /api/mobile-app/release JSON fetched from S3.
+	KeyMobileReleaseAndroid = "cnc:v1:mobile:release:android"
+
+	// KeyPresenceActive indexes users currently holding foreground presence sessions.
+	KeyPresenceActive = "cnc:v1:presence:active"
+)
+
+// CachedUserProfile stores non-sensitive user profile and avatar fields in Valkey (never password hashes).
+type CachedUserProfile struct {
+	ID             uuid.UUID `json:"id"`
+	Username       string    `json:"username"`
+	Email          string    `json:"email"`
+	FullName       string    `json:"fullName"`
+	AvatarImageURL string    `json:"avatarImageUrl"`
+}
+
+func hashSegment(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:16])
+}
+
+// KeyPostsList builds the versioned cache key for GET /api/posts queries.
+func KeyPostsList(ver uint64, rawQuery string) string {
+	return fmt.Sprintf("cnc:v1:posts:v%d:list:%s", ver, hashSegment(rawQuery))
+}
+
+// KeyPostDetail builds the versioned cache key for GET /api/posts/{slug}.
+func KeyPostDetail(ver uint64, slug string) string {
+	return fmt.Sprintf("cnc:v1:posts:v%d:slug:%s", ver, hashSegment(strings.TrimSpace(slug)))
+}
+
+// KeyCategories builds the versioned cache key for GET /api/categories/{slug}.
+func KeyCategories(ver uint64, pattern string) string {
+	return fmt.Sprintf("cnc:v1:cats:v%d:%s", ver, hashSegment(pattern))
+}
+
+// KeyCVDetail builds the fixed cache key for public GET /api/cv/{username} without incrementing version keys.
+func KeyCVDetail(username string, includePosts bool) string {
+	p := 0
+	if includePosts {
+		p = 1
+	}
+	norm := strings.ToLower(strings.TrimSpace(username))
+	return fmt.Sprintf("cnc:v1:cv:u:%s:p%d", hashSegment(norm), p)
+}
+
+// KeyUserProfile builds the cache key for user profile / avatar metadata.
+func KeyUserProfile(userID uuid.UUID) string {
+	return "cnc:v1:user:" + userID.String()
+}
+
+// KeyChatPeers builds the cache key for a user's conversation peer IDs.
+func KeyChatPeers(userID uuid.UUID) string {
+	return "cnc:v1:chat:peers:" + userID.String()
+}
+
+// KeyChatUnread builds the cache key for a user's total unread chat count.
+func KeyChatUnread(userID uuid.UUID) string {
+	return "cnc:v1:chat:unread:" + userID.String()
+}
+
+// KeyNotifUnread builds the cache key for a user's unread notification count.
+func KeyNotifUnread(userID uuid.UUID) string {
+	return "cnc:v1:notif:unread:" + userID.String()
+}
+
+// KeyRateLimit builds a sliding-window rate-limit key for a route and subject.
+func KeyRateLimit(route, subject string) string {
+	return "cnc:v1:rl:" + route + ":" + hashSegment(subject)
+}
+
+// KeyStickerRateLimit builds the per-(userID, conversationID) sticker rate-limit key.
+func KeyStickerRateLimit(userID, convID string) string {
+	return "cnc:v1:rl:sticker:" + userID + ":" + convID
+}
+
+// KeyPresenceUser builds the per-user foreground presence hash key.
+func KeyPresenceUser(userID uuid.UUID) string {
+	return "cnc:v1:presence:u:" + userID.String()
+}
+
+// KeyLock builds a distributed lock key for background sweepers.
+func KeyLock(name string) string {
+	return "cnc:v1:lock:" + name
+}
+
+// KeyLiveKitEvent builds the idempotency key for processed LiveKit webhook events.
+func KeyLiveKitEvent(eventID string) string {
+	return "cnc:v1:lk:evt:" + hashSegment(eventID)
+}
+
+// KeyJWTRevoked builds the revocation key for a logged-out JWT jti.
+func KeyJWTRevoked(jti string) string {
+	return "cnc:v1:jwt:revoked:" + jti
+}
+
+// KeyOIDCState builds the short-lived server-side PKCE state key.
+func KeyOIDCState(csrfState string) string {
+	return "cnc:v1:oidc:state:" + csrfState
+}

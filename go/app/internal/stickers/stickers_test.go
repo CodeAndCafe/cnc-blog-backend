@@ -181,3 +181,31 @@ func TestRateLimiterCooldownAndBurst(t *testing.T) {
 		t.Fatal("at 10400ms should be allowed")
 	}
 }
+
+func TestStickerRateLimiterDistributedHookAndFallback(t *testing.T) {
+	limiter := NewStickerRateLimiter()
+	t0 := time.Unix(1_790_000_000, 0).UTC()
+
+	var calls int
+	useDistributed := true
+	limiter.SetDistributedLimiter(func(userID, conversationID string, now time.Time) (uint64, bool, bool) {
+		calls++
+		if !useDistributed {
+			return 0, true, false
+		}
+		return 350, false, true
+	})
+
+	if retry, ok := limiter.CheckAndRecordAt("u1", "c1", t0); ok || retry != 350 || calls != 1 {
+		t.Fatalf("distributed delegation = (%d, %v, calls=%d), want (350, false, 1)", retry, ok, calls)
+	}
+
+	// When distributed hook returns ok=false (fail-open), falls back to local in-memory state.
+	useDistributed = false
+	if retry, ok := limiter.CheckAndRecordAt("u1", "c1", t0); !ok || retry != 0 {
+		t.Fatalf("fallback #1 = (%d, %v), want (0, true)", retry, ok)
+	}
+	if retry, ok := limiter.CheckAndRecordAt("u1", "c1", t0.Add(100*time.Millisecond)); ok || retry != 300 {
+		t.Fatalf("fallback #2 cooldown = (%d, %v), want (300, false)", retry, ok)
+	}
+}

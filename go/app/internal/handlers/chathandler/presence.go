@@ -11,10 +11,10 @@ import (
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
-	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/chat"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/presence"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 )
 
@@ -102,7 +102,7 @@ func broadcastPresenceUpdate(
 	}
 	recipients := []uuid.UUID{subjectUserID}
 	if st.DB != nil {
-		ids, appErr := chat.ListConversationPeerIDs(ctx, st.DB, subjectUserID)
+		ids, appErr := cachedConversationPeerIDs(ctx, st, st.DB, subjectUserID)
 		if appErr != nil {
 			slog.Warn("Failed resolving conversation peers for presence_updated broadcast",
 				"user_id", subjectUserID,
@@ -121,6 +121,18 @@ func sweepExpiredPresence(ctx context.Context, st *state.AppState) {
 	if st == nil || st.Presence == nil {
 		return
 	}
+	owner := ""
+	if st.Realtime != nil {
+		owner = st.Realtime.InstanceID()
+	}
+	if owner == "" {
+		owner = "presence-sweeper"
+	}
+	release, run := redisclient.AcquireLock(ctx, st.Redis, "presence_sweeper", owner, 12*time.Second)
+	if !run {
+		return
+	}
+	defer release()
 	transitions := st.Presence.SweepExpired()
 	if len(transitions) == 0 {
 		return
@@ -356,7 +368,7 @@ func getPresence(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 
 	targetIDs := explicitIDs
 	if !hasExplicit {
-		targetIDs, appErr = chat.ListConversationPeerIDsClient(ctx, conn, authUser.ID)
+		targetIDs, appErr = cachedConversationPeerIDs(ctx, st, conn, authUser.ID)
 		if appErr != nil {
 			return appErr
 		}
@@ -368,9 +380,11 @@ func getPresence(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 
 	presenceMap := make(map[string]presenceItemJSON, len(targetIDs))
 	if st.Presence != nil {
-		st.Presence.WithSnapshotReader(func(lookup func(uuid.UUID) presence.PresenceSnapshot, nowISO string) {
+		if len(targetIDs) > 1 {
+			snaps := st.Presence.Snapshots(targetIDs)
+			nowISO := base.FormatJSISO(time.Now())
 			for _, uid := range targetIDs {
-				snap := lookup(uid)
+				snap := snaps[uid]
 				var lastSeenAt *string
 				if snap.IsOnline {
 					ts := nowISO
@@ -386,7 +400,27 @@ func getPresence(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 					LastSeenAt:    lastSeenAt,
 				}
 			}
-		})
+		} else {
+			st.Presence.WithSnapshotReader(func(lookup func(uuid.UUID) presence.PresenceSnapshot, nowISO string) {
+				for _, uid := range targetIDs {
+					snap := lookup(uid)
+					var lastSeenAt *string
+					if snap.IsOnline {
+						ts := nowISO
+						lastSeenAt = &ts
+					} else if ts := lastSeenMap[uid]; ts != nil {
+						formatted := base.FormatJSISO(*ts)
+						lastSeenAt = &formatted
+					}
+					presenceMap[uid.String()] = presenceItemJSON{
+						UserID:        uid,
+						IsOnline:      snap.IsOnline,
+						OnlineClients: nonNilStrings(snap.OnlineClients),
+						LastSeenAt:    lastSeenAt,
+					}
+				}
+			})
+		}
 	} else {
 		for _, uid := range targetIDs {
 			var lastSeenAt *string

@@ -146,6 +146,7 @@ type WebhookParticipant struct {
 
 // WebhookEvent represents a decoded LiveKit webhook event body (application/webhook+json).
 type WebhookEvent struct {
+	ID          string              `json:"id,omitempty"`
 	Event       string              `json:"event"`
 	Room        *WebhookRoom        `json:"room,omitempty"`
 	Participant *WebhookParticipant `json:"participant,omitempty"`

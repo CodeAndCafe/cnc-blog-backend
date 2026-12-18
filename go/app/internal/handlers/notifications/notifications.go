@@ -17,6 +17,7 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/notification"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 )
 
@@ -94,10 +95,14 @@ func listNotifications(w http.ResponseWriter, r *http.Request, st *state.AppStat
 		appErr.WriteResponse(w)
 		return
 	}
-	unreadCount, appErr := notification.CountUnread(ctx, st.DB, authUser.ID)
-	if appErr != nil {
-		appErr.WriteResponse(w)
-		return
+	unreadCount, ok := redisclient.GetUint64(ctx, st.Redis, redisclient.KeyNotifUnread(authUser.ID))
+	if !ok {
+		unreadCount, appErr = notification.CountUnread(ctx, st.DB, authUser.ID)
+		if appErr != nil {
+			appErr.WriteResponse(w)
+			return
+		}
+		redisclient.SetUint64(ctx, st.Redis, redisclient.KeyNotifUnread(authUser.ID), unreadCount, redisclient.TTLUnread)
 	}
 	views := make([]notification.NotificationViewJSON, 0, len(docs))
 	for i := range docs {
@@ -212,10 +217,14 @@ func streamNotifications(w http.ResponseWriter, r *http.Request, st *state.AppSt
 	// Subscribe BEFORE querying unread_count to match Rust ordering and avoid missing events.
 	sub := st.Realtime.SubscribeNotifications()
 	defer sub.Close()
-	unreadCount, appErr := notification.CountUnread(ctx, st.DB, authUser.ID)
-	if appErr != nil {
-		appErr.WriteResponse(w)
-		return
+	unreadCount, ok := redisclient.GetUint64(ctx, st.Redis, redisclient.KeyNotifUnread(authUser.ID))
+	if !ok {
+		unreadCount, appErr = notification.CountUnread(ctx, st.DB, authUser.ID)
+		if appErr != nil {
+			appErr.WriteResponse(w)
+			return
+		}
+		redisclient.SetUint64(ctx, st.Redis, redisclient.KeyNotifUnread(authUser.ID), unreadCount, redisclient.TTLUnread)
 	}
 	pumpNotificationSSE(w, ctx, st.Realtime, sub, authUser.ID, unreadCount, sseKeepAliveInterval)
 }
@@ -246,6 +255,7 @@ func markNotificationRead(w http.ResponseWriter, r *http.Request, st *state.AppS
 		appErr.WriteResponse(w)
 		return
 	}
+	redisclient.SetUint64(ctx, st.Redis, redisclient.KeyNotifUnread(authUser.ID), unreadCount, redisclient.TTLUnread)
 	nid := notifID
 	st.Realtime.PublishNotification(realtime.NotificationStreamEvent{
 		RecipientUserID: authUser.ID,
@@ -270,6 +280,7 @@ func markAllNotificationsRead(w http.ResponseWriter, r *http.Request, st *state.
 		appErr.WriteResponse(w)
 		return
 	}
+	redisclient.SetUint64(r.Context(), st.Redis, redisclient.KeyNotifUnread(authUser.ID), 0, redisclient.TTLUnread)
 	st.Realtime.PublishNotification(realtime.NotificationStreamEvent{
 		RecipientUserID: authUser.ID,
 		Kind:            "notifications_read_all",

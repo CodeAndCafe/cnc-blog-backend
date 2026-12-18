@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/post"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/stickers"
 )
@@ -153,6 +155,9 @@ func sendMessage(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 	if appErr != nil {
 		return appErr
 	}
+	if !redisclient.EnforceRateLimit(w, r, st.Redis, "chat_msg:user", authUser.ID.String(), 60, time.Minute) {
+		return nil
+	}
 	rawID := r.PathValue("id")
 	body, appErr := apperr.DecodeAppJSON[sendMessageRequest](r)
 	if appErr != nil {
@@ -233,6 +238,13 @@ func sendMessage(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 	)
 	if appErr != nil {
 		return appErr
+	}
+	if st != nil && st.Redis != nil {
+		memberIDs := make([]uuid.UUID, len(members))
+		for i := range members {
+			memberIDs[i] = members[i].ID
+		}
+		invalidateChatUnread(ctx, st, memberIDs...)
 	}
 
 	var senderNickname *string
@@ -343,9 +355,12 @@ func forwardPost(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 	seenConvs := make(map[uuid.UUID]struct{}, len(dmRecipientIDs)+len(explicitConvIDs))
 
 	for _, uid := range dmRecipientIDs {
-		convID, _, appErr := chat.FindOrCreateDirect(ctx, st.DB, authUser.ID, uid)
+		convID, created, appErr := chat.FindOrCreateDirect(ctx, st.DB, authUser.ID, uid)
 		if appErr != nil {
 			return appErr
+		}
+		if created {
+			invalidateChatPeers(ctx, st, authUser.ID, uid)
 		}
 		if _, ok := seenConvs[convID]; !ok {
 			seenConvs[convID] = struct{}{}

@@ -133,6 +133,29 @@ func BuildStateWithConfig(ctx context.Context, cfg *config.AppConfig) (*AppState
 		}
 	}
 
+	realtimeHub := realtime.NewRealtimeHub()
+	presenceHub := presence.NewPresenceHub()
+	stickerLimiter := stickers.NewStickerRateLimiter()
+	if redisClient != nil {
+		presenceHub.AttachRedis(redisClient)
+		rc := redisClient
+		stickerLimiter.SetDistributedLimiter(func(userID, conversationID string, now time.Time) (uint64, bool, bool) {
+			opCtx, cancelOp := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancelOp()
+			retryMs, allowed, usedRedis := redisclient.AllowSticker(
+				opCtx,
+				rc,
+				userID,
+				conversationID,
+				stickers.StickerCooldown,
+				stickers.StickerBurstWindow,
+				stickers.StickerBurstMax,
+				now,
+			)
+			return retryMs, allowed, usedRedis
+		})
+	}
+
 	return &AppState{
 		Config:             cfg,
 		DB:                 pool,
@@ -140,11 +163,11 @@ func BuildStateWithConfig(ctx context.Context, cfg *config.AppConfig) (*AppState
 		CookieSigner:       DeriveCookieKey(cfg.SessionSecret),
 		StartTime:          time.Now(),
 		ImagesDir:          cfg.ImagesDir,
-		Realtime:           realtime.NewRealtimeHub(),
-		Presence:           presence.NewPresenceHub(),
+		Realtime:           realtimeHub,
+		Presence:           presenceHub,
 		S3:                 s3Client,
 		Redis:              redisClient,
-		StickerRateLimiter: stickers.NewStickerRateLimiter(),
+		StickerRateLimiter: stickerLimiter,
 	}, nil
 }
 

@@ -13,7 +13,6 @@ import (
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
-	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/chat"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/presence"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
@@ -289,7 +288,7 @@ func streamChat(w http.ResponseWriter, r *http.Request, st *state.AppState) *app
 	shutdownCh := st.Realtime.ShutdownChan()
 
 	ctx := r.Context()
-	totalUnread, appErr := chat.CountTotalUnread(ctx, st.DB, authUser.ID)
+	totalUnread, appErr := cachedTotalUnread(ctx, st, st.DB, authUser.ID)
 	if appErr != nil {
 		return appErr
 	}

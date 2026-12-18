@@ -5,6 +5,7 @@
 package middleware
 
 import (
+	"context"
 	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -15,6 +16,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -46,11 +48,26 @@ type JwtUser struct {
 	ID       uuid.UUID `json:"id"`
 }
 
-// TokenClaims is the top-level JWT payload { user: { username, email, id }, iat, exp }.
+// TokenClaims is the top-level JWT payload { user: { username, email, id }, jti?, iat, exp }.
 type TokenClaims struct {
 	User *JwtUser `json:"user"`
+	Jti  string   `json:"jti,omitempty"`
 	Iat  *int64   `json:"iat,omitempty"`
 	Exp  *int64   `json:"exp,omitempty"`
+}
+
+// TokenRevocationChecker reports whether a verified token jti has been revoked.
+type TokenRevocationChecker func(ctx context.Context, jti string) bool
+
+var tokenRevocationChecker atomic.Pointer[TokenRevocationChecker]
+
+// SetTokenRevocationChecker sets (or clears when nil) the process-wide JWT revocation check hook.
+func SetTokenRevocationChecker(fn TokenRevocationChecker) {
+	if fn == nil {
+		tokenRevocationChecker.Store(nil)
+		return
+	}
+	tokenRevocationChecker.Store(&fn)
 }
 
 func (c TokenClaims) GetExpirationTime() (*jwt.NumericDate, error) {
@@ -79,8 +96,15 @@ func SignJWT(user JwtUser, secret string) (string, *apperr.AppError) {
 	}
 	now := time.Now().Unix()
 	exp := now + JWTExpirySecs
+	jti := ""
+	if v7, err := uuid.NewV7(); err == nil {
+		jti = v7.String()
+	} else {
+		jti = uuid.NewString()
+	}
 	claims := TokenClaims{
 		User: &user,
+		Jti:  jti,
 		Iat:  &now,
 		Exp:  &exp,
 	}
@@ -92,10 +116,11 @@ func SignJWT(user JwtUser, secret string) (string, *apperr.AppError) {
 	return signed, nil
 }
 
-// VerifyJWT verifies a Bearer JWT (HS256/HS384/HS512) with zero clock leeway (matching Node jsonwebtoken).
-func VerifyJWT(tokenStr, secret string) (JwtUser, *apperr.AppError) {
-	unauth := func() (JwtUser, *apperr.AppError) {
-		return JwtUser{}, apperr.StatusMessage(http.StatusUnauthorized, "User is not authorized or token is expired")
+// VerifyJWTClaims verifies a Bearer JWT (HS256/HS384/HS512) with zero clock leeway
+// and checks optional jti revocation, returning decoded TokenClaims on success.
+func VerifyJWTClaims(tokenStr, secret string) (TokenClaims, *apperr.AppError) {
+	unauth := func() (TokenClaims, *apperr.AppError) {
+		return TokenClaims{}, apperr.StatusMessage(http.StatusUnauthorized, "User is not authorized or token is expired")
 	}
 	if tokenStr == "" {
 		return unauth()
@@ -121,6 +146,25 @@ func VerifyJWT(tokenStr, secret string) (JwtUser, *apperr.AppError) {
 	// and we also verify raw user object has an explicit non-empty string id field.
 	if !hasValidUserIDClaim(tokenStr) {
 		return unauth()
+	}
+	if claims.Jti != "" {
+		if ptr := tokenRevocationChecker.Load(); ptr != nil && *ptr != nil {
+			checkCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			revoked := (*ptr)(checkCtx, claims.Jti)
+			cancel()
+			if revoked {
+				return unauth()
+			}
+		}
+	}
+	return claims, nil
+}
+
+// VerifyJWT verifies a Bearer JWT (HS256/HS384/HS512) with zero clock leeway (matching Node jsonwebtoken).
+func VerifyJWT(tokenStr, secret string) (JwtUser, *apperr.AppError) {
+	claims, appErr := VerifyJWTClaims(tokenStr, secret)
+	if appErr != nil {
+		return JwtUser{}, appErr
 	}
 	return *claims.User, nil
 }

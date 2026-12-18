@@ -5,6 +5,7 @@ package usersauth
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -28,6 +29,7 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 )
 
@@ -170,6 +172,9 @@ type loginResponse struct {
 
 // POST /api/Users (UserController.register).
 func register(w http.ResponseWriter, r *http.Request, st *state.AppState) {
+	if st != nil && !redisclient.EnforceRateLimit(w, r, st.Redis, "register:ip", redisclient.ClientIP(r), 10, 15*time.Minute) {
+		return
+	}
 	body, appErr := decodeJSONObject(r)
 	if appErr != nil {
 		appErr.WriteResponse(w)
@@ -273,6 +278,9 @@ func register(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 
 // POST /api/Users/Login (UserController.login).
 func login(w http.ResponseWriter, r *http.Request, st *state.AppState) {
+	if st != nil && !redisclient.EnforceRateLimit(w, r, st.Redis, "login:ip", redisclient.ClientIP(r), 30, 5*time.Minute) {
+		return
+	}
 	body, appErr := decodeJSONObject(r)
 	if appErr != nil {
 		appErr.WriteResponse(w)
@@ -289,6 +297,10 @@ func login(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 	username, appErr := valueToMongooseString(rawUsername, hasUsername, "username")
 	if appErr != nil {
 		appErr.WriteResponse(w)
+		return
+	}
+	normUser := strings.ToLower(strings.TrimSpace(username))
+	if st != nil && !redisclient.EnforceRateLimit(w, r, st.Redis, "login:acct", normUser, 15, 5*time.Minute) {
 		return
 	}
 	password, appErr := valueToBcryptString(rawPassword, hasPassword)
@@ -322,6 +334,9 @@ func login(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 			appErr.WriteResponse(w)
 			return
 		}
+		if st != nil {
+			redisclient.Delete(r.Context(), st.Redis, redisclient.KeyRateLimit("login:acct", normUser))
+		}
 		apperr.WriteExpressJSON(w, http.StatusOK, loginResponse{
 			Token:  token,
 			UserID: u.ID,
@@ -353,14 +368,26 @@ func profile(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 		ID:       authUser.ID,
 	}
 	if st != nil && st.DB != nil {
-		u, findErr := user.FindByID(r.Context(), st.DB, authUser.ID)
-		if findErr == nil && u != nil {
+		ctx := r.Context()
+		if cached, ok := redisclient.GetJSON[redisclient.CachedUserProfile](ctx, st.Redis, redisclient.KeyUserProfile(authUser.ID)); ok {
+			resp.Username = cached.Username
+			resp.Email = cached.Email
+			resp.FullName = strings.TrimSpace(cached.FullName)
+			resp.AvatarImageURL = user.SanitizeImageURL(cached.AvatarImageURL)
+		} else if u, findErr := user.FindByID(ctx, st.DB, authUser.ID); findErr == nil && u != nil {
 			resp.Username = u.Username
 			resp.Email = u.Email
 			resp.FullName = strings.TrimSpace(u.FullName)
 			if u.AvatarImageURL != nil {
 				resp.AvatarImageURL = user.SanitizeImageURL(*u.AvatarImageURL)
 			}
+			redisclient.SetJSON(ctx, st.Redis, redisclient.KeyUserProfile(u.ID), redisclient.CachedUserProfile{
+				ID:             u.ID,
+				Username:       u.Username,
+				Email:          u.Email,
+				FullName:       resp.FullName,
+				AvatarImageURL: resp.AvatarImageURL,
+			}, redisclient.TTLUserProfile)
 		}
 	}
 	apperr.WriteExpressJSON(w, http.StatusOK, resp)
@@ -533,6 +560,14 @@ func rauthyLogin(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 		exp = nowUnix + stateTTLSecs
 	}
 	cookiePayload := fmt.Sprintf("%s:%s:%d", csrfState, pkceVerifier, exp)
+	cookieMaxAge := stateTTLSecs
+	if st.Redis != nil {
+		if redisclient.SetString(r.Context(), st.Redis, redisclient.KeyOIDCState(csrfState), pkceVerifier, redisclient.TTLOIDCState) {
+			oidcExp := nowUnix + int64(redisclient.TTLOIDCState.Seconds())
+			cookiePayload = fmt.Sprintf("%s::%d", csrfState, oidcExp)
+			cookieMaxAge = int(redisclient.TTLOIDCState.Seconds())
+		}
+	}
 
 	authURL, err := url.Parse(cfg.AuthorizationURL)
 	if err != nil || authURL.Scheme == "" {
@@ -575,7 +610,7 @@ func rauthyLogin(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 		return
 	}
 	signed := st.CookieSigner.Sign(cookiePayload)
-	w.Header().Add("Set-Cookie", formatStateCookieHeader(encodeCookieValue(signed), st.Config.IsProduction, stateTTLSecs))
+	w.Header().Add("Set-Cookie", formatStateCookieHeader(encodeCookieValue(signed), st.Config.IsProduction, cookieMaxAge))
 	w.Header().Set("Location", location)
 	w.WriteHeader(http.StatusFound)
 }
@@ -663,6 +698,17 @@ type idTokenValidation struct {
 // verifyCSRFStateAndPKCE validates the HMAC-signed oidc_state cookie ({state}:{pkce_verifier}:{exp})
 // with expiry and constant-time state comparison, returning pkce_verifier on success.
 func verifyCSRFStateAndPKCE(signer *middleware.CookieSigner, r *http.Request, providedState string, nowUnix int64) (string, bool) {
+	return verifyCSRFStateAndPKCEWithRedis(context.Background(), nil, signer, r, providedState, nowUnix)
+}
+
+func verifyCSRFStateAndPKCEWithRedis(
+	ctx context.Context,
+	rc *redisclient.Client,
+	signer *middleware.CookieSigner,
+	r *http.Request,
+	providedState string,
+	nowUnix int64,
+) (string, bool) {
 	if signer == nil || r == nil || providedState == "" {
 		return "", false
 	}
@@ -684,15 +730,22 @@ func verifyCSRFStateAndPKCE(signer *middleware.CookieSigner, r *http.Request, pr
 		return "", false
 	}
 	expected, pkceVerifier, expStr := parts[0], parts[1], parts[2]
-	if pkceVerifier == "" {
-		return "", false
-	}
 	exp, err := strconv.ParseInt(expStr, 10, 64)
 	if err != nil || nowUnix > exp {
 		return "", false
 	}
 	if subtle.ConstantTimeCompare([]byte(expected), []byte(providedState)) != 1 {
 		return "", false
+	}
+	if pkceVerifier == "" {
+		if rc == nil {
+			return "", false
+		}
+		storedVerifier, ok := redisclient.GetDelString(ctx, rc, redisclient.KeyOIDCState(expected))
+		if !ok || storedVerifier == "" {
+			return "", false
+		}
+		return storedVerifier, true
 	}
 	return pkceVerifier, true
 }
@@ -979,7 +1032,7 @@ func rauthyCallback(w http.ResponseWriter, r *http.Request, st *state.AppState) 
 
 	// 3. Verify HMAC-signed CSRF state cookie with expiry & constant-time comparison, extracting PKCE verifier.
 	nowUnix := time.Now().UTC().Unix()
-	pkceVerifier, ok := verifyCSRFStateAndPKCE(st.CookieSigner, r, q.Get("state"), nowUnix)
+	pkceVerifier, ok := verifyCSRFStateAndPKCEWithRedis(r.Context(), st.Redis, st.CookieSigner, r, q.Get("state"), nowUnix)
 	if !ok {
 		respondClearedRedirect(failureRedirect)
 		return
@@ -1161,6 +1214,17 @@ func rauthyCallback(w http.ResponseWriter, r *http.Request, st *state.AppState) 
 			respondClearedErr(appErr)
 			return
 		}
+		if st.Redis != nil {
+			redisclient.Delete(
+				r.Context(),
+				st.Redis,
+				redisclient.KeyUserProfile(existing.ID),
+				redisclient.KeyCVIndex,
+				redisclient.KeyCVDetail(existing.Username, false),
+				redisclient.KeyCVDetail(existing.Username, true),
+			)
+			redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyPostsVersion)
+		}
 
 		jwtUser = middleware.JwtUser{
 			Username: existing.Username,
@@ -1206,6 +1270,17 @@ func ssoCallback(w http.ResponseWriter, r *http.Request) {
 
 // GET /auth/logout (src/routes/auth.js:65-73 & replay contract Set E / case 012-auth-logout).
 func logout(w http.ResponseWriter, r *http.Request, st *state.AppState) {
+	if st != nil && st.Redis != nil && st.Config != nil {
+		if tok, ok := middleware.ExtractBearerToken(r.Header.Get("Authorization")); ok {
+			if claims, err := middleware.VerifyJWTClaims(tok, st.Config.AccessTokenSecret); err == nil &&
+				claims.Jti != "" && claims.Exp != nil {
+				if remaining := time.Until(time.Unix(*claims.Exp, 0)); remaining > 0 {
+					_ = redisclient.SetString(r.Context(), st.Redis, redisclient.KeyJWTRevoked(claims.Jti), "1", remaining)
+				}
+			}
+		}
+	}
+
 	if st.Config.IsProduction {
 		w.Header().Add("Set-Cookie", connectSIDClearProd)
 	} else {

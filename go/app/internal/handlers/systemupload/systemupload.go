@@ -9,9 +9,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"mime"
 	"mime/multipart"
@@ -26,6 +28,8 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/config"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
+	s3pkg "github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/s3"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/utilrs"
 )
@@ -50,6 +54,18 @@ const (
 
 	// readinessTimeout bounds dependency ping checks in GET /health/ready.
 	readinessTimeout = 2 * time.Second
+
+	// mobileReleaseS3Key locates the Android release manifest inside S3_BUCKET.
+	mobileReleaseS3Key = "releases/android/latest.json"
+
+	// mobileReleaseFetchTimeout bounds S3 reads for GET /api/mobile-app/release.
+	mobileReleaseFetchTimeout = 3 * time.Second
+
+	// maxMobileReleaseBytes bounds Android release manifest JSON payloads read from S3.
+	maxMobileReleaseBytes = 64 * 1024
+
+	// mobileReleaseCacheControl matches S3 public cache semantics with SWR fallback.
+	mobileReleaseCacheControl = "public, max-age=300, stale-while-revalidate=3600"
 )
 
 type healthResponse struct {
@@ -146,6 +162,9 @@ func RegisterJSONRoutes(mux *http.ServeMux, st *state.AppState) {
 	})
 	mux.HandleFunc("GET /health/ready", func(w http.ResponseWriter, r *http.Request) {
 		readyCheck(w, r, st)
+	})
+	mux.HandleFunc("GET /api/mobile-app/release", func(w http.ResponseWriter, r *http.Request) {
+		mobileAppRelease(w, r, st)
 	})
 	mux.HandleFunc("/api/about", aboutIndex)
 	mux.HandleFunc("/api/about/{rest...}", func(w http.ResponseWriter, r *http.Request) {
@@ -369,12 +388,78 @@ func writeExpressJSONForRequest(w http.ResponseWriter, r *http.Request, status i
 	w.WriteHeader(status)
 }
 
+func writeExpressJSONBytesForRequest(w http.ResponseWriter, r *http.Request, status int, body []byte) {
+	if r == nil || r.Method != http.MethodHead {
+		apperr.WriteExpressJSONBytes(w, status, body)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("ETag", apperr.ComputeWeakETag(body))
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
+}
+
+func mobileAppRelease(w http.ResponseWriter, r *http.Request, st *state.AppState) {
+	if st == nil {
+		apperr.Internal("Application state unavailable").WriteResponse(w)
+		return
+	}
+	ctx := r.Context()
+
+	if cached, ok := redisclient.GetString(ctx, st.Redis, redisclient.KeyMobileReleaseAndroid); ok {
+		b := []byte(cached)
+		if bytes.HasPrefix(b, []byte("{")) && json.Valid(b) {
+			apperr.SetCacheControl(w, mobileReleaseCacheControl)
+			writeExpressJSONBytesForRequest(w, r, http.StatusOK, b)
+			return
+		}
+	}
+
+	if st.S3 == nil {
+		apperr.StatusMessage(http.StatusNotFound, "Mobile release manifest not available").WriteResponse(w)
+		return
+	}
+
+	fetchCtx, cancel := context.WithTimeout(ctx, mobileReleaseFetchTimeout)
+	defer cancel()
+	stream, err := st.S3.GetObjectStream(fetchCtx, st.S3.BlogBucket(), mobileReleaseS3Key)
+	if err != nil {
+		if errors.Is(err, s3pkg.ErrNotFound) {
+			apperr.StatusMessage(http.StatusNotFound, "Mobile release manifest not found").WriteResponse(w)
+			return
+		}
+		slog.Warn("Failed to fetch mobile release manifest from S3", "key", mobileReleaseS3Key, "error", err)
+		apperr.StatusMessage(http.StatusBadGateway, "Unable to load mobile release manifest").WriteResponse(w)
+		return
+	}
+	defer stream.Body.Close()
+
+	raw, readErr := io.ReadAll(io.LimitReader(stream.Body, maxMobileReleaseBytes+1))
+	if readErr != nil || len(raw) == 0 || len(raw) > maxMobileReleaseBytes {
+		apperr.StatusMessage(http.StatusBadGateway, "Invalid mobile release manifest").WriteResponse(w)
+		return
+	}
+
+	var compacted bytes.Buffer
+	if err := json.Compact(&compacted, raw); err != nil || !bytes.HasPrefix(compacted.Bytes(), []byte("{")) {
+		apperr.StatusMessage(http.StatusBadGateway, "Invalid mobile release manifest").WriteResponse(w)
+		return
+	}
+
+	redisclient.SetString(ctx, st.Redis, redisclient.KeyMobileReleaseAndroid, compacted.String(), redisclient.TTLMobileRelease)
+	apperr.SetCacheControl(w, mobileReleaseCacheControl)
+	writeExpressJSONBytesForRequest(w, r, http.StatusOK, compacted.Bytes())
+}
+
 // uploadImage handles POST /api/Upload/Images (public): uploads multipart "file" part to S3
 // (blog/images/{now_ms}-{original_name}) when st.S3 is configured (20 MB cap -> 413), or
 // streams it to local st.ImagesDir (parity with Express multer upload.single("file")).
 func uploadImage(w http.ResponseWriter, r *http.Request, st *state.AppState) *apperr.AppError {
 	if st == nil {
 		return apperr.Internal("Application state unavailable")
+	}
+	if !redisclient.EnforceRateLimit(w, r, st.Redis, "upload_image:ip", redisclient.ClientIP(r), 30, 10*time.Minute) {
+		return nil
 	}
 
 	mr, err := r.MultipartReader()

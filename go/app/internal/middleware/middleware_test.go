@@ -5,6 +5,7 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -491,4 +492,62 @@ func BenchmarkCompressionMiddlewareBrotli(b *testing.B) {
 
 func BenchmarkCompressionMiddlewareGzip(b *testing.B) {
 	benchmarkCompression(b, "gzip")
+}
+
+func TestJWTJtiRevocationAndLegacyCompatibility(t *testing.T) {
+	SetTokenRevocationChecker(nil)
+	t.Cleanup(func() {
+		SetTokenRevocationChecker(nil)
+	})
+
+	secret := "test-jti-secret-key"
+	user := JwtUser{
+		Username: "jtiuser",
+		Email:    "jti@example.com",
+		ID:       uuid.Must(uuid.NewV7()),
+	}
+	tok, appErr := SignJWT(user, secret)
+	if appErr != nil {
+		t.Fatalf("SignJWT failed: %v", appErr)
+	}
+	claims, appErr := VerifyJWTClaims(tok, secret)
+	if appErr != nil {
+		t.Fatalf("VerifyJWTClaims failed: %v", appErr)
+	}
+	parsedJti, err := uuid.Parse(claims.Jti)
+	if err != nil || parsedJti.Version() != 7 {
+		t.Fatalf("expected UUID v7 jti claim, got %q (err=%v)", claims.Jti, err)
+	}
+
+	revokedSet := map[string]bool{claims.Jti: true}
+	SetTokenRevocationChecker(func(_ context.Context, jti string) bool {
+		return revokedSet[jti]
+	})
+	if _, appErr := VerifyJWT(tok, secret); appErr == nil || appErr.StatusCode() != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for revoked jti, got %v", appErr)
+	}
+
+	// Non-revoked jti token still passes.
+	tok2, appErr := SignJWT(user, secret)
+	if appErr != nil {
+		t.Fatalf("SignJWT #2 failed: %v", appErr)
+	}
+	if got, appErr := VerifyJWT(tok2, secret); appErr != nil || got.ID != user.ID {
+		t.Fatalf("expected non-revoked JWT to pass, got (%+v, %v)", got, appErr)
+	}
+
+	// Legacy token without jti remains valid.
+	now := time.Now().Unix()
+	exp := now + 3600
+	legacyTok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, TokenClaims{
+		User: &user,
+		Iat:  &now,
+		Exp:  &exp,
+	}).SignedString([]byte(secret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, appErr := VerifyJWT(legacyTok, secret); appErr != nil || got.ID != user.ID {
+		t.Fatalf("expected legacy JWT without jti to remain valid, got (%+v, %v)", got, appErr)
+	}
 }

@@ -297,11 +297,15 @@ type rateLimitKey struct {
 	conversationID string
 }
 
+type DistributedLimiterFunc func(userID, conversationID string, now time.Time) (retryAfterMs uint64, allowed bool, ok bool)
+
 // StickerRateLimiter is a thread-safe in-memory per-(userID, conversationID) anti-spam limiter.
-// Enforces 400ms minimum interval and max 8 stickers per 10 seconds.
+// Enforces 400ms minimum interval and max 8 stickers per 10 seconds, delegating to distributed
+// storage when configured and failing open back to local memory on errors.
 type StickerRateLimiter struct {
-	mu      sync.Mutex
-	buckets map[rateLimitKey][]time.Time
+	mu          sync.Mutex
+	buckets     map[rateLimitKey][]time.Time
+	distributed DistributedLimiterFunc
 }
 
 // NewStickerRateLimiter constructs a fresh empty sticker rate limiter.
@@ -309,6 +313,16 @@ func NewStickerRateLimiter() *StickerRateLimiter {
 	return &StickerRateLimiter{
 		buckets: make(map[rateLimitKey][]time.Time),
 	}
+}
+
+// SetDistributedLimiter configures an optional distributed backend limiter hook.
+func (l *StickerRateLimiter) SetDistributedLimiter(fn DistributedLimiterFunc) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.distributed = fn
+	l.mu.Unlock()
 }
 
 // CheckAndRecord checks limits at time.Now() and records the send timestamp if permitted.
@@ -319,6 +333,16 @@ func (l *StickerRateLimiter) CheckAndRecord(userID, conversationID string) (uint
 
 // CheckAndRecordAt is the deterministic variant taking an explicit timestamp for testing.
 func (l *StickerRateLimiter) CheckAndRecordAt(userID, conversationID string, now time.Time) (uint64, bool) {
+	l.mu.Lock()
+	distFn := l.distributed
+	l.mu.Unlock()
+
+	if distFn != nil {
+		if retryMs, allowed, ok := distFn(userID, conversationID, now); ok {
+			return retryMs, allowed
+		}
+	}
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
 

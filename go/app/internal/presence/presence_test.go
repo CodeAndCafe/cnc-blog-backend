@@ -2,13 +2,18 @@ package presence
 
 import (
 	"bytes"
+	"context"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/config"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 )
 
 func TestMultiDeviceTransitions(t *testing.T) {
@@ -130,5 +135,59 @@ func TestRemoveSessionAndValidation(t *testing.T) {
 		if _, err := ValidateSessionID(bad); err == nil || err.StatusCode() != http.StatusBadRequest {
 			t.Errorf("expected 400 for sessionId %q, got %v", bad, err)
 		}
+	}
+}
+
+func TestRedisPresenceAcrossHubsAndExpiry(t *testing.T) {
+	redisURL := strings.TrimSpace(os.Getenv("TEST_REDIS_URL"))
+	if redisURL == "" {
+		t.Skip("TEST_REDIS_URL not set; skipping Redis presence test")
+	}
+	rc, err := redisclient.New(config.RedisConfig{URL: redisURL})
+	if err != nil {
+		t.Fatalf("redisclient.New failed: %v", err)
+	}
+	ctx := context.Background()
+	t.Cleanup(func() {
+		_ = rc.Raw().FlushDB(context.Background()).Err()
+		_ = rc.Close()
+	})
+	if err := rc.Raw().FlushDB(ctx).Err(); err != nil {
+		t.Fatalf("FlushDB failed: %v", err)
+	}
+
+	hubA := NewPresenceHubWithTTL(120 * time.Millisecond)
+	hubB := NewPresenceHubWithTTL(120 * time.Millisecond)
+	hubA.AttachRedis(rc)
+	hubB.AttachRedis(rc)
+
+	u1 := uuid.Must(uuid.NewV7())
+	u2 := uuid.Must(uuid.NewV7())
+	t0 := time.Now().UTC()
+
+	tr1 := hubA.HeartbeatAt(u1, "tab-1", ClientWeb, true, t0)
+	if !tr1.Changed || !tr1.Next.IsOnline || !slices.Equal(tr1.Next.OnlineClients, []string{"web"}) {
+		t.Fatalf("tr1 = %+v", tr1)
+	}
+	hubA.HeartbeatAt(u2, "mob-1", ClientMobile, true, t0)
+
+	snapB := hubB.SnapshotAt(u1, t0.Add(20*time.Millisecond))
+	if !snapB.IsOnline || !slices.Equal(snapB.OnlineClients, []string{"web"}) {
+		t.Fatalf("hubB SnapshotAt = %+v", snapB)
+	}
+
+	batch := hubB.SnapshotsAt([]uuid.UUID{u1, u2}, t0.Add(20*time.Millisecond))
+	if !batch[u1].IsOnline || !batch[u2].IsOnline || !slices.Equal(batch[u2].OnlineClients, []string{"mobile"}) {
+		t.Fatalf("hubB SnapshotsAt = %+v", batch)
+	}
+
+	trRem := hubB.RemoveSessionAt(u1, "tab-1", t0.Add(30*time.Millisecond))
+	if !trRem.Changed || !trRem.WentOffline || trRem.Next.IsOnline {
+		t.Fatalf("trRem = %+v", trRem)
+	}
+
+	swept := hubA.SweepExpiredAt(t0.Add(200 * time.Millisecond))
+	if len(swept) != 1 || swept[0].UserID != u2 || !swept[0].WentOffline {
+		t.Fatalf("swept = %+v", swept)
 	}
 }

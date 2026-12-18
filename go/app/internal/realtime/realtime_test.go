@@ -1,11 +1,18 @@
 package realtime
 
 import (
+	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/config"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 )
 
 func TestRealtimeHubBroadcastsAndOmitsRecipientID(t *testing.T) {
@@ -172,5 +179,116 @@ func TestRealtimeHubShutdownLagAndPresence(t *testing.T) {
 	}
 	if rec.Body.String() != "event: resync\ndata: {\"resync\":true}\n\n: keep-alive\n\n" {
 		t.Fatalf("unexpected SSE body: %q", rec.Body.String())
+	}
+}
+
+func TestRedisPubSubBridgePreservesRecipientsAndSuppressesEcho(t *testing.T) {
+	redisURL := strings.TrimSpace(os.Getenv("TEST_REDIS_URL"))
+	if redisURL == "" {
+		t.Skip("TEST_REDIS_URL not set; skipping Redis Pub/Sub test")
+	}
+	rc, err := redisclient.New(config.RedisConfig{URL: redisURL})
+	if err != nil {
+		t.Fatalf("redisclient.New failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = rc.Close()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	hubA := NewRealtimeHub()
+	hubB := NewRealtimeHub()
+	hubA.StartRedisBridge(ctx, rc)
+	hubB.StartRedisBridge(ctx, rc)
+	t.Cleanup(func() {
+		hubA.TriggerShutdown()
+		hubB.TriggerShutdown()
+	})
+
+	if !hubA.HasChatSubscribers() || !hubA.HasPresenceSubscribers() {
+		t.Fatal("expected HasChatSubscribers and HasPresenceSubscribers to be true when Redis bridge is active")
+	}
+
+	// Wait for both subscribers to register on Redis Pub/Sub channels.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		counts, subErr := rc.Raw().PubSubNumSub(ctx, ChannelChat, ChannelPresence).Result()
+		if subErr == nil && counts[ChannelChat] >= 2 && counts[ChannelPresence] >= 2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	subChatA := hubA.SubscribeChat()
+	defer subChatA.Close()
+	subChatB := hubB.SubscribeChat()
+	defer subChatB.Close()
+	subPresB := hubB.SubscribePresence()
+	defer subPresB.Close()
+
+	recipID := uuid.Must(uuid.NewV7())
+	convID := uuid.Must(uuid.NewV7())
+	hubA.PublishChat(ChatStreamEvent{
+		RecipientUserID: recipID,
+		Kind:            "message_created",
+		TotalUnread:     3,
+		ConversationID:  &convID,
+	})
+	hubA.PublishPresence(PresenceStreamEvent{
+		RecipientUserID: recipID,
+		Kind:            "presence_updated",
+		UserID:          uuid.Must(uuid.NewV7()),
+		IsOnline:        true,
+		OnlineClients:   []string{"web"},
+	})
+
+	waitChat := func(sub *Subscription[ChatStreamEvent]) (ChatStreamEvent, bool) {
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		for {
+			if ev, _, ok := sub.TryRecv(); ok {
+				return ev, true
+			}
+			select {
+			case <-sub.Notify():
+			case <-timer.C:
+				return ChatStreamEvent{}, false
+			}
+		}
+	}
+	waitPres := func(sub *Subscription[PresenceStreamEvent]) (PresenceStreamEvent, bool) {
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		for {
+			if ev, _, ok := sub.TryRecv(); ok {
+				return ev, true
+			}
+			select {
+			case <-sub.Notify():
+			case <-timer.C:
+				return PresenceStreamEvent{}, false
+			}
+		}
+	}
+
+	evB, ok := waitChat(subChatB)
+	if !ok || evB.RecipientUserID != recipID || evB.Kind != "message_created" || evB.TotalUnread != 3 {
+		t.Fatalf("hubB chat recv = (%+v, %v)", evB, ok)
+	}
+	evPresB, ok := waitPres(subPresB)
+	if !ok || evPresB.RecipientUserID != recipID || !evPresB.IsOnline {
+		t.Fatalf("hubB presence recv = (%+v, %v)", evPresB, ok)
+	}
+
+	// hubA must receive its local event once and suppress echo from Redis.
+	evA, ok := waitChat(subChatA)
+	if !ok || evA.RecipientUserID != recipID {
+		t.Fatalf("hubA chat recv = (%+v, %v)", evA, ok)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if echoEv, _, gotEcho := subChatA.TryRecv(); gotEcho {
+		t.Fatalf("unexpected echoed event on hubA: %+v", echoEv)
 	}
 }

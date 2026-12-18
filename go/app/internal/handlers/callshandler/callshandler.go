@@ -29,6 +29,7 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/chat"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 )
 
@@ -1128,6 +1129,13 @@ func livekitWebhook(w http.ResponseWriter, r *http.Request, st *state.AppState, 
 		apperr.WriteExpressJSON(w, http.StatusOK, webhookOkResponse{OK: true})
 		return
 	}
+	if evtID := strings.TrimSpace(payload.ID); evtID != "" && st.Redis != nil {
+		acquired, setOK := redisclient.SetNX(r.Context(), st.Redis, redisclient.KeyLiveKitEvent(evtID), "1", redisclient.TTLLiveKitEvent)
+		if setOK && !acquired {
+			apperr.WriteExpressJSON(w, http.StatusOK, webhookOkResponse{OK: true})
+			return
+		}
+	}
 
 	ctx := r.Context()
 	conn, err := db.AcquireWithTimeout(ctx, st.DB)
@@ -1212,6 +1220,22 @@ func livekitWebhook(w http.ResponseWriter, r *http.Request, st *state.AppState, 
 
 // reapStaleCalls sweeps stale ringing calls (>45s -> missed / timeout) and zombie empty active calls (>120s -> ended / empty_timeout).
 func reapStaleCalls(ctx context.Context, st *state.AppState, bridge ChatBridge) {
+	if st == nil || st.DB == nil {
+		return
+	}
+	owner := ""
+	if st.Realtime != nil {
+		owner = st.Realtime.InstanceID()
+	}
+	if owner == "" {
+		owner = "call-reaper"
+	}
+	release, run := redisclient.AcquireLock(ctx, st.Redis, "call_reaper", owner, 12*time.Second)
+	if !run {
+		return
+	}
+	defer release()
+
 	conn, err := db.AcquireWithTimeout(ctx, st.DB)
 	if err != nil {
 		slog.Warn("Call reaper failed to acquire DB connection", "error", err)

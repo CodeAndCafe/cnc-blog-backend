@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 
 	"github.com/google/uuid"
+
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 )
 
 const (
@@ -210,10 +212,16 @@ func (t *topic[T]) count() int {
 
 // RealtimeHub is the shared fan-out pub/sub hub injected into AppState.
 type RealtimeHub struct {
+	instanceID    string
 	comments      *topic[CommentStreamEvent]
 	notifications *topic[NotificationStreamEvent]
 	chat          *topic[ChatStreamEvent]
 	presence      *topic[PresenceStreamEvent]
+
+	redis        *redisclient.Client
+	bridgeActive atomic.Bool
+	bridgeOnce   sync.Once
+	outbox       chan pubsubOutbound
 
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{}
@@ -222,7 +230,14 @@ type RealtimeHub struct {
 
 // NewRealtimeHub constructs a fresh broadcast hub with capacity 512 per channel.
 func NewRealtimeHub() *RealtimeHub {
+	instID := ""
+	if v7, err := uuid.NewV7(); err == nil {
+		instID = v7.String()
+	} else {
+		instID = uuid.NewString()
+	}
 	return &RealtimeHub{
+		instanceID:    instID,
 		comments:      newTopic[CommentStreamEvent](StreamChannelCapacity),
 		notifications: newTopic[NotificationStreamEvent](StreamChannelCapacity),
 		chat:          newTopic[ChatStreamEvent](StreamChannelCapacity),
@@ -252,6 +267,7 @@ func (h *RealtimeHub) IsShuttingDown() bool {
 // PublishComment broadcasts a comment mutation event to all active subscribers.
 func (h *RealtimeHub) PublishComment(event CommentStreamEvent) {
 	h.comments.publish(event)
+	h.enqueuePubSub(ChannelComments, nil, event)
 }
 
 // SubscribeComments subscribes to the live comment broadcast channel.
@@ -262,6 +278,8 @@ func (h *RealtimeHub) SubscribeComments() *Subscription[CommentStreamEvent] {
 // PublishNotification broadcasts a notification event to all active subscribers.
 func (h *RealtimeHub) PublishNotification(event NotificationStreamEvent) {
 	h.notifications.publish(event)
+	recip := event.RecipientUserID
+	h.enqueuePubSub(ChannelNotifications, &recip, event)
 }
 
 // SubscribeNotifications subscribes to the live notification broadcast channel.
@@ -272,6 +290,8 @@ func (h *RealtimeHub) SubscribeNotifications() *Subscription[NotificationStreamE
 // PublishChat broadcasts a chat event to all active subscribers.
 func (h *RealtimeHub) PublishChat(event ChatStreamEvent) {
 	h.chat.publish(event)
+	recip := event.RecipientUserID
+	h.enqueuePubSub(ChannelChat, &recip, event)
 }
 
 // SubscribeChat subscribes to the live chat broadcast channel.
@@ -279,9 +299,10 @@ func (h *RealtimeHub) SubscribeChat() *Subscription[ChatStreamEvent] {
 	return h.chat.subscribe()
 }
 
-// HasChatSubscribers reports whether at least one live chat SSE stream is subscribed.
+// HasChatSubscribers reports whether at least one live chat SSE stream is subscribed
+// or cross-instance Pub/Sub bridging is active.
 func (h *RealtimeHub) HasChatSubscribers() bool {
-	return h.chat.count() > 0
+	return h.bridgeActive.Load() || h.chat.count() > 0
 }
 
 // PublishPresence broadcasts a presence transition event to active subscribers.
@@ -290,6 +311,8 @@ func (h *RealtimeHub) PublishPresence(event PresenceStreamEvent) {
 		event.OnlineClients = []string{}
 	}
 	h.presence.publish(event)
+	recip := event.RecipientUserID
+	h.enqueuePubSub(ChannelPresence, &recip, event)
 }
 
 // SubscribePresence subscribes to the live presence broadcast channel.
@@ -297,9 +320,10 @@ func (h *RealtimeHub) SubscribePresence() *Subscription[PresenceStreamEvent] {
 	return h.presence.subscribe()
 }
 
-// HasPresenceSubscribers reports whether at least one live SSE stream listens for presence updates.
+// HasPresenceSubscribers reports whether at least one live SSE stream listens for presence updates
+// or cross-instance Pub/Sub bridging is active.
 func (h *RealtimeHub) HasPresenceSubscribers() bool {
-	return h.presence.count() > 0
+	return h.bridgeActive.Load() || h.presence.count() > 0
 }
 
 // SetSSEHeaders applies standard Server-Sent Events headers (matching Axum Sse + nginx buffering off).
