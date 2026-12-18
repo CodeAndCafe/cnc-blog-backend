@@ -119,6 +119,9 @@ func TestStringRedactsSecrets(t *testing.T) {
 			AccessKeyID:     "S3ACCESSKEY01",
 			SecretAccessKey: "s3-super-secret-value",
 		},
+		Redis: &RedisConfig{
+			URL: "redis://default:redis-super-secret@valkey.example.com:6379/0",
+		},
 	}
 	for _, formatted := range []string{fmt.Sprintf("%s", cfg), fmt.Sprintf("%v", cfg), fmt.Sprintf("%#v", cfg)} {
 		if !strings.Contains(formatted, "[REDACTED]") {
@@ -127,12 +130,13 @@ func TestStringRedactsSecrets(t *testing.T) {
 		for _, secret := range []string{
 			"supersecretpw", "jwt-top-secret-value", "session-top-secret-value",
 			"oidc-client-super-secret", "livekit-super-secret-value", "s3-super-secret-value",
+			"redis-super-secret",
 		} {
 			if strings.Contains(formatted, secret) {
 				t.Fatalf("leaked secret %s in %s", secret, formatted)
 			}
 		}
-		for _, pub := range []string{"cnc-blog", "cnc-blog-chat", "S3ACCESSKEY01", "wss://livekit.example.com", "APILIVEKITKEY"} {
+		for _, pub := range []string{"cnc-blog", "cnc-blog-chat", "S3ACCESSKEY01", "wss://livekit.example.com", "APILIVEKITKEY", "valkey.example.com:6379"} {
 			if !strings.Contains(formatted, pub) {
 				t.Fatalf("missing public field %s in %s", pub, formatted)
 			}
@@ -205,6 +209,7 @@ func TestFromEnvValidatedMatchesCICDSmokeCheck(t *testing.T) {
 		"LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET",
 		"S3_ENDPOINT", "S3_PUBLIC_URL", "S3_BUCKET", "S3_CHAT_BUCKET",
 		"S3_REGION", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY",
+		"REDIS_URL", "VALKEY_URL",
 	} {
 		t.Setenv(key, "")
 	}
@@ -230,5 +235,63 @@ func TestFromEnvValidatedMatchesCICDSmokeCheck(t *testing.T) {
 	}
 	if _, err := FromEnvValidated(); err != nil {
 		t.Fatalf("expected FromEnvValidated to succeed with POSTGRES_URL, got %v", err)
+	}
+}
+
+func TestRedisConfigValidationAndParsing(t *testing.T) {
+	if norm, ok := NormalizeRedisURL("  redis://default:pw@valkey:6379/0  "); !ok || norm != "redis://default:pw@valkey:6379/0" {
+		t.Fatalf("NormalizeRedisURL(redis) = (%q, %v)", norm, ok)
+	}
+	if norm, ok := NormalizeRedisURL("valkey://default:pw@valkey:6379/2"); !ok || norm != "redis://default:pw@valkey:6379/2" {
+		t.Fatalf("NormalizeRedisURL(valkey) = (%q, %v)", norm, ok)
+	}
+	if norm, ok := NormalizeRedisURL("valkeys://default:pw@valkey.example.com:6380/0"); !ok || norm != "rediss://default:pw@valkey.example.com:6380/0" {
+		t.Fatalf("NormalizeRedisURL(valkeys) = (%q, %v)", norm, ok)
+	}
+	for _, bad := range []string{"", "http://valkey:6379", "redis://", "redis://:pw@", "ftp://valkey:6379/0"} {
+		if norm, ok := NormalizeRedisURL(bad); ok {
+			t.Fatalf("expected NormalizeRedisURL(%q) to fail, got %q", bad, norm)
+		}
+	}
+
+	// Optional in production when neither REDIS_URL nor VALKEY_URL is set.
+	base := baseProdEnv()
+	if err := ValidateProductionLookup(mapLookup(base)); err != nil {
+		t.Fatalf("expected unset Redis to pass in production, got %v", err)
+	}
+	if cfg := FromEnvWithLookup(mapLookup(base)); cfg.Redis != nil {
+		t.Fatalf("expected nil Redis config when unset, got %+v", cfg.Redis)
+	}
+
+	withRedis := cloneMap(base)
+	withRedis["REDIS_URL"] = "  valkey://default:secret@cache:6379/1  "
+	if err := ValidateProductionLookup(mapLookup(withRedis)); err != nil {
+		t.Fatalf("expected valid valkey:// REDIS_URL to pass, got %v", err)
+	}
+	cfg := FromEnvWithLookup(mapLookup(withRedis))
+	if cfg.Redis == nil || cfg.Redis.URL != "redis://default:secret@cache:6379/1" || cfg.Redis.Host() != "cache:6379" {
+		t.Fatalf("unexpected cfg.Redis: %+v", cfg.Redis)
+	}
+
+	withValkey := cloneMap(base)
+	withValkey["VALKEY_URL"] = "rediss://default:secret@tls-cache:6380/0"
+	if err := ValidateProductionLookup(mapLookup(withValkey)); err != nil {
+		t.Fatalf("expected valid VALKEY_URL to pass, got %v", err)
+	}
+	cfgValkey := FromEnvWithLookup(mapLookup(withValkey))
+	if cfgValkey.Redis == nil || cfgValkey.Redis.URL != "rediss://default:secret@tls-cache:6380/0" {
+		t.Fatalf("unexpected cfgValkey.Redis: %+v", cfgValkey.Redis)
+	}
+
+	badRedis := cloneMap(base)
+	badRedis["REDIS_URL"] = "http://cache:6379/0"
+	if err := ValidateProductionLookup(mapLookup(badRedis)); err == nil || !strings.Contains(err.Error(), "REDIS_URL") {
+		t.Fatalf("expected REDIS_URL validation error, got %v", err)
+	}
+
+	badValkey := cloneMap(base)
+	badValkey["VALKEY_URL"] = "valkey://:pw@"
+	if err := ValidateProductionLookup(mapLookup(badValkey)); err == nil || !strings.Contains(err.Error(), "VALKEY_URL") {
+		t.Fatalf("expected VALKEY_URL validation error, got %v", err)
 	}
 }

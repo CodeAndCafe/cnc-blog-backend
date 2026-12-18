@@ -16,6 +16,7 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/presence"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/s3"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/stickers"
 )
@@ -31,16 +32,20 @@ type AppState struct {
 	Realtime           *realtime.RealtimeHub
 	Presence           *presence.PresenceHub
 	S3                 *s3.S3Client
+	Redis              *redisclient.Client
 	StickerRateLimiter *stickers.StickerRateLimiter
 }
 
-// Close releases pooled database resources. Safe to call on a partially-initialized AppState.
+// Close releases pooled database and Redis resources. Safe to call on a partially-initialized AppState.
 func (s *AppState) Close() {
 	if s == nil {
 		return
 	}
 	if s.Realtime != nil {
 		s.Realtime.TriggerShutdown()
+	}
+	if s.Redis != nil {
+		_ = s.Redis.Close()
 	}
 	if s.DB != nil {
 		s.DB.Close()
@@ -108,6 +113,26 @@ func BuildStateWithConfig(ctx context.Context, cfg *config.AppConfig) (*AppState
 		}
 	}
 
+	var redisClient *redisclient.Client
+	if cfg.Redis != nil {
+		redisClient, err = redisclient.New(*cfg.Redis)
+		if err != nil {
+			pool.Close()
+			return nil, fmt.Errorf("failed to initialize Redis/Valkey client: %w", err)
+		}
+		pingCtx, cancel := context.WithTimeout(ctx, redisclient.DefaultPingTimeout)
+		pingErr := redisClient.Ping(pingCtx)
+		cancel()
+		if pingErr != nil {
+			slog.Warn("Redis/Valkey initial ping failed; continuing with lazy reconnect",
+				"host", redisClient.Host(),
+				"error", pingErr,
+			)
+		} else {
+			slog.Info("Connected to Redis/Valkey", "host", redisClient.Host())
+		}
+	}
+
 	return &AppState{
 		Config:             cfg,
 		DB:                 pool,
@@ -118,6 +143,7 @@ func BuildStateWithConfig(ctx context.Context, cfg *config.AppConfig) (*AppState
 		Realtime:           realtime.NewRealtimeHub(),
 		Presence:           presence.NewPresenceHub(),
 		S3:                 s3Client,
+		Redis:              redisClient,
 		StickerRateLimiter: stickers.NewStickerRateLimiter(),
 	}, nil
 }

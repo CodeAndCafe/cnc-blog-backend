@@ -18,6 +18,7 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/config"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/s3"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 )
@@ -60,6 +61,7 @@ func buildTestApp(t *testing.T, st *state.AppState) *middleware.ExpressApp {
 		),
 	)
 	mux.Handle("GET /health", jsonHandler)
+	mux.Handle("GET /health/ready", jsonHandler)
 	mux.Handle("/api/about", jsonHandler)
 	mux.Handle("/api/about/{rest...}", jsonHandler)
 
@@ -866,5 +868,57 @@ func TestUploadImageUsesS3BlogBucketAndEnforces20MBCapWhenConfigured(t *testing.
 	mu.Unlock()
 	if afterBig != beforeBig {
 		t.Fatalf("expected oversized upload not to hit S3, saw %d new requests", afterBig-beforeBig)
+	}
+}
+
+func TestHealthReadyEndpoint(t *testing.T) {
+	st := newTestState(t, t.TempDir(), nil, nil)
+	app := buildTestApp(t, st)
+
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /health/ready status = %d, want 200", rec.Code)
+	}
+	if gotCC := rec.Header().Get("Cache-Control"); gotCC != apperr.CacheControlPrivateNoStore {
+		t.Fatalf("GET /health/ready Cache-Control = %q, want %q", gotCC, apperr.CacheControlPrivateNoStore)
+	}
+	const wantDisabled = `{"status":"ok","postgres":"disabled","redis":"disabled"}`
+	if rec.Body.String() != wantDisabled {
+		t.Fatalf("GET /health/ready body = %q, want %q", rec.Body.String(), wantDisabled)
+	}
+
+	headRec := httptest.NewRecorder()
+	app.ServeHTTP(headRec, httptest.NewRequest(http.MethodHead, "/health/ready", nil))
+	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 {
+		t.Fatalf("HEAD /health/ready = %d len=%d, want 200 empty body", headRec.Code, headRec.Body.Len())
+	}
+
+	rc, err := redisclient.New(config.RedisConfig{URL: "redis://default:secret@127.0.0.1:1/0"})
+	if err != nil {
+		t.Fatalf("redisclient.New failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = rc.Close()
+	})
+	st.Redis = rc
+
+	degRec := httptest.NewRecorder()
+	app.ServeHTTP(degRec, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+	if degRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("degraded GET /health/ready status = %d, want 503", degRec.Code)
+	}
+	if gotCC := degRec.Header().Get("Cache-Control"); gotCC != apperr.CacheControlPrivateNoStore {
+		t.Fatalf("degraded GET /health/ready Cache-Control = %q, want %q", gotCC, apperr.CacheControlPrivateNoStore)
+	}
+	var payload readyResponse
+	if unmarshalErr := json.Unmarshal(degRec.Body.Bytes(), &payload); unmarshalErr != nil {
+		t.Fatalf("invalid degraded JSON %q: %v", degRec.Body.String(), unmarshalErr)
+	}
+	if payload.Status != "degraded" || payload.Redis != "error" || payload.Postgres != "disabled" {
+		t.Fatalf("unexpected degraded payload: %+v", payload)
+	}
+	if strings.Contains(degRec.Body.String(), "127.0.0.1") || strings.Contains(degRec.Body.String(), "secret") {
+		t.Fatalf("degraded body leaked internal host or secret: %q", degRec.Body.String())
 	}
 }

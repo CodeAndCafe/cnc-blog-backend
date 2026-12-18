@@ -15,6 +15,7 @@ services:
       HOST_NAME: "${HOST_NAME:?HOST_NAME is required}"
       IMAGES_DIR: "${IMAGES_DIR:?IMAGES_DIR is required}"
       DATABASE_URL: "${DATABASE_URL:?DATABASE_URL is required}"
+      REDIS_URL: "${REDIS_URL:-}"
       ACCESS_TOKEN_SECRET: "${ACCESS_TOKEN_SECRET:?ACCESS_TOKEN_SECRET is required}"
       SESSION_SECRET: "${SESSION_SECRET:?SESSION_SECRET is required}"
       CORS_ORIGIN: "${CORS_ORIGIN:?CORS_ORIGIN is required}"

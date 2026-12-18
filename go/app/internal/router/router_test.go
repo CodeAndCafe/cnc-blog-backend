@@ -60,6 +60,8 @@ func TestBuildAppHandlerRegistersAllGroupsWithoutConflictAndSelectsCorrectGroup(
 		// json_api_routes
 		{http.MethodGet, "/health", "json_api_routes"},
 		{http.MethodHead, "/health", "json_api_routes"},
+		{http.MethodGet, "/health/ready", "json_api_routes"},
+		{http.MethodHead, "/health/ready", "json_api_routes"},
 		{http.MethodGet, "/api/about", "json_api_routes"},
 		{http.MethodPost, "/api/about/extra", "json_api_routes"},
 		{http.MethodPost, "/api/users", "json_api_routes"},

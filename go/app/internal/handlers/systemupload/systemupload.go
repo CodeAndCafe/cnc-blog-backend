@@ -47,11 +47,20 @@ const (
 
 	// uploadChunkBytes is the streaming read/write buffer size for multipart uploads.
 	uploadChunkBytes = 32 * 1024
+
+	// readinessTimeout bounds dependency ping checks in GET /health/ready.
+	readinessTimeout = 2 * time.Second
 )
 
 type healthResponse struct {
 	Status string  `json:"status"`
 	Uptime float64 `json:"uptime"`
+}
+
+type readyResponse struct {
+	Status   string `json:"status"`
+	Postgres string `json:"postgres"`
+	Redis    string `json:"redis"`
 }
 
 type aboutResponse struct {
@@ -134,6 +143,9 @@ func SniffOrFallbackContentType(data []byte, declared, filename string) string {
 func RegisterJSONRoutes(mux *http.ServeMux, st *state.AppState) {
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		healthCheck(w, r, st)
+	})
+	mux.HandleFunc("GET /health/ready", func(w http.ResponseWriter, r *http.Request) {
+		readyCheck(w, r, st)
 	})
 	mux.HandleFunc("/api/about", aboutIndex)
 	mux.HandleFunc("/api/about/{rest...}", func(w http.ResponseWriter, r *http.Request) {
@@ -266,6 +278,52 @@ func healthCheck(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 	writeExpressJSONForRequest(w, r, http.StatusOK, healthResponse{
 		Status: "ok",
 		Uptime: formatUptimeSecs(rawSecs),
+	})
+}
+
+func readyCheck(w http.ResponseWriter, r *http.Request, st *state.AppState) {
+	apperr.SetCacheControl(w, apperr.CacheControlPrivateNoStore)
+
+	parentCtx := context.Background()
+	if r != nil && r.Context() != nil {
+		parentCtx = r.Context()
+	}
+
+	pgStatus := "disabled"
+	if st != nil && st.DB != nil {
+		pgCtx, cancelPG := context.WithTimeout(parentCtx, readinessTimeout)
+		err := st.DB.Ping(pgCtx)
+		cancelPG()
+		if err != nil {
+			pgStatus = "error"
+		} else {
+			pgStatus = "ok"
+		}
+	}
+
+	redisStatus := "disabled"
+	if st != nil && st.Redis != nil {
+		redisCtx, cancelRedis := context.WithTimeout(parentCtx, readinessTimeout)
+		err := st.Redis.Ping(redisCtx)
+		cancelRedis()
+		if err != nil {
+			redisStatus = "error"
+		} else {
+			redisStatus = "ok"
+		}
+	}
+
+	statusCode := http.StatusOK
+	overall := "ok"
+	if pgStatus == "error" || redisStatus == "error" {
+		statusCode = http.StatusServiceUnavailable
+		overall = "degraded"
+	}
+
+	writeExpressJSONForRequest(w, r, statusCode, readyResponse{
+		Status:   overall,
+		Postgres: pgStatus,
+		Redis:    redisStatus,
 	})
 }
 

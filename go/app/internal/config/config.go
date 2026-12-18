@@ -226,6 +226,77 @@ func ParseS3Config(lookup LookupFunc) *S3Config {
 	}
 }
 
+// RedisConfig holds optional Redis / Valkey connection settings.
+type RedisConfig struct {
+	URL string
+}
+
+// Host returns the parsed host[:port] without userinfo, or "" if unavailable.
+func (r RedisConfig) Host() string {
+	norm, ok := NormalizeRedisURL(r.URL)
+	if !ok {
+		return ""
+	}
+	parsed, err := url.Parse(norm)
+	if err != nil {
+		return ""
+	}
+	return parsed.Host
+}
+
+func (r RedisConfig) String() string {
+	if host := r.Host(); host != "" {
+		return fmt.Sprintf("RedisConfig{URL:[REDACTED] Host:%q}", host)
+	}
+	return "RedisConfig{URL:[REDACTED]}"
+}
+
+func (r RedisConfig) GoString() string { return r.String() }
+
+func (r RedisConfig) LogValue() slog.Value {
+	return slog.StringValue(r.String())
+}
+
+// NormalizeRedisURL validates and normalizes a redis://, rediss://, valkey://, or valkeys:// URL with a host,
+// stripping surrounding JS whitespace and rewriting valkey schemes to redis for go-redis compatibility.
+func NormalizeRedisURL(raw string) (string, bool) {
+	trimmed := trimJSWhitespace(raw)
+	if strings.HasPrefix(trimmed, "valkey://") {
+		trimmed = "redis://" + strings.TrimPrefix(trimmed, "valkey://")
+	} else if strings.HasPrefix(trimmed, "valkeys://") {
+		trimmed = "rediss://" + strings.TrimPrefix(trimmed, "valkeys://")
+	} else if !strings.HasPrefix(trimmed, "redis://") && !strings.HasPrefix(trimmed, "rediss://") {
+		return "", false
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "", false
+	}
+	if (parsed.Scheme != "redis" && parsed.Scheme != "rediss") || parsed.Hostname() == "" {
+		return "", false
+	}
+	return trimmed, true
+}
+
+// ParseRedisConfig parses optional RedisConfig from REDIS_URL, falling back to VALKEY_URL.
+func ParseRedisConfig(lookup LookupFunc) *RedisConfig {
+	if lookup == nil {
+		return nil
+	}
+	raw, ok := lookup("REDIS_URL")
+	if !ok {
+		raw, ok = lookup("VALKEY_URL")
+	}
+	if !ok {
+		return nil
+	}
+	norm, valid := NormalizeRedisURL(raw)
+	if !valid {
+		return nil
+	}
+	return &RedisConfig{URL: norm}
+}
+
 // AppConfig holds runtime application configuration.
 type AppConfig struct {
 	Port              uint16
@@ -241,6 +312,7 @@ type AppConfig struct {
 	Rauthy            *RauthyConfig
 	LiveKit           *LiveKitConfig
 	S3                *S3Config
+	Redis             *RedisConfig
 }
 
 func (c AppConfig) String() string {
@@ -260,9 +332,13 @@ func (c AppConfig) String() string {
 	if c.S3 != nil {
 		s3Str = c.S3.String()
 	}
+	redisStr := "<nil>"
+	if c.Redis != nil {
+		redisStr = c.Redis.String()
+	}
 	return fmt.Sprintf(
-		"AppConfig{Port:%d HostName:%q DatabaseURL:[REDACTED] AccessTokenSecret:[REDACTED] SessionSecret:[REDACTED] IsProduction:%t CorsOrigin:%q BackendURL:%s AppURL:%q ImagesDir:%q Rauthy:%s LiveKit:%s S3:%s}",
-		c.Port, c.HostName, c.IsProduction, c.CorsOrigin, backendURL, c.AppURL, c.ImagesDir, rauthyStr, livekitStr, s3Str,
+		"AppConfig{Port:%d HostName:%q DatabaseURL:[REDACTED] AccessTokenSecret:[REDACTED] SessionSecret:[REDACTED] IsProduction:%t CorsOrigin:%q BackendURL:%s AppURL:%q ImagesDir:%q Rauthy:%s LiveKit:%s S3:%s Redis:%s}",
+		c.Port, c.HostName, c.IsProduction, c.CorsOrigin, backendURL, c.AppURL, c.ImagesDir, rauthyStr, livekitStr, s3Str, redisStr,
 	)
 }
 
@@ -374,6 +450,7 @@ func FromEnvWithLookup(lookup LookupFunc) *AppConfig {
 	}
 
 	s3Cfg := ParseS3Config(lookup)
+	redisCfg := ParseRedisConfig(lookup)
 
 	return &AppConfig{
 		Port:              port,
@@ -389,6 +466,7 @@ func FromEnvWithLookup(lookup LookupFunc) *AppConfig {
 		Rauthy:            rauthy,
 		LiveKit:           livekit,
 		S3:                s3Cfg,
+		Redis:             redisCfg,
 	}
 }
 
@@ -531,6 +609,15 @@ func ValidateProductionLookup(lookup LookupFunc) error {
 	if rawS3PublicURL, ok := lookup("S3_PUBLIC_URL"); ok {
 		if _, valid := NormalizeHTTPURL(rawS3PublicURL); !valid {
 			return fmt.Errorf("S3_PUBLIC_URL must be a valid http:// or https:// URL with a host")
+		}
+	}
+	if rawRedisURL, ok := lookup("REDIS_URL"); ok {
+		if _, valid := NormalizeRedisURL(rawRedisURL); !valid {
+			return fmt.Errorf("REDIS_URL must be a valid redis://, rediss://, valkey://, or valkeys:// URL with a host")
+		}
+	} else if rawValkeyURL, ok := lookup("VALKEY_URL"); ok {
+		if _, valid := NormalizeRedisURL(rawValkeyURL); !valid {
+			return fmt.Errorf("VALKEY_URL must be a valid redis://, rediss://, valkey://, or valkeys:// URL with a host")
 		}
 	}
 

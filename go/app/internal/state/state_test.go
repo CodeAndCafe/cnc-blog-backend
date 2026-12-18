@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/config"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 )
 
 func TestDeriveCookieKeyAndOIDCClient(t *testing.T) {
@@ -38,4 +39,17 @@ func TestBuildStateFailsFastOnUnreachablePostgres(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "failed to connect to PostgreSQL") {
 		t.Fatalf("expected PostgreSQL error, got %v", err)
 	}
+}
+
+func TestAppStateCloseHandlesNilAndRedisClient(t *testing.T) {
+	var nilState *AppState
+	nilState.Close()
+
+	rc, err := redisclient.New(config.RedisConfig{URL: "redis://127.0.0.1:6389/0"})
+	if err != nil {
+		t.Fatalf("redisclient.New failed: %v", err)
+	}
+	st := &AppState{Redis: rc}
+	st.Close()
+	st.Close()
 }
