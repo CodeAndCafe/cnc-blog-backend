@@ -1681,6 +1681,25 @@ func deletePost(w http.ResponseWriter, r *http.Request, st *state.AppState) *app
 	return nil
 }
 
+func buildUniquePostSlug(postID uuid.UUID, title string, translations post.PostTranslations) string {
+	shortID := base.UUIDRandomSuffix(postID, 8)
+	baseSlug := slug.GeneratePostSlug(title)
+	if baseSlug == "" {
+		for _, fallbackLoc := range [3]string{"en", "vi", "ja"} {
+			if tr, exists := translations[fallbackLoc]; exists {
+				if candidate := slug.GeneratePostSlug(tr.Title); candidate != "" {
+					baseSlug = candidate
+					break
+				}
+			}
+		}
+	}
+	if baseSlug == "" {
+		return "post-" + shortID
+	}
+	return baseSlug + "-" + shortID
+}
+
 func createPost(w http.ResponseWriter, r *http.Request, st *state.AppState) *apperr.AppError {
 	authUser, appErr := middleware.AuthenticateRequest(r, st.Config.AccessTokenSecret)
 	if appErr != nil {
@@ -1696,21 +1715,7 @@ func createPost(w http.ResponseWriter, r *http.Request, st *state.AppState) *app
 	}
 
 	postID := base.GenerateUUID()
-	postSlug := slug.GeneratePostSlug(input.title)
-	if postSlug == "" {
-		for _, fallbackLoc := range [3]string{"en", "vi", "ja"} {
-			if tr, exists := input.translations[fallbackLoc]; exists {
-				if candidate := slug.GeneratePostSlug(tr.Title); candidate != "" {
-					postSlug = candidate
-					break
-				}
-			}
-		}
-		if postSlug == "" {
-			short := base.UUIDRandomSuffix(postID, 8)
-			postSlug = "post-" + short
-		}
-	}
+	postSlug := buildUniquePostSlug(postID, input.title, input.translations)
 
 	now := time.Now().UTC()
 	ownerID := authUser.ID

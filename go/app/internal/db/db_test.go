@@ -100,6 +100,12 @@ func TestCreateLazyPoolValidatesURIsAndConfig(t *testing.T) {
 			t.Errorf("SchemaSQL missing %q", wantAlter)
 		}
 	}
+	if !strings.Contains(SchemaSQL, "CREATE UNIQUE INDEX idx_posts_slug_active ON posts (slug) WHERE deleted = FALSE;") {
+		t.Fatal("SchemaSQL missing UNIQUE idx_posts_slug_active")
+	}
+	if strings.Contains(SchemaSQL, "CREATE INDEX IF NOT EXISTS idx_posts_slug_active") {
+		t.Fatal("SchemaSQL still contains non-unique idx_posts_slug_active")
+	}
 }
 
 func TestConnectDBFailsFastOnUnreachableURI(t *testing.T) {

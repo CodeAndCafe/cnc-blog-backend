@@ -844,3 +844,43 @@ func TestFastSQLPaginationBoundsAndCacheControlGuardsAuth(t *testing.T) {
 		t.Errorf("empty auth header cache-control = %q", got)
 	}
 }
+
+func TestBuildUniquePostSlug(t *testing.T) {
+	id1 := uuid.MustParse("01960101-aaaa-7000-8000-1122a1b2c3d4")
+	id2 := uuid.MustParse("01960101-aaaa-7000-8000-1122ffeeddcc")
+
+	// 1. Standard title appends trailing 8 random hex chars (not leading timestamp chars).
+	got1 := buildUniquePostSlug(id1, "Kiến trúc Code & Cafe 2026", nil)
+	want1 := "kien-truc-code-cafe-2026-a1b2c3d4"
+	if got1 != want1 {
+		t.Fatalf("buildUniquePostSlug standard = %q, want %q", got1, want1)
+	}
+
+	// 2. Two distinct UUIDs with identical titles produce distinct slugs.
+	got2 := buildUniquePostSlug(id2, "Kiến trúc Code & Cafe 2026", nil)
+	want2 := "kien-truc-code-cafe-2026-ffeeddcc"
+	if got2 != want2 || got2 == got1 {
+		t.Fatalf("buildUniquePostSlug distinct UUIDs = %q vs %q, want %q", got2, got1, want2)
+	}
+
+	// 3. Non-ASCII-only primary title falls back to localized English title + -<8hex>.
+	tr := post.PostTranslations{
+		"en": {
+			Title:       "Go + Valkey Architecture",
+			Description: "Desc",
+			Content:     "<p>Body</p>",
+		},
+	}
+	got3 := buildUniquePostSlug(id1, "日本語タイトル", tr)
+	want3 := "go-valkey-architecture-a1b2c3d4"
+	if got3 != want3 {
+		t.Fatalf("buildUniquePostSlug localized fallback = %q, want %q", got3, want3)
+	}
+
+	// 4. Non-ASCII-only title without fallback produces post-<8hex>.
+	got4 := buildUniquePostSlug(id1, "日本語タイトル", nil)
+	want4 := "post-a1b2c3d4"
+	if got4 != want4 {
+		t.Fatalf("buildUniquePostSlug empty fallback = %q, want %q", got4, want4)
+	}
+}

@@ -140,7 +140,45 @@ ALTER TABLE posts ADD COLUMN IF NOT EXISTS default_locale TEXT NOT NULL DEFAULT 
 ALTER TABLE posts ADD COLUMN IF NOT EXISTS translations JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 CREATE INDEX IF NOT EXISTS idx_posts_active_created ON posts (created_at DESC, id DESC) WHERE deleted = FALSE;
-CREATE INDEX IF NOT EXISTS idx_posts_slug_active ON posts (slug) WHERE deleted = FALSE;
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM pg_class c
+        JOIN pg_index i ON i.indexrelid = c.oid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relname = 'idx_posts_slug_active'
+          AND n.nspname = current_schema()
+          AND NOT i.indisunique
+    ) THEN
+        DROP INDEX idx_posts_slug_active;
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_class c
+        JOIN pg_index i ON i.indexrelid = c.oid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relname = 'idx_posts_slug_active'
+          AND n.nspname = current_schema()
+          AND i.indisunique
+    ) THEN
+        WITH ranked AS (
+            SELECT id,
+                   slug,
+                   ROW_NUMBER() OVER (PARTITION BY slug ORDER BY created_at ASC, id ASC) AS rn
+            FROM posts
+            WHERE deleted = FALSE
+        )
+        UPDATE posts p
+        SET slug = r.slug || '-' || right(replace(p.id::text, '-', ''), 8)
+        FROM ranked r
+        WHERE p.id = r.id
+          AND r.rn > 1;
+
+        CREATE UNIQUE INDEX idx_posts_slug_active ON posts (slug) WHERE deleted = FALSE;
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_posts_user_id_active ON posts (user_id, created_at DESC, id DESC) WHERE deleted = FALSE;
 
 CREATE TABLE IF NOT EXISTS blogs (
