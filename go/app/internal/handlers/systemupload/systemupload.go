@@ -27,6 +27,7 @@ import (
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/config"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/media"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	s3pkg "github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/s3"
@@ -221,6 +222,7 @@ func StaticImagesHandler(st *state.AppState) http.Handler {
 		return middleware.StaticImagesMiddleware(http.NotFoundHandler())
 	}
 	absRoot, absErr := filepath.Abs(st.ImagesDir)
+	fallbackCache := media.NewVariantCache()
 	serveFile := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if absErr != nil {
 			http.NotFound(w, r)
@@ -262,6 +264,51 @@ func StaticImagesHandler(st *state.AppState) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		modTime := info.ModTime().UTC()
+
+		// Optional on-the-fly image resizing when ?w=<width> is provided.
+		// When ?w is omitted, preserve exact original static file serving behavior.
+		if r.URL != nil && r.URL.RawQuery != "" {
+			q := r.URL.Query()
+			targetW, wProvided, wValid := media.ParseWidthParam(q.Get("w"))
+			if wProvided && !wValid {
+				apperr.BadRequest("Invalid width parameter").WriteResponse(w)
+				return
+			}
+			if wProvided {
+				quality := media.ParseQualityParam(q.Get("q"))
+				acceptWebP := media.AcceptsWebP(r.Header.Get("Accept"))
+				cacheKey := fmt.Sprintf(
+					"static:%s:%d:%d|w=%d|q=%d|webp=%t",
+					cleaned,
+					info.Size(),
+					modTime.UnixNano(),
+					targetW,
+					quality,
+					acceptWebP,
+				)
+				cache := resolveMediaCache(st, fallbackCache)
+				if cached, hit := cache.Get(r.Context(), st.Redis, cacheKey); hit {
+					writeMediaVariantResponse(w, r, cached)
+					return
+				}
+				if info.Size() <= media.MaxSourceBytes {
+					if rawBytes, readErr := os.ReadFile(absTarget); readErr == nil {
+						if transformed, tErr := media.TransformImage(rawBytes, targetW, quality, acceptWebP); tErr == nil {
+							variant := media.CachedVariant{
+								Data:        transformed.Data,
+								ContentType: transformed.ContentType,
+								ETag:        transformed.ETag,
+							}
+							cache.Set(r.Context(), st.Redis, cacheKey, variant)
+							writeMediaVariantResponse(w, r, variant)
+							return
+						}
+					}
+				}
+			}
+		}
+
 		f, err := os.Open(absTarget)
 		if err != nil {
 			http.NotFound(w, r)
@@ -275,7 +322,6 @@ func StaticImagesHandler(st *state.AppState) http.Handler {
 
 		// Set deterministic weak ETag before http.ServeContent so If-None-Match yields 304
 		// with the matching weak ETag on both GET and HEAD requests.
-		modTime := info.ModTime().UTC()
 		lmStr := ""
 		if !modTime.IsZero() && !modTime.Equal(time.Unix(0, 0).UTC()) {
 			lmStr = modTime.Format(http.TimeFormat)
@@ -469,6 +515,7 @@ func uploadImage(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 
 	if st.S3 != nil {
 		var uploadedKey string
+		var formPurpose string
 		cleanupS3 := func() {
 			if uploadedKey == "" {
 				return
@@ -492,6 +539,13 @@ func uploadImage(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 
 			fieldName, rawFileName, hasFileName := parsePartDisposition(part)
 			if fieldName == "" || !hasFileName {
+				if isAvatarFieldName(fieldName) {
+					if val, rErr := io.ReadAll(io.LimitReader(part, 64)); rErr == nil {
+						if isAvatarFieldValue(fieldName, string(val)) {
+							formPurpose = "avatar"
+						}
+					}
+				}
 				_ = part.Close()
 				continue
 			}
@@ -516,10 +570,17 @@ func uploadImage(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 			}
 
 			contentType := SniffOrFallbackContentType(data, declaredCT, originalName)
+			if isAvatarUpload(r, originalName, formPurpose) {
+				if capped, cappedCT, cappedExt, resized := media.CapAvatarUpload(data, media.MaxAvatarUploadDimension); resized {
+					data = capped
+					contentType = cappedCT
+					originalName = replaceFilenameExt(originalName, cappedExt)
+				}
+			}
 			nowMs := time.Now().UnixMilli()
 			key := fmt.Sprintf("blog/images/%d-%s", nowMs, originalName)
 
-			if putErr := st.S3.PutObject(r.Context(), st.S3.BlogBucket(), key, data, contentType); putErr != nil {
+			if putErr := st.S3.PutObjectWithCacheControl(r.Context(), st.S3.BlogBucket(), key, data, contentType, s3pkg.CacheControlImmutable); putErr != nil {
 				return apperr.Internal(putErr.Error())
 			}
 
@@ -539,6 +600,7 @@ func uploadImage(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 
 	var savedFilename string
 	var savedPath string
+	var formPurpose string
 	cleanupLocal := func() {
 		if savedPath == "" {
 			return
@@ -560,7 +622,14 @@ func uploadImage(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 
 		fieldName, rawFileName, hasFileName := parsePartDisposition(part)
 		if fieldName == "" || !hasFileName {
-			// Non-file text field: skip & drain (matching Multer upload.single("file")).
+			// Non-file text field: capture optional avatar hint and drain (matching Multer upload.single("file")).
+			if isAvatarFieldName(fieldName) {
+				if val, rErr := io.ReadAll(io.LimitReader(part, 64)); rErr == nil {
+					if isAvatarFieldValue(fieldName, string(val)) {
+						formPurpose = "avatar"
+					}
+				}
+			}
 			_ = part.Close()
 			continue
 		}
@@ -586,6 +655,27 @@ func uploadImage(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 		}
 
 		nowMs := time.Now().UnixMilli()
+		if isAvatarUpload(r, originalName, formPurpose) {
+			data, appErr := readBoundedPart(part, MaxBlogImageUploadBytes)
+			_ = part.Close()
+			if appErr != nil {
+				return appErr
+			}
+			if capped, _, cappedExt, resized := media.CapAvatarUpload(data, media.MaxAvatarUploadDimension); resized {
+				data = capped
+				originalName = replaceFilenameExt(originalName, cappedExt)
+			}
+			filename := fmt.Sprintf("%d-%s", nowMs, originalName)
+			destPath := filepath.Join(st.ImagesDir, filename)
+			if wErr := os.WriteFile(destPath, data, 0o644); wErr != nil {
+				_ = os.Remove(destPath)
+				return apperr.Internal(wErr.Error())
+			}
+			savedFilename = filename
+			savedPath = destPath
+			continue
+		}
+
 		filename := fmt.Sprintf("%d-%s", nowMs, originalName)
 		destPath := filepath.Join(st.ImagesDir, filename)
 
@@ -882,6 +972,49 @@ func hasForbiddenStaticSegment(rawPath string) bool {
 		}
 	}
 	return false
+}
+
+func isAvatarFieldName(name string) bool {
+	return strings.EqualFold(name, "purpose") ||
+		strings.EqualFold(name, "type") ||
+		strings.EqualFold(name, "kind") ||
+		strings.EqualFold(name, "isAvatar")
+}
+
+func isAvatarFieldValue(name, value string) bool {
+	trimmed := strings.TrimSpace(value)
+	if strings.EqualFold(name, "isAvatar") {
+		return strings.EqualFold(trimmed, "true") || trimmed == "1"
+	}
+	return strings.EqualFold(trimmed, "avatar")
+}
+
+func isAvatarUpload(r *http.Request, originalName string, formPurpose string) bool {
+	if r != nil && r.URL != nil {
+		q := r.URL.Query()
+		for _, key := range []string{"purpose", "type", "kind"} {
+			if strings.EqualFold(strings.TrimSpace(q.Get(key)), "avatar") {
+				return true
+			}
+		}
+		if raw := strings.TrimSpace(q.Get("isAvatar")); strings.EqualFold(raw, "true") || raw == "1" {
+			return true
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(formPurpose), "avatar") {
+		return true
+	}
+	return strings.Contains(asciiLower(originalName), "avatar")
+}
+
+func replaceFilenameExt(name, newExt string) string {
+	if newExt == "" {
+		return name
+	}
+	if dot := strings.LastIndexByte(name, '.'); dot > 0 {
+		return name[:dot+1] + newExt
+	}
+	return name + "." + newExt
 }
 
 func asciiLower(s string) string {

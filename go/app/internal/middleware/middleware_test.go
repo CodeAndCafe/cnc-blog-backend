@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"io"
 	"net/http"
@@ -149,6 +150,7 @@ func TestNormalizeExpressPathAndRedact(t *testing.T) {
 		{"/api/Blogs/650000000000000000000001/ReStOrE", "/api/blogs/650000000000000000000001/restore"},
 		{"/api/Users/Profile/", "/api/users/profile"},
 		{"/api/Upload/Images", "/api/upload/images"},
+		{"/api/Media/Image/", "/api/media/image"},
 		{"/api/Me/Stored/Blogs", "/api/me/stored/blogs"},
 		{"/api/Me/Posts/", "/api/me/posts"},
 		{"/api/Me/CV/", "/api/me/cv"},
@@ -358,6 +360,8 @@ func TestStaticImagesHandler(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/images/note.txt", nil))
 	if rec.Code != 200 || rec.Header().Get("Cache-Control") != "public, max-age=31536000, immutable" ||
+		rec.Header().Get("X-Content-Type-Options") != "nosniff" ||
+		rec.Header().Get("Cross-Origin-Resource-Policy") != "cross-origin" ||
 		!strings.Contains(rec.Header().Get("Content-Type"), "charset=utf-8") ||
 		!strings.HasPrefix(rec.Header().Get("ETag"), `W/"`) {
 		t.Fatalf("static ok = %d %v", rec.Code, rec.Header())
@@ -549,5 +553,54 @@ func TestJWTJtiRevocationAndLegacyCompatibility(t *testing.T) {
 	}
 	if got, appErr := VerifyJWT(legacyTok, secret); appErr != nil || got.ID != user.ID {
 		t.Fatalf("expected legacy JWT without jti to remain valid, got (%+v, %v)", got, appErr)
+	}
+}
+
+func TestExpressAppSecurityHeadersHSTSAndNosniff(t *testing.T) {
+	app := NewExpressApp(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}), "https://codeandcafe.com")
+
+	// Plain HTTP: sets X-Content-Type-Options: nosniff, omits HSTS.
+	recHTTP := httptest.NewRecorder()
+	app.ServeHTTP(recHTTP, httptest.NewRequest(http.MethodGet, "http://api.codeandcafe.com/health", nil))
+	if got := recHTTP.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("HTTP X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := recHTTP.Header().Get("Strict-Transport-Security"); got != "" {
+		t.Fatalf("HTTP should not emit HSTS, got %q", got)
+	}
+
+	// X-Forwarded-Proto: https -> emits HSTS + nosniff.
+	reqXFP := httptest.NewRequest(http.MethodGet, "http://api.codeandcafe.com/health", nil)
+	reqXFP.Header.Set("X-Forwarded-Proto", "https, http")
+	recXFP := httptest.NewRecorder()
+	app.ServeHTTP(recXFP, reqXFP)
+	if got := recXFP.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("XFP X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := recXFP.Header().Get("Strict-Transport-Security"); got != StrictTransportSecurityValue {
+		t.Fatalf("XFP HSTS = %q, want %q", got, StrictTransportSecurityValue)
+	}
+
+	// Direct TLS connection -> emits HSTS + nosniff.
+	reqTLS := httptest.NewRequest(http.MethodGet, "http://api.codeandcafe.com/health", nil)
+	reqTLS.TLS = &tls.ConnectionState{}
+	recTLS := httptest.NewRecorder()
+	app.ServeHTTP(recTLS, reqTLS)
+	if got := recTLS.Header().Get("Strict-Transport-Security"); got != StrictTransportSecurityValue {
+		t.Fatalf("TLS HSTS = %q, want %q", got, StrictTransportSecurityValue)
+	}
+
+	// OPTIONS preflight over X-Forwarded-Proto: https -> emits HSTS + nosniff.
+	reqOpt := httptest.NewRequest(http.MethodOptions, "http://api.codeandcafe.com/api/posts", nil)
+	reqOpt.Header.Set("X-Forwarded-Proto", "https")
+	recOpt := httptest.NewRecorder()
+	app.ServeHTTP(recOpt, reqOpt)
+	if recOpt.Code != http.StatusNoContent ||
+		recOpt.Header().Get("X-Content-Type-Options") != "nosniff" ||
+		recOpt.Header().Get("Strict-Transport-Security") != StrictTransportSecurityValue {
+		t.Fatalf("OPTIONS HTTPS headers = %d %v", recOpt.Code, recOpt.Header())
 	}
 }

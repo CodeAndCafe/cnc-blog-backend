@@ -37,6 +37,9 @@ const (
 
 	// minCompressBytes matches tower-http CompressionLayer DefaultPredicate (SizeAbove::new(32)).
 	minCompressBytes = 32
+
+	// StrictTransportSecurityValue is the HSTS header attached on HTTPS requests.
+	StrictTransportSecurityValue = "max-age=63072000; includeSubDomains; preload"
 )
 
 type ctxKeyOriginalPath struct{}
@@ -113,6 +116,7 @@ func NormalizeExpressPath(rawPath string) string {
 			switch {
 			case strings.EqualFold(second, "users"),
 				strings.EqualFold(second, "upload"),
+				strings.EqualFold(second, "media"),
 				strings.EqualFold(second, "me"),
 				strings.EqualFold(second, "livekit"):
 				for i := 1; i < len(segs); i++ {
@@ -219,10 +223,42 @@ func ResolveAllowedOrigin(corsOrigin, requestOrigin string) string {
 	return allowed[0]
 }
 
+// IsHTTPSRequest reports whether r arrived over TLS or an HTTPS reverse proxy (X-Forwarded-Proto: https).
+func IsHTTPSRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if r.URL != nil && strings.EqualFold(r.URL.Scheme, "https") {
+		return true
+	}
+	if xfp := r.Header.Get("X-Forwarded-Proto"); xfp != "" {
+		first, _, _ := strings.Cut(xfp, ",")
+		if strings.EqualFold(strings.TrimSpace(first), "https") {
+			return true
+		}
+	}
+	return false
+}
+
+// AttachSecurityHeaders sets baseline HTTP hardening headers on responses:
+// X-Content-Type-Options: nosniff always, plus Strict-Transport-Security when served over HTTPS.
+func AttachSecurityHeaders(h http.Header, isHTTPS bool) {
+	if h.Get("X-Content-Type-Options") == "" {
+		h.Set("X-Content-Type-Options", "nosniff")
+	}
+	if isHTTPS {
+		h.Set("Strict-Transport-Security", StrictTransportSecurityValue)
+	}
+}
+
 // WriteCORSPreflightResponse writes Express cors({ origin, credentials: true }) OPTIONS preflight response (204).
 func WriteCORSPreflightResponse(w http.ResponseWriter, r *http.Request, corsOrigin string) {
 	effectiveOrigin := ResolveAllowedOrigin(corsOrigin, r.Header.Get("Origin"))
 	h := w.Header()
+	AttachSecurityHeaders(h, IsHTTPSRequest(r))
 	h.Set("Access-Control-Allow-Origin", effectiveOrigin)
 	h.Set("Access-Control-Allow-Credentials", "true")
 	h.Set("Access-Control-Allow-Methods", "GET,HEAD,PUT,PATCH,POST,DELETE")
@@ -255,16 +291,18 @@ func AttachCORSHeaders(h http.Header, corsOrigin string) {
 	h.Set("Vary", existing+", Origin")
 }
 
-// corsResponseWriter ensures CORS headers are attached before WriteHeader/Write (including SSE streams).
+// corsResponseWriter ensures CORS and baseline security headers are attached before WriteHeader/Write (including SSE streams).
 type corsResponseWriter struct {
 	http.ResponseWriter
 	origin      string
+	isHTTPS     bool
 	wroteHeader bool
 }
 
 func (w *corsResponseWriter) ensureCORS() {
 	if !w.wroteHeader {
 		AttachCORSHeaders(w.Header(), w.origin)
+		AttachSecurityHeaders(w.Header(), w.isHTTPS)
 		w.wroteHeader = true
 	}
 }
@@ -368,6 +406,7 @@ func (a *ExpressApp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cw := &corsResponseWriter{
 		ResponseWriter: w,
 		origin:         effectiveOrigin,
+		isHTTPS:        IsHTTPSRequest(r),
 	}
 	a.handler.ServeHTTP(cw, r2)
 	cw.ensureCORS()
@@ -745,6 +784,11 @@ func stripWeakETagPrefix(tag string) string {
 	return tag
 }
 
+// WeakETagMatches implements RFC 9110 weak ETag comparison for If-None-Match.
+func WeakETagMatches(ifNoneMatch, etag string) bool {
+	return weakETagMatches(ifNoneMatch, etag)
+}
+
 // weakETagMatches implements RFC 9110 §8.8.3.2 / §13.1.2 weak ETag comparison.
 func weakETagMatches(ifNoneMatch, etag string) bool {
 	target := stripWeakETagPrefix(etag)
@@ -1083,23 +1127,27 @@ func (w *staticImagesWriter) WriteHeader(code int) {
 		w.notFound = true
 		return
 	}
-	if code >= 200 && code < 300 {
+	if (code >= 200 && code < 300) || code == http.StatusNotModified {
 		h := w.Header()
 		h.Set("Cache-Control", "public, max-age=31536000, immutable")
-		if h.Get("Accept-Ranges") == "" {
-			h.Set("Accept-Ranges", "bytes")
-		}
-		if ct := h.Get("Content-Type"); strings.HasPrefix(ct, "text/") && !strings.Contains(ct, "charset=") {
-			h.Set("Content-Type", ct+"; charset=utf-8")
-		}
-		if h.Get("ETag") == "" {
-			lenStr := h.Get("Content-Length")
-			if lenStr == "" {
-				lenStr = "0"
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Cross-Origin-Resource-Policy", "cross-origin")
+		if code >= 200 && code < 300 {
+			if h.Get("Accept-Ranges") == "" {
+				h.Set("Accept-Ranges", "bytes")
 			}
-			lmStr := h.Get("Last-Modified")
-			seed := fmt.Sprintf("%s:%s:%s", w.origPath, lenStr, lmStr)
-			h.Set("ETag", apperr.ComputeWeakETag([]byte(seed)))
+			if ct := h.Get("Content-Type"); strings.HasPrefix(ct, "text/") && !strings.Contains(ct, "charset=") {
+				h.Set("Content-Type", ct+"; charset=utf-8")
+			}
+			if h.Get("ETag") == "" {
+				lenStr := h.Get("Content-Length")
+				if lenStr == "" {
+					lenStr = "0"
+				}
+				lmStr := h.Get("Last-Modified")
+				seed := fmt.Sprintf("%s:%s:%s", w.origPath, lenStr, lmStr)
+				h.Set("ETag", apperr.ComputeWeakETag([]byte(seed)))
+			}
 		}
 	}
 	w.ResponseWriter.WriteHeader(code)

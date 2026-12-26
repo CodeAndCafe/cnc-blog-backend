@@ -22,6 +22,7 @@ import (
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/handlers/systemupload"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/media"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/chat"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/s3"
@@ -614,7 +615,7 @@ func resolveSafeLocalAttachmentPath(imagesDir, storageKey string) (string, *appe
 	return filepath.Join(normalParts...), nil
 }
 
-// POST /api/chat/conversations/{id}/avatar — upload custom group avatar ("file" or fallback "avatar", <= 5 MB).
+// POST /api/chat/conversations/{id}/avatar - upload custom group avatar ("file" or fallback "avatar", <= 5 MB).
 func uploadGroupAvatar(w http.ResponseWriter, r *http.Request, st *state.AppState) *apperr.AppError {
 	authUser, appErr := authenticateBearer(r, st)
 	if appErr != nil {
@@ -711,6 +712,11 @@ func uploadGroupAvatar(w http.ResponseWriter, r *http.Request, st *state.AppStat
 	if appErr != nil {
 		return appErr
 	}
+	if capped, cappedCT, cappedExt, resized := media.CapAvatarUpload(chosen.data, media.MaxAvatarUploadDimension); resized {
+		chosen.data = capped
+		validated.mimeType = cappedCT
+		validated.extension = cappedExt
+	}
 	avatarUUID := base.GenerateUUID()
 
 	var (
@@ -720,7 +726,7 @@ func uploadGroupAvatar(w http.ResponseWriter, r *http.Request, st *state.AppStat
 	if st.S3 != nil {
 		bucket := st.S3.BlogBucket()
 		key := fmt.Sprintf("blog/images/chat-avatars/%s/%s.%s", convID, avatarUUID, validated.extension)
-		if err := st.S3.PutObject(ctx, bucket, key, chosen.data, validated.mimeType); err != nil {
+		if err := st.S3.PutObjectWithCacheControl(ctx, bucket, key, chosen.data, validated.mimeType, s3.CacheControlImmutable); err != nil {
 			return apperr.Internal(err.Error())
 		}
 		publicURL = st.S3.PublicBlogURL(key)
@@ -781,7 +787,7 @@ func uploadGroupAvatar(w http.ResponseWriter, r *http.Request, st *state.AppStat
 	return nil
 }
 
-// POST /api/chat/conversations/{id}/attachments — atomic upload & send (1..=5 "file" parts + optional "content").
+// POST /api/chat/conversations/{id}/attachments - atomic upload & send (1..=5 "file" parts + optional "content").
 func uploadChatAttachments(w http.ResponseWriter, r *http.Request, st *state.AppState) *apperr.AppError {
 	authUser, appErr := authenticateBearer(r, st)
 	if appErr != nil {
@@ -929,7 +935,7 @@ func uploadChatAttachments(w http.ResponseWriter, r *http.Request, st *state.App
 		bucket := st.S3.ChatBucket()
 		for _, f := range staged {
 			key := fmt.Sprintf("chat/%s/%s/%s", convID, f.id, f.fileName)
-			if err := st.S3.PutObject(ctx, bucket, key, f.data, f.mimeType); err != nil {
+			if err := st.S3.PutObjectWithCacheControl(ctx, bucket, key, f.data, f.mimeType, s3.CacheControlImmutable); err != nil {
 				rollbackUploadedTargets(ctx, st, uploadedTargets)
 				return apperr.Internal(err.Error())
 			}
@@ -1016,7 +1022,7 @@ func uploadChatAttachments(w http.ResponseWriter, r *http.Request, st *state.App
 	return nil
 }
 
-// GET /api/chat/attachments/{id}/download — authenticated streaming proxy (accepts Bearer or ?token=).
+// GET /api/chat/attachments/{id}/download - authenticated streaming proxy (accepts Bearer or ?token=).
 func downloadChatAttachment(w http.ResponseWriter, r *http.Request, st *state.AppState) *apperr.AppError {
 	qv, appErr := parseQueryValues(r)
 	if appErr != nil {

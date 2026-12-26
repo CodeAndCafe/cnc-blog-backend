@@ -13,6 +13,8 @@ import (
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/config"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/db"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/mailer"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/media"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/presence"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
@@ -33,7 +35,10 @@ type AppState struct {
 	Presence           *presence.PresenceHub
 	S3                 *s3.S3Client
 	Redis              *redisclient.Client
+	Mailer             *mailer.Client
 	StickerRateLimiter *stickers.StickerRateLimiter
+	MediaCache         *media.VariantCache
+	MediaHTTPClient    *http.Client
 }
 
 // Close releases pooled database and Redis resources. Safe to call on a partially-initialized AppState.
@@ -135,6 +140,10 @@ func BuildStateWithConfig(ctx context.Context, cfg *config.AppConfig) (*AppState
 
 	realtimeHub := realtime.NewRealtimeHub()
 	presenceHub := presence.NewPresenceHub()
+	mailerClient := mailer.NewClient(cfg.Resend)
+	if mailerClient.Enabled() {
+		slog.Info("Resend transactional mailer enabled", "from", mailerClient.From())
+	}
 	stickerLimiter := stickers.NewStickerRateLimiter()
 	if redisClient != nil {
 		presenceHub.AttachRedis(redisClient)
@@ -167,7 +176,10 @@ func BuildStateWithConfig(ctx context.Context, cfg *config.AppConfig) (*AppState
 		Presence:           presenceHub,
 		S3:                 s3Client,
 		Redis:              redisClient,
+		Mailer:             mailerClient,
 		StickerRateLimiter: stickerLimiter,
+		MediaCache:         media.NewVariantCache(),
+		MediaHTTPClient:    media.NewSafePublicHTTPClient(),
 	}, nil
 }
 

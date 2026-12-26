@@ -121,6 +121,8 @@ func TestBuildAppHandlerRegistersAllGroupsWithoutConflictAndSelectsCorrectGroup(
 
 		// download_routes
 		{http.MethodGet, "/api/chat/attachments/11111111-1111-4111-8111-111111111111/download", "download_routes"},
+		{http.MethodGet, "/api/media/image", "download_routes"},
+		{http.MethodHead, "/api/media/image", "download_routes"},
 
 		// rich_content_routes
 		{http.MethodGet, "/api/me/cv", "rich_content_routes"},
@@ -253,9 +255,24 @@ func TestBuildExpressAppEndToEndRoutingMiddlewareAndStaticImages(t *testing.T) {
 	// 7. OPTIONS preflight -> 204 with second allowed origin.
 	pre := httptest.NewRequest(http.MethodOptions, "/api/Posts", nil)
 	pre.Header.Set("Origin", "https://codeandcafe.com")
+	pre.Header.Set("X-Forwarded-Proto", "https")
 	recPre := httptest.NewRecorder()
 	app.ServeHTTP(recPre, pre)
-	if recPre.Code != http.StatusNoContent || recPre.Header().Get("Access-Control-Allow-Origin") != "https://codeandcafe.com" {
+	if recPre.Code != http.StatusNoContent ||
+		recPre.Header().Get("Access-Control-Allow-Origin") != "https://codeandcafe.com" ||
+		recPre.Header().Get("X-Content-Type-Options") != "nosniff" ||
+		recPre.Header().Get("Strict-Transport-Security") != middleware.StrictTransportSecurityValue {
 		t.Fatalf("preflight = %d %v", recPre.Code, recPre.Header())
+	}
+
+	// 8. /api/media/image wired on download_routes rejects SSRF hosts and emits security headers.
+	ssrfReq := httptest.NewRequest(http.MethodGet, "/api/media/image?url=https%3A%2F%2Fevil.example%2Fsecret.png&w=96", nil)
+	ssrfReq.Header.Set("X-Forwarded-Proto", "https")
+	recSSRF := httptest.NewRecorder()
+	app.ServeHTTP(recSSRF, ssrfReq)
+	if recSSRF.Code != http.StatusForbidden ||
+		recSSRF.Header().Get("X-Content-Type-Options") != "nosniff" ||
+		recSSRF.Header().Get("Strict-Transport-Security") != middleware.StrictTransportSecurityValue {
+		t.Fatalf("SSRF media proxy = %d %v %q", recSSRF.Code, recSSRF.Header(), recSSRF.Body.String())
 	}
 }

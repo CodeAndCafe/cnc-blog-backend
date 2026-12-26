@@ -50,6 +50,18 @@ func RegisterRoutes(mux *http.ServeMux, st *state.AppState) {
 	mux.HandleFunc("POST /api/users/login", func(w http.ResponseWriter, r *http.Request) {
 		login(w, r, st)
 	})
+	mux.HandleFunc("POST /api/users/forgot-password", func(w http.ResponseWriter, r *http.Request) {
+		forgotPassword(w, r, st)
+	})
+	mux.HandleFunc("POST /api/auth/forgot-password", func(w http.ResponseWriter, r *http.Request) {
+		forgotPassword(w, r, st)
+	})
+	mux.HandleFunc("POST /api/users/reset-password", func(w http.ResponseWriter, r *http.Request) {
+		resetPassword(w, r, st)
+	})
+	mux.HandleFunc("POST /api/auth/reset-password", func(w http.ResponseWriter, r *http.Request) {
+		resetPassword(w, r, st)
+	})
 	mux.HandleFunc("GET /api/users/profile", func(w http.ResponseWriter, r *http.Request) {
 		profile(w, r, st)
 	})
@@ -270,6 +282,8 @@ func register(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 		appErr.WriteResponse(w)
 		return
 	}
+
+	sendWelcomeEmailAsync(st, resolveRequestLocale(body, r), userDoc.Email, userDoc.FullName, userDoc.Username)
 
 	apperr.WriteExpressJSON(w, http.StatusCreated, messageResponse{
 		Message: "User registered successfully",
@@ -1191,6 +1205,8 @@ func rauthyCallback(w http.ResponseWriter, r *http.Request, st *state.AppState) 
 			respondClearedErr(appErr)
 			return
 		}
+
+		sendWelcomeEmailAsync(st, resolveRequestLocale(nil, r), newUser.Email, newUser.FullName, newUser.Username)
 
 		jwtUser = middleware.JwtUser{
 			Username: newUser.Username,

@@ -186,6 +186,9 @@ services:
       RAUTHY_CLIENT_ID: "${RAUTHY_CLIENT_ID:-}"
       RAUTHY_CLIENT_SECRET: "${RAUTHY_CLIENT_SECRET:-}"
       RAUTHY_CALLBACK_URL: "${RAUTHY_CALLBACK_URL:-}"
+      RESEND_API_KEY: "${RESEND_API_KEY:-}"
+      RESEND_FROM: "${RESEND_FROM:-Code & Cafe <no-reply@codeandcafe.com>}"
+      RESEND_REPLY_TO: "${RESEND_REPLY_TO:-}"
     volumes:
       - cnc_blog_images:/app/data/images
     healthcheck:

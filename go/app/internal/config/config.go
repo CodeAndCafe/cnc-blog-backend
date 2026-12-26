@@ -297,6 +297,72 @@ func ParseRedisConfig(lookup LookupFunc) *RedisConfig {
 	return &RedisConfig{URL: norm}
 }
 
+const (
+	// DefaultResendFrom is the default verified Code & Cafe sender address.
+	DefaultResendFrom = "Code & Cafe <no-reply@codeandcafe.com>"
+	// DefaultResendBaseURL is the official Resend REST API base URL.
+	DefaultResendBaseURL = "https://api.resend.com"
+)
+
+// ResendConfig holds optional Resend transactional email configuration.
+type ResendConfig struct {
+	APIKey  string
+	From    string
+	ReplyTo string
+	BaseURL string
+}
+
+func (r ResendConfig) String() string {
+	return fmt.Sprintf(
+		"ResendConfig{APIKey:[REDACTED] From:%q ReplyTo:%q BaseURL:%q}",
+		r.From, r.ReplyTo, r.BaseURL,
+	)
+}
+
+func (r ResendConfig) GoString() string { return r.String() }
+
+func (r ResendConfig) LogValue() slog.Value {
+	return slog.StringValue(r.String())
+}
+
+// ParseResendConfig parses optional ResendConfig from RESEND_API_KEY, RESEND_FROM,
+// RESEND_REPLY_TO, and optional RESEND_BASE_URL. Returns nil if RESEND_API_KEY is unset.
+func ParseResendConfig(lookup LookupFunc) *ResendConfig {
+	if lookup == nil {
+		return nil
+	}
+	rawKey, ok := lookup("RESEND_API_KEY")
+	if !ok {
+		return nil
+	}
+	apiKey := trimJSWhitespace(rawKey)
+	if apiKey == "" {
+		return nil
+	}
+	from := DefaultResendFrom
+	if rawFrom, ok := lookup("RESEND_FROM"); ok {
+		if trimmed := trimJSWhitespace(rawFrom); trimmed != "" {
+			from = trimmed
+		}
+	}
+	replyTo := ""
+	if rawReply, ok := lookup("RESEND_REPLY_TO"); ok {
+		replyTo = trimJSWhitespace(rawReply)
+	}
+	baseURL := DefaultResendBaseURL
+	if rawBase, ok := lookup("RESEND_BASE_URL"); ok {
+		if norm, valid := NormalizeHTTPURL(rawBase); valid {
+			baseURL = norm
+		}
+	}
+	return &ResendConfig{
+		APIKey:  apiKey,
+		From:    from,
+		ReplyTo: replyTo,
+		BaseURL: baseURL,
+	}
+}
+
 // AppConfig holds runtime application configuration.
 type AppConfig struct {
 	Port              uint16
@@ -313,6 +379,7 @@ type AppConfig struct {
 	LiveKit           *LiveKitConfig
 	S3                *S3Config
 	Redis             *RedisConfig
+	Resend            *ResendConfig
 }
 
 func (c AppConfig) String() string {
@@ -336,9 +403,13 @@ func (c AppConfig) String() string {
 	if c.Redis != nil {
 		redisStr = c.Redis.String()
 	}
+	resendStr := "<nil>"
+	if c.Resend != nil {
+		resendStr = c.Resend.String()
+	}
 	return fmt.Sprintf(
-		"AppConfig{Port:%d HostName:%q DatabaseURL:[REDACTED] AccessTokenSecret:[REDACTED] SessionSecret:[REDACTED] IsProduction:%t CorsOrigin:%q BackendURL:%s AppURL:%q ImagesDir:%q Rauthy:%s LiveKit:%s S3:%s Redis:%s}",
-		c.Port, c.HostName, c.IsProduction, c.CorsOrigin, backendURL, c.AppURL, c.ImagesDir, rauthyStr, livekitStr, s3Str, redisStr,
+		"AppConfig{Port:%d HostName:%q DatabaseURL:[REDACTED] AccessTokenSecret:[REDACTED] SessionSecret:[REDACTED] IsProduction:%t CorsOrigin:%q BackendURL:%s AppURL:%q ImagesDir:%q Rauthy:%s LiveKit:%s S3:%s Redis:%s Resend:%s}",
+		c.Port, c.HostName, c.IsProduction, c.CorsOrigin, backendURL, c.AppURL, c.ImagesDir, rauthyStr, livekitStr, s3Str, redisStr, resendStr,
 	)
 }
 
@@ -451,6 +522,7 @@ func FromEnvWithLookup(lookup LookupFunc) *AppConfig {
 
 	s3Cfg := ParseS3Config(lookup)
 	redisCfg := ParseRedisConfig(lookup)
+	resendCfg := ParseResendConfig(lookup)
 
 	return &AppConfig{
 		Port:              port,
@@ -467,6 +539,7 @@ func FromEnvWithLookup(lookup LookupFunc) *AppConfig {
 		LiveKit:           livekit,
 		S3:                s3Cfg,
 		Redis:             redisCfg,
+		Resend:            resendCfg,
 	}
 }
 
@@ -618,6 +691,12 @@ func ValidateProductionLookup(lookup LookupFunc) error {
 	} else if rawValkeyURL, ok := lookup("VALKEY_URL"); ok {
 		if _, valid := NormalizeRedisURL(rawValkeyURL); !valid {
 			return fmt.Errorf("VALKEY_URL must be a valid redis://, rediss://, valkey://, or valkeys:// URL with a host")
+		}
+	}
+
+	if rawResendBase, ok := lookup("RESEND_BASE_URL"); ok {
+		if _, valid := NormalizeHTTPURL(rawResendBase); !valid {
+			return fmt.Errorf("RESEND_BASE_URL must be a valid http:// or https:// URL with a host")
 		}
 	}
 

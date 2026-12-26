@@ -38,6 +38,9 @@ const (
 	// TTLMobileRelease caps the cached Android release manifest (matches S3 max-age=300).
 	TTLMobileRelease = 5 * time.Minute
 
+	// TTLMediaVariant caps cached resized/optimized image variants at 7 days.
+	TTLMediaVariant = 7 * 24 * time.Hour
+
 	// DefaultOpTimeout bounds short cache, lock, and rate-limit Redis operations.
 	DefaultOpTimeout = 1 * time.Second
 
@@ -146,4 +149,9 @@ func KeyJWTRevoked(jti string) string {
 // KeyOIDCState builds the short-lived server-side PKCE state key.
 func KeyOIDCState(csrfState string) string {
 	return "cnc:v1:oidc:state:" + csrfState
+}
+
+// KeyMediaVariant builds the cache key for a transformed media image variant.
+func KeyMediaVariant(variantID string) string {
+	return "cnc:v1:media:img:" + hashSegment(variantID)
 }

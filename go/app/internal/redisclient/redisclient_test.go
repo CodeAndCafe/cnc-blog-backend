@@ -151,6 +151,14 @@ func TestKeyBuildersClientIPAndNilFailOpen(t *testing.T) {
 	if TTLMobileRelease != 5*time.Minute {
 		t.Fatalf("unexpected TTLMobileRelease: %v", TTLMobileRelease)
 	}
+	if TTLMediaVariant != 7*24*time.Hour {
+		t.Fatalf("unexpected TTLMediaVariant: %v", TTLMediaVariant)
+	}
+	mv1 := KeyMediaVariant("media-s3:https://s3.codeandcafe.com/cnc-blog/a.png|w=480|q=82|webp=true")
+	mv2 := KeyMediaVariant("media-s3:https://s3.codeandcafe.com/cnc-blog/a.png|w=800|q=82|webp=true")
+	if mv1 == mv2 || !strings.HasPrefix(mv1, "cnc:v1:media:img:") {
+		t.Fatalf("unexpected KeyMediaVariant keys: %q %q", mv1, mv2)
+	}
 
 	req := httptest.NewRequest(http.MethodPost, "/api/users/login", nil)
 	req.RemoteAddr = "10.0.0.5:43210"
@@ -173,6 +181,12 @@ func TestKeyBuildersClientIPAndNilFailOpen(t *testing.T) {
 	ctx := context.Background()
 	if _, ok := GetJSON[CachedUserProfile](ctx, nil, "k"); ok {
 		t.Fatal("expected GetJSON miss on nil client")
+	}
+	if raw, ok := GetBytes(ctx, nil, "k"); ok || raw != nil {
+		t.Fatalf("expected GetBytes miss on nil client, got (%v, %v)", raw, ok)
+	}
+	if SetBytes(ctx, nil, "k", []byte("abc"), TTLMediaVariant) {
+		t.Fatal("expected SetBytes false on nil client")
 	}
 	if ver := GetVersion(ctx, nil, KeyPostsVersion); ver != 0 {
 		t.Fatalf("expected GetVersion=0 on nil client, got %d", ver)

@@ -125,6 +125,39 @@ func SetString(ctx context.Context, c *Client, key, val string, ttl time.Duratio
 	return true
 }
 
+// GetBytes reads raw binary bytes from Redis, returning (nil, false) on nil client, miss, or error.
+func GetBytes(ctx context.Context, c *Client, key string) ([]byte, bool) {
+	if c == nil || c.Raw() == nil || key == "" {
+		return nil, false
+	}
+	cctx, cancel := opCtx(ctx)
+	defer cancel()
+
+	val, err := c.Raw().Get(cctx, key).Bytes()
+	if err != nil {
+		if !errors.Is(err, goredis.Nil) {
+			warnRedisErr("GET", key, err)
+		}
+		return nil, false
+	}
+	return val, true
+}
+
+// SetBytes stores raw binary bytes under key with exact ttl, returning true if persisted cleanly.
+func SetBytes(ctx context.Context, c *Client, key string, val []byte, ttl time.Duration) bool {
+	if c == nil || c.Raw() == nil || key == "" {
+		return false
+	}
+	cctx, cancel := opCtx(ctx)
+	defer cancel()
+
+	if err := c.Raw().Set(cctx, key, val, ttl).Err(); err != nil {
+		warnRedisErr("SET", key, err)
+		return false
+	}
+	return true
+}
+
 // GetDelString atomically reads and deletes key via GETDEL (for one-time consumption).
 func GetDelString(ctx context.Context, c *Client, key string) (string, bool) {
 	if c == nil || c.Raw() == nil || key == "" {

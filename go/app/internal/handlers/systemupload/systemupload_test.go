@@ -5,10 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +23,7 @@ import (
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/config"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/media"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/s3"
@@ -70,6 +76,11 @@ func buildTestApp(t *testing.T, st *state.AppState) *middleware.ExpressApp {
 	uploadMux := UploadRoutes(st)
 	uploadHandler := middleware.MorganCombinedMiddleware(uploadMux)
 	mux.Handle("POST /api/upload/images", uploadHandler)
+
+	mediaMux := http.NewServeMux()
+	RegisterMediaRoutes(mediaMux, st)
+	mediaHandler := middleware.MorganCombinedMiddleware(mediaMux)
+	mux.Handle("GET /api/media/image", mediaHandler)
 
 	mux.HandleFunc("/", middleware.ExpressNotFoundHandler)
 
@@ -740,11 +751,12 @@ func TestJSONRoutesCompressWithGzipAndBrWhenAccepted(t *testing.T) {
 
 func TestUploadImageUsesS3BlogBucketAndEnforces20MBCapWhenConfigured(t *testing.T) {
 	type capturedReq struct {
-		method      string
-		requestURI  string
-		contentType string
-		userAgent   string
-		bodyLen     int
+		method       string
+		requestURI   string
+		contentType  string
+		cacheControl string
+		userAgent    string
+		bodyLen      int
 	}
 	var mu sync.Mutex
 	var captured []capturedReq
@@ -753,11 +765,12 @@ func TestUploadImageUsesS3BlogBucketAndEnforces20MBCapWhenConfigured(t *testing.
 		body, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		captured = append(captured, capturedReq{
-			method:      r.Method,
-			requestURI:  r.RequestURI,
-			contentType: r.Header.Get("Content-Type"),
-			userAgent:   r.Header.Get("User-Agent"),
-			bodyLen:     len(body),
+			method:       r.Method,
+			requestURI:   r.RequestURI,
+			contentType:  r.Header.Get("Content-Type"),
+			cacheControl: r.Header.Get("Cache-Control"),
+			userAgent:    r.Header.Get("User-Agent"),
+			bodyLen:      len(body),
 		})
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
@@ -819,6 +832,9 @@ func TestUploadImageUsesS3BlogBucketAndEnforces20MBCapWhenConfigured(t *testing.
 	}
 	if first.contentType != "image/png" {
 		t.Fatalf("expected magic-byte sniffed image/png Content-Type, got %q", first.contentType)
+	}
+	if first.cacheControl != s3.CacheControlImmutable {
+		t.Fatalf("expected immutable S3 Cache-Control %q, got %q", s3.CacheControlImmutable, first.cacheControl)
 	}
 	if first.userAgent != "cnc-blog-api/1.0" {
 		t.Fatalf("expected Cloudflare-safe User-Agent, got %q", first.userAgent)
@@ -1097,5 +1113,395 @@ func TestMobileAppReleaseEndpoint(t *testing.T) {
 	mu.Unlock()
 	if afterSecond != 1 {
 		t.Fatalf("second GET hit S3 (s3Requests = %d, want 1)", afterSecond)
+	}
+}
+
+func makeTestPhotoJPEG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	var seed uint32 = 0x13579bdf
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			seed = seed*1664525 + 1013904223
+			n := int((seed >> 24) & 0x3f)
+			img.SetRGBA(x, y, color.RGBA{
+				R: uint8((x*255/max(1, w-1) + n) % 256),
+				G: uint8((y*255/max(1, h-1) + n/2) % 256),
+				B: uint8((int(128+100*math.Sin(float64(x+y)/41.0)) + n) % 256),
+				A: 255,
+			})
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 92}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeTestOpaquePNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	var seed uint32 = 0x2468ace0
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			seed = seed*1664525 + 1013904223
+			g := int((seed >> 28) & 0x0f)
+			img.SetRGBA(x, y, color.RGBA{
+				R: uint8(min(255, 20+x*100/max(1, w)+g)),
+				G: uint8(min(255, 40+y*110/max(1, h)+g)),
+				B: uint8(min(255, 90+(x+y)*60/max(1, w+h)+g)),
+				A: 255,
+			})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeTestTransparentPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if x > w/4 && x < 3*w/4 && y > h/4 && y < 3*h/4 {
+				img.SetNRGBA(x, y, color.NRGBA{R: 16, G: 185, B: 129, A: 255})
+			} else {
+				img.SetNRGBA(x, y, color.NRGBA{R: 0, G: 0, B: 0, A: 0})
+			}
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestStaticImagesOnTheFlyResizeETag304AndSecurityHeaders(t *testing.T) {
+	dir := t.TempDir()
+	avatarOrig := makeTestPhotoJPEG(t, 2048, 2048)
+	alphaOrig := makeTestTransparentPNG(t, 640, 480)
+	if err := os.WriteFile(filepath.Join(dir, "1796580959844-hieulm-avatar.jpg"), avatarOrig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "badge-alpha.png"), alphaOrig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "note.txt"), []byte("plain text"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st := newTestState(t, dir, nil, nil)
+	st.MediaCache = media.NewVariantCache()
+	app := buildTestApp(t, st)
+
+	// 1. Original /images/:filename without ?w preserves raw bytes + immutable + security headers.
+	origReq := httptest.NewRequest(http.MethodGet, "/images/1796580959844-hieulm-avatar.jpg", nil)
+	origReq.Header.Set("X-Forwarded-Proto", "https")
+	origRec := httptest.NewRecorder()
+	app.ServeHTTP(origRec, origReq)
+	if origRec.Code != http.StatusOK || !bytes.Equal(origRec.Body.Bytes(), avatarOrig) {
+		t.Fatalf("orig GET = %d len=%d (want %d)", origRec.Code, origRec.Body.Len(), len(avatarOrig))
+	}
+	if origRec.Header().Get("Cache-Control") != media.CacheControlImmutable ||
+		origRec.Header().Get("X-Content-Type-Options") != "nosniff" ||
+		origRec.Header().Get("Cross-Origin-Resource-Policy") != "cross-origin" ||
+		origRec.Header().Get("Strict-Transport-Security") != middleware.StrictTransportSecurityValue {
+		t.Fatalf("unexpected orig headers: %v", origRec.Header())
+	}
+
+	// 2. Resized /images/:filename?w=96&q=82 dramatically reduces bytes + sets Vary: Accept, Origin.
+	resReq := httptest.NewRequest(http.MethodGet, "/images/1796580959844-hieulm-avatar.jpg?w=96&q=82", nil)
+	resReq.Header.Set("Accept", "image/avif,image/webp,image/apng,*/*;q=0.8")
+	resReq.Header.Set("X-Forwarded-Proto", "https")
+	resRec := httptest.NewRecorder()
+	app.ServeHTTP(resRec, resReq)
+	if resRec.Code != http.StatusOK {
+		t.Fatalf("resized GET = %d body=%q", resRec.Code, resRec.Body.String())
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(resRec.Body.Bytes()))
+	if err != nil || cfg.Width != 96 || cfg.Height != 96 {
+		t.Fatalf("resized avatar dims = (%dx%d, err=%v), want 96x96", cfg.Width, cfg.Height, err)
+	}
+	if resRec.Body.Len() >= len(avatarOrig)/20 {
+		t.Fatalf("expected >95%% byte reduction: orig=%d resized=%d", len(avatarOrig), resRec.Body.Len())
+	}
+	vary := resRec.Header().Get("Vary")
+	if !strings.Contains(vary, "Accept") || !strings.Contains(vary, "Origin") {
+		t.Fatalf("expected Vary to include Accept and Origin, got %q", vary)
+	}
+	if resRec.Header().Get("Cache-Control") != media.CacheControlImmutable ||
+		resRec.Header().Get("X-Content-Type-Options") != "nosniff" ||
+		resRec.Header().Get("Cross-Origin-Resource-Policy") != "cross-origin" ||
+		resRec.Header().Get("Strict-Transport-Security") != middleware.StrictTransportSecurityValue {
+		t.Fatalf("unexpected resized headers: %v", resRec.Header())
+	}
+	etag := resRec.Header().Get("ETag")
+	if !strings.HasPrefix(etag, `W/"`) {
+		t.Fatalf("expected weak ETag, got %q", etag)
+	}
+
+	// 3. Conditional If-None-Match -> 304 Not Modified with empty body.
+	condReq := httptest.NewRequest(http.MethodGet, "/images/1796580959844-hieulm-avatar.jpg?w=96&q=82", nil)
+	condReq.Header.Set("Accept", "image/avif,image/webp,image/apng,*/*;q=0.8")
+	condReq.Header.Set("If-None-Match", etag)
+	condRec := httptest.NewRecorder()
+	app.ServeHTTP(condRec, condReq)
+	if condRec.Code != http.StatusNotModified || condRec.Body.Len() != 0 || condRec.Header().Get("ETag") != etag {
+		t.Fatalf("304 = %d len=%d etag=%q", condRec.Code, condRec.Body.Len(), condRec.Header().Get("ETag"))
+	}
+
+	// 4. HEAD returns headers + Content-Length without body.
+	headReq := httptest.NewRequest(http.MethodHead, "/images/1796580959844-hieulm-avatar.jpg?w=96&q=82", nil)
+	headReq.Header.Set("Accept", "image/avif,image/webp,image/apng,*/*;q=0.8")
+	headRec := httptest.NewRecorder()
+	app.ServeHTTP(headRec, headReq)
+	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 || headRec.Header().Get("ETag") != etag {
+		t.Fatalf("HEAD = %d len=%d etag=%q", headRec.Code, headRec.Body.Len(), headRec.Header().Get("ETag"))
+	}
+
+	// 5. Transparent PNG preserves alpha channel.
+	alphaRec := httptest.NewRecorder()
+	app.ServeHTTP(alphaRec, httptest.NewRequest(http.MethodGet, "/images/badge-alpha.png?w=320", nil))
+	if alphaRec.Code != http.StatusOK || alphaRec.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("alpha PNG GET = %d ct=%q", alphaRec.Code, alphaRec.Header().Get("Content-Type"))
+	}
+	alphaImg, _, err := image.Decode(bytes.NewReader(alphaRec.Body.Bytes()))
+	if err != nil || !media.HasTransparency(alphaImg) || alphaImg.Bounds().Dx() != 320 {
+		t.Fatalf("alpha decode err=%v bounds=%v", err, alphaImg.Bounds())
+	}
+
+	// 6. Invalid w parameter -> 400; non-image file with valid w -> graceful fallback to raw text.
+	badWRec := httptest.NewRecorder()
+	app.ServeHTTP(badWRec, httptest.NewRequest(http.MethodGet, "/images/1796580959844-hieulm-avatar.jpg?w=abc", nil))
+	if badWRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid w status = %d, want 400", badWRec.Code)
+	}
+	txtRec := httptest.NewRecorder()
+	app.ServeHTTP(txtRec, httptest.NewRequest(http.MethodGet, "/images/note.txt?w=96", nil))
+	if txtRec.Code != http.StatusOK || txtRec.Body.String() != "plain text" {
+		t.Fatalf("non-image fallback = %d %q", txtRec.Code, txtRec.Body.String())
+	}
+}
+
+func TestMediaImageProxyS3DirectLocalDirectSSRFAndCaching(t *testing.T) {
+	dir := t.TempDir()
+	avatarOrig := makeTestPhotoJPEG(t, 2048, 2048)
+	coverOrig := makeTestOpaquePNG(t, 1007, 630)
+	if err := os.WriteFile(filepath.Join(dir, "1796580959844-hieulm-avatar.jpg"), avatarOrig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	s3Gets := 0
+	mockS3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		s3Gets++
+		mu.Unlock()
+		if r.Method == http.MethodGet && r.RequestURI == "/cnc-blog/blog/images/1700-cover.png" {
+			w.Header().Set("Content-Type", "image/png")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(coverOrig)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer mockS3.Close()
+
+	s3Cfg := config.S3Config{
+		Endpoint:        mockS3.URL,
+		PublicURL:       "https://s3.codeandcafe.com/cnc-blog",
+		Bucket:          "cnc-blog",
+		ChatBucket:      "cnc-blog-chat",
+		Region:          "us-east-1",
+		AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+		SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+	}
+	s3Client, err := s3.NewS3Client(s3Cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := newTestState(t, dir, strPtr("https://api.codeandcafe.com"), s3Client)
+	st.Config.S3 = &s3Cfg
+	st.MediaCache = media.NewVariantCache()
+	app := buildTestApp(t, st)
+
+	// 1. SSRF and malformed URLs blocked without touching S3.
+	for _, raw := range []string{
+		"",
+		"http://s3.codeandcafe.com/cnc-blog/blog/images/1700-cover.png",
+		"https://evil.com/cnc-blog/blog/images/1700-cover.png",
+		"https://127.0.0.1/cnc-blog/blog/images/1700-cover.png",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://s3.codeandcafe.com/other/1700-cover.png",
+		"https://s3.codeandcafe.com/cnc-blog/../secret.png",
+		"https://api.codeandcafe.com/api/users/profile",
+	} {
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/media/image?url="+url.QueryEscape(raw)+"&w=480", nil))
+		if rec.Code != http.StatusBadRequest && rec.Code != http.StatusForbidden {
+			t.Errorf("SSRF URL %q returned %d, want 400 or 403", raw, rec.Code)
+		}
+	}
+	mu.Lock()
+	if s3Gets != 0 {
+		mu.Unlock()
+		t.Fatalf("blocked SSRF requests must not hit S3, saw %d calls", s3Gets)
+	}
+	mu.Unlock()
+
+	// 2. First-party S3 URL reads directly via S3 client, resizes 1007x630 PNG -> 480x300, caches hit.
+	s3Target := "/api/media/image?url=" + url.QueryEscape("https://s3.codeandcafe.com/cnc-blog/blog/images/1700-cover.png") + "&w=407&q=82"
+	req1 := httptest.NewRequest(http.MethodGet, s3Target, nil)
+	req1.Header.Set("Accept", "image/webp,image/*")
+	req1.Header.Set("X-Forwarded-Proto", "https")
+	rec1 := httptest.NewRecorder()
+	app.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("proxy S3 GET #1 = %d body=%q", rec1.Code, rec1.Body.String())
+	}
+	cfg1, _, err := image.DecodeConfig(bytes.NewReader(rec1.Body.Bytes()))
+	if err != nil || cfg1.Width != 480 || cfg1.Height != 300 {
+		t.Fatalf("proxy S3 dims = (%dx%d, err=%v), want 480x300 (snapped from 407)", cfg1.Width, cfg1.Height, err)
+	}
+	if rec1.Body.Len() >= len(coverOrig)/3 {
+		t.Fatalf("expected major cover byte reduction: orig=%d resized=%d", len(coverOrig), rec1.Body.Len())
+	}
+	if rec1.Header().Get("Cache-Control") != media.CacheControlImmutable ||
+		rec1.Header().Get("X-Content-Type-Options") != "nosniff" ||
+		rec1.Header().Get("Cross-Origin-Resource-Policy") != "cross-origin" ||
+		rec1.Header().Get("Strict-Transport-Security") != middleware.StrictTransportSecurityValue ||
+		!strings.Contains(rec1.Header().Get("Vary"), "Accept") {
+		t.Fatalf("unexpected proxy headers: %v", rec1.Header())
+	}
+	etag := rec1.Header().Get("ETag")
+
+	// Second request (and snapped equivalent w=480) hits LRU cache without another S3 GET!
+	req2 := httptest.NewRequest(http.MethodGet, "/api/media/image?url="+url.QueryEscape("https://s3.codeandcafe.com/cnc-blog/blog/images/1700-cover.png")+"&w=480&q=82", nil)
+	req2.Header.Set("Accept", "image/webp,image/*")
+	rec2 := httptest.NewRecorder()
+	app.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || !bytes.Equal(rec2.Body.Bytes(), rec1.Body.Bytes()) {
+		t.Fatalf("cached proxy GET #2 = %d", rec2.Code)
+	}
+	mu.Lock()
+	afterCacheHits := s3Gets
+	mu.Unlock()
+	if afterCacheHits != 1 {
+		t.Fatalf("expected exactly 1 S3 GET (2nd served from LRU cache), got %d", afterCacheHits)
+	}
+
+	// If-None-Match -> 304 Not Modified.
+	req304 := httptest.NewRequest(http.MethodGet, s3Target, nil)
+	req304.Header.Set("Accept", "image/webp,image/*")
+	req304.Header.Set("If-None-Match", etag)
+	rec304 := httptest.NewRecorder()
+	app.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified || rec304.Body.Len() != 0 {
+		t.Fatalf("proxy 304 = %d len=%d", rec304.Code, rec304.Body.Len())
+	}
+
+	// 3. First-party API /images/* URL reads directly from local disk without extra network hops.
+	apiTarget := "/api/media/image?url=" + url.QueryEscape("https://api.codeandcafe.com/images/1796580959844-hieulm-avatar.jpg") + "&w=96&q=82"
+	recLocal := httptest.NewRecorder()
+	app.ServeHTTP(recLocal, httptest.NewRequest(http.MethodGet, apiTarget, nil))
+	if recLocal.Code != http.StatusOK {
+		t.Fatalf("proxy local GET = %d body=%q", recLocal.Code, recLocal.Body.String())
+	}
+	cfgL, _, err := image.DecodeConfig(bytes.NewReader(recLocal.Body.Bytes()))
+	if err != nil || cfgL.Width != 96 || cfgL.Height != 96 {
+		t.Fatalf("proxy local dims = (%dx%d, err=%v), want 96x96", cfgL.Width, cfgL.Height, err)
+	}
+}
+
+func TestUploadImageCapsNewlyUploadedAvatarTo512OnS3AndLocal(t *testing.T) {
+	bigAvatar := makeTestPhotoJPEG(t, 2048, 2048)
+
+	// 1. S3 avatar upload -> capped to 512x512 + Cache-Control: immutable.
+	var mu sync.Mutex
+	var uploadedBody []byte
+	var uploadedCC string
+	mockS3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		uploadedBody = body
+		uploadedCC = r.Header.Get("Cache-Control")
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mockS3.Close()
+
+	s3Cfg := config.S3Config{
+		Endpoint:        mockS3.URL,
+		PublicURL:       "https://s3.codeandcafe.com/cnc-blog",
+		Bucket:          "cnc-blog",
+		ChatBucket:      "cnc-blog-chat",
+		Region:          "us-east-1",
+		AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+		SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+	}
+	s3Client, err := s3.NewS3Client(s3Cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stS3 := newTestState(t, t.TempDir(), nil, s3Client)
+	stS3.Config.S3 = &s3Cfg
+	appS3 := buildTestApp(t, stS3)
+
+	const boundary = "----avatarCapBoundary"
+	buildBody := func(filename string) *bytes.Buffer {
+		var b bytes.Buffer
+		fmt.Fprintf(&b, "--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\nContent-Type: image/jpeg\r\n\r\n", boundary, filename)
+		b.Write(bigAvatar)
+		fmt.Fprintf(&b, "\r\n--%s--\r\n", boundary)
+		return &b
+	}
+
+	reqS3 := httptest.NewRequest(http.MethodPost, "/api/upload/images?purpose=avatar", buildBody("hieulm-avatar.jpg"))
+	reqS3.Header.Set("Content-Type", "multipart/form-data; boundary="+boundary)
+	recS3 := httptest.NewRecorder()
+	appS3.ServeHTTP(recS3, reqS3)
+	if recS3.Code != http.StatusOK {
+		t.Fatalf("S3 avatar upload = %d %q", recS3.Code, recS3.Body.String())
+	}
+	mu.Lock()
+	s3Bytes := uploadedBody
+	s3CC := uploadedCC
+	mu.Unlock()
+	if s3CC != s3.CacheControlImmutable {
+		t.Fatalf("S3 avatar Cache-Control = %q, want %q", s3CC, s3.CacheControlImmutable)
+	}
+	s3ImgCfg, _, err := image.DecodeConfig(bytes.NewReader(s3Bytes))
+	if err != nil || s3ImgCfg.Width != 512 || s3ImgCfg.Height != 512 {
+		t.Fatalf("S3 avatar dims = (%dx%d, err=%v), want 512x512", s3ImgCfg.Width, s3ImgCfg.Height, err)
+	}
+
+	// 2. Local disk avatar upload (detected via *avatar* filename) -> capped to 512x512.
+	localDir := t.TempDir()
+	appLocal := buildTestApp(t, newTestState(t, localDir, nil, nil))
+	reqLocal := httptest.NewRequest(http.MethodPost, "/api/upload/images", buildBody("user-avatar.jpg"))
+	reqLocal.Header.Set("Host", "127.0.0.1:3001")
+	reqLocal.Header.Set("Content-Type", "multipart/form-data; boundary="+boundary)
+	recLocal := httptest.NewRecorder()
+	appLocal.ServeHTTP(recLocal, reqLocal)
+	if recLocal.Code != http.StatusOK {
+		t.Fatalf("local avatar upload = %d %q", recLocal.Code, recLocal.Body.String())
+	}
+	var parsed map[string]string
+	if err := json.Unmarshal(recLocal.Body.Bytes(), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	savedName := strings.TrimPrefix(parsed["filePath"], "http://127.0.0.1:3001/images/")
+	diskBytes, err := os.ReadFile(filepath.Join(localDir, savedName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	localCfg, _, err := image.DecodeConfig(bytes.NewReader(diskBytes))
+	if err != nil || localCfg.Width != 512 || localCfg.Height != 512 {
+		t.Fatalf("local avatar dims = (%dx%d, err=%v), want 512x512", localCfg.Width, localCfg.Height, err)
 	}
 }

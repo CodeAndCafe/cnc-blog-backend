@@ -26,10 +26,11 @@ import (
 )
 
 const (
-	s3ConnectTimeout = 10 * time.Second
-	s3RequestTimeout = 120 * time.Second
-	S3UserAgent      = "cnc-blog-api/1.0"
-	awsEmptySHA256   = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	s3ConnectTimeout      = 10 * time.Second
+	s3RequestTimeout      = 120 * time.Second
+	S3UserAgent           = "cnc-blog-api/1.0"
+	awsEmptySHA256        = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	CacheControlImmutable = "public, max-age=31536000, immutable"
 )
 
 // ErrNotFound indicates S3 returned HTTP 404 for GetObject / HeadObject.
@@ -188,6 +189,20 @@ func SignS3Request(
 	contentType *string,
 	now time.Time,
 ) SignedS3Headers {
+	return SignS3RequestWithCacheControl(cfg, hostHeader, basePath, method, bucket, key, payload, contentType, nil, now)
+}
+
+// SignS3RequestWithCacheControl computes AWS SigV4 headers for a path-style S3 request,
+// optionally signing Cache-Control when cacheControl is non-nil and non-empty.
+// Excludes user-agent from SignedHeaders intentionally.
+func SignS3RequestWithCacheControl(
+	cfg *config.S3Config,
+	hostHeader, basePath, method, bucket, key string,
+	payload []byte,
+	contentType *string,
+	cacheControl *string,
+	now time.Time,
+) SignedS3Headers {
 	utcNow := now.UTC()
 	amzDate := utcNow.Format("20060102T150405Z")
 	dateStamp := utcNow.Format("20060102")
@@ -197,21 +212,36 @@ func SignS3Request(
 	origin := strings.TrimSuffix(trimmedEndpoint, basePath)
 	reqURL := origin + canonicalURI
 
-	var canonicalHeaders, signedHeaders string
+	var ch strings.Builder
+	var sh []string
+	if cacheControl != nil {
+		if trimmedCC := strings.TrimSpace(*cacheControl); trimmedCC != "" {
+			ch.WriteString("cache-control:")
+			ch.WriteString(trimmedCC)
+			ch.WriteByte('\n')
+			sh = append(sh, "cache-control")
+		}
+	}
 	if contentType != nil {
 		trimmedCT := strings.TrimSpace(*contentType)
-		canonicalHeaders = fmt.Sprintf(
-			"content-type:%s\nhost:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n",
-			trimmedCT, hostHeader, payloadHash, amzDate,
-		)
-		signedHeaders = "content-type;host;x-amz-content-sha256;x-amz-date"
-	} else {
-		canonicalHeaders = fmt.Sprintf(
-			"host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n",
-			hostHeader, payloadHash, amzDate,
-		)
-		signedHeaders = "host;x-amz-content-sha256;x-amz-date"
+		ch.WriteString("content-type:")
+		ch.WriteString(trimmedCT)
+		ch.WriteByte('\n')
+		sh = append(sh, "content-type")
 	}
+	ch.WriteString("host:")
+	ch.WriteString(hostHeader)
+	ch.WriteByte('\n')
+	ch.WriteString("x-amz-content-sha256:")
+	ch.WriteString(payloadHash)
+	ch.WriteByte('\n')
+	ch.WriteString("x-amz-date:")
+	ch.WriteString(amzDate)
+	ch.WriteByte('\n')
+	sh = append(sh, "host", "x-amz-content-sha256", "x-amz-date")
+
+	canonicalHeaders := ch.String()
+	signedHeaders := strings.Join(sh, ";")
 
 	canonicalRequest := fmt.Sprintf(
 		"%s\n%s\n\n%s\n%s\n%s",
@@ -289,6 +319,11 @@ func (c *S3Client) ChatBucket() string {
 	return c.config.ChatBucket
 }
 
+// PublicURL returns the configured public S3 base URL without trailing slash.
+func (c *S3Client) PublicURL() string {
+	return strings.TrimRight(c.config.PublicURL, "/")
+}
+
 // PublicBlogURL builds {S3_PUBLIC_URL}/{encoded_key} for a blog image key.
 func (c *S3Client) PublicBlogURL(key string) string {
 	encodedKey := AWSURIEncode(strings.TrimLeft(key, "/"), false)
@@ -348,10 +383,20 @@ func optionalContentLength(resp *http.Response) *uint64 {
 
 // PutObject uploads an object via SigV4-signed path-style PUT /{bucket}/{key}.
 func (c *S3Client) PutObject(ctx context.Context, bucket, key string, body []byte, contentType string) error {
-	signed := SignS3Request(
+	return c.PutObjectWithCacheControl(ctx, bucket, key, body, contentType, "")
+}
+
+// PutObjectWithCacheControl uploads an object via SigV4-signed path-style PUT /{bucket}/{key},
+// attaching and signing the Cache-Control header when cacheControl is non-empty.
+func (c *S3Client) PutObjectWithCacheControl(ctx context.Context, bucket, key string, body []byte, contentType, cacheControl string) error {
+	var ccPtr *string
+	if trimmedCC := strings.TrimSpace(cacheControl); trimmedCC != "" {
+		ccPtr = &trimmedCC
+	}
+	signed := SignS3RequestWithCacheControl(
 		&c.config, c.hostHeader, c.basePath,
 		http.MethodPut, bucket, key,
-		body, &contentType, time.Now(),
+		body, &contentType, ccPtr, time.Now(),
 	)
 	req, err := newRawRequest(ctx, http.MethodPut, signed.URL, signed.Host, bytes.NewReader(body))
 	if err != nil {
@@ -359,6 +404,9 @@ func (c *S3Client) PutObject(ctx context.Context, bucket, key string, body []byt
 	}
 	req.ContentLength = int64(len(body))
 	req.Header.Set("Content-Type", contentType)
+	if ccPtr != nil {
+		req.Header.Set("Cache-Control", *ccPtr)
+	}
 	req.Header.Set("x-amz-content-sha256", signed.PayloadHash)
 	req.Header.Set("x-amz-date", signed.AmzDate)
 	req.Header.Set("Authorization", signed.Authorization)

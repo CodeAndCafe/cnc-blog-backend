@@ -109,6 +109,7 @@ func buildAppHandlerWithGroups(st *state.AppState) ([]routeGroup, http.Handler) 
 		chathandler.RegisterSSERoutes(sseMux, st)
 
 		chathandler.RegisterDownloadRoutes(downloadMux, st)
+		systemupload.RegisterMediaRoutes(downloadMux, st)
 
 		cvhandler.RegisterRoutes(richMux, st)
 		interviews.RegisterRoutes(richMux, st)

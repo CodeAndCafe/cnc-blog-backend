@@ -417,10 +417,10 @@ func TestEnsureSchemaMigratesUUIDv4ToV7Idempotently(t *testing.T) {
 		t.Fatalf("chat_message_reactions count=%d err=%v", reactionCount, err)
 	}
 
-	// Verify all 29 FKs are restored cleanly in temp schema.
+	// Verify all 30 FKs are restored cleanly in temp schema.
 	var fkCount int
-	if err := conn.QueryRow(ctx, `SELECT count(*) FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND con.contype = 'f'`).Scan(&fkCount); err != nil || fkCount != 29 {
-		t.Fatalf("FK count = %d (err=%v), want 29", fkCount, err)
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND con.contype = 'f'`).Scan(&fkCount); err != nil || fkCount != 30 {
+		t.Fatalf("FK count = %d (err=%v), want 30", fkCount, err)
 	}
 
 	// Verify column default cnc_uuidv7() produces a v7 UUID when inserting without explicit id.

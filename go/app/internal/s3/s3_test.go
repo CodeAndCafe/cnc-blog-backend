@@ -192,3 +192,54 @@ func TestS3ClientRoundTripAndRange(t *testing.T) {
 		t.Errorf("reqs[5] missing range:\n%s", reqs[5])
 	}
 }
+
+func TestPutObjectWithCacheControlSignsAndSendsImmutableHeader(t *testing.T) {
+	cfg := sampleS3Config("https://s3.codeandcafe.com")
+	now := time.Date(2026, 12, 15, 10, 30, 0, 0, time.UTC)
+	host, basePath, err := parseEndpointHostAndBasePath(cfg.Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct := "image/jpeg"
+	cc := CacheControlImmutable
+	signed := SignS3RequestWithCacheControl(&cfg, host, basePath, "PUT", "cnc-blog", "blog/images/1700-avatar.jpg", []byte("jpg"), &ct, &cc, now)
+	wantPrefix := "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261215/us-east-1/s3/aws4_request, SignedHeaders=cache-control;content-type;host;x-amz-content-sha256;x-amz-date, Signature="
+	if !strings.HasPrefix(signed.Authorization, wantPrefix) || strings.Contains(signed.Authorization, "user-agent") {
+		t.Fatalf("unexpected SigV4 Authorization with Cache-Control: %s", signed.Authorization)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	capturedCh := make(chan string, 1)
+	go func() {
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			capturedCh <- ""
+			return
+		}
+		buf := make([]byte, 4096)
+		n, _ := conn.Read(buf)
+		capturedCh <- string(buf[:n])
+		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+		_ = conn.Close()
+	}()
+
+	client, err := NewS3Client(sampleS3Config("http://" + ln.Addr().String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.PutObjectWithCacheControl(context.Background(), client.BlogBucket(), "blog/images/1700-avatar.jpg", []byte("jpg"), "image/jpeg", CacheControlImmutable); err != nil {
+		t.Fatalf("PutObjectWithCacheControl: %v", err)
+	}
+	reqWire := strings.ToLower(<-capturedCh)
+	if !strings.Contains(reqWire, "cache-control: public, max-age=31536000, immutable") {
+		t.Fatalf("missing Cache-Control header on wire:\n%s", reqWire)
+	}
+	if !strings.Contains(reqWire, "signedheaders=cache-control;content-type;host;x-amz-content-sha256;x-amz-date") {
+		t.Fatalf("missing cache-control in SignedHeaders:\n%s", reqWire)
+	}
+}
