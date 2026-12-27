@@ -292,3 +292,36 @@ func TestRedisPubSubBridgePreservesRecipientsAndSuppressesEcho(t *testing.T) {
 		t.Fatalf("unexpected echoed event on hubA: %+v", echoEv)
 	}
 }
+
+func TestHandlePubSubCacheInvalidationDispatchesAndSuppressesSelfEcho(t *testing.T) {
+	hub := NewRealtimeHub()
+	var got []CacheInvalidationEvent
+	hub.RegisterCacheInvalidator(func(ev CacheInvalidationEvent) {
+		got = append(got, ev)
+	})
+
+	// Self-echo must be ignored.
+	selfPayload, _ := json.Marshal(CacheInvalidationEvent{Scope: "posts_lists"})
+	selfEnv, _ := json.Marshal(pubsubEnvelope{
+		InstanceID: hub.InstanceID(),
+		Payload:    selfPayload,
+	})
+	hub.handlePubSubMessage(ChannelCacheInvalidate, string(selfEnv))
+	if len(got) != 0 {
+		t.Fatalf("expected self-echo ignored, got %+v", got)
+	}
+
+	// Remote instance invalidation must be dispatched cleanly.
+	remotePayload, _ := json.Marshal(CacheInvalidationEvent{
+		Scope: "post_detail",
+		Keys:  []string{"slug-a", "uuid-a"},
+	})
+	remoteEnv, _ := json.Marshal(pubsubEnvelope{
+		InstanceID: "peer-instance-1",
+		Payload:    remotePayload,
+	})
+	hub.handlePubSubMessage(ChannelCacheInvalidate, string(remoteEnv))
+	if len(got) != 1 || got[0].Scope != "post_detail" || len(got[0].Keys) != 2 || got[0].Keys[0] != "slug-a" {
+		t.Fatalf("unexpected remote cache invalidation: %+v", got)
+	}
+}

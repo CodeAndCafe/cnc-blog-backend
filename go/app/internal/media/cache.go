@@ -4,6 +4,9 @@ import (
 	"container/list"
 	"context"
 	"sync"
+	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
@@ -18,6 +21,17 @@ const (
 
 	// DefaultLRUMaxEntries bounds total in-memory LRU variant count.
 	DefaultLRUMaxEntries = 512
+
+	// DefaultSourceLRUMaxBytes bounds in-memory raw source image caching across responsive widths (16 MiB).
+	DefaultSourceLRUMaxBytes = 16 * 1024 * 1024
+
+	// DefaultSourceLRUMaxEntries bounds raw source image entries held in RAM.
+	DefaultSourceLRUMaxEntries = 32
+
+	// MaxCachedSourceBytes bounds a single raw source image cached in RAM (4 MiB).
+	MaxCachedSourceBytes = 4 * 1024 * 1024
+
+	mediaSingleflightTimeout = 15 * time.Second
 
 	variantCodecVersion byte = 1
 	variantFormatJPEG   byte = 1
@@ -213,15 +227,20 @@ func (c *VariantLRU) evictLocked() {
 }
 
 // VariantCache layers a fast in-memory VariantLRU over an optional Valkey/Redis cache
-// (TTL = 7 days, max variant size = 256 KiB).
+// (TTL = 7 days, max variant size = 256 KiB), plus singleflight coalescing and bounded raw source caching
+// so multiple responsive widths (480w/800w/1200w) of the same S3 asset fetch S3 only once.
 type VariantCache struct {
-	lru *VariantLRU
+	lru       *VariantLRU
+	sourceLRU *VariantLRU
+	variantSF singleflight.Group
+	sourceSF  singleflight.Group
 }
 
 // NewVariantCache builds a VariantCache using default bounded LRU limits.
 func NewVariantCache() *VariantCache {
 	return &VariantCache{
-		lru: NewVariantLRU(DefaultLRUMaxBytes, DefaultLRUMaxEntries, MaxCachedVariantBytes),
+		lru:       NewVariantLRU(DefaultLRUMaxBytes, DefaultLRUMaxEntries, MaxCachedVariantBytes),
+		sourceLRU: NewVariantLRU(DefaultSourceLRUMaxBytes, DefaultSourceLRUMaxEntries, MaxCachedSourceBytes),
 	}
 }
 
@@ -236,7 +255,7 @@ func (vc *VariantCache) Get(ctx context.Context, rc *redisclient.Client, key str
 	if rc == nil {
 		return CachedVariant{}, false
 	}
-	raw, ok := redisclient.GetBytes(ctx, rc, redisclient.KeyMediaVariant(key))
+	raw, ok := redisclient.GetBytesFast(ctx, rc, redisclient.KeyMediaVariant(key))
 	if !ok {
 		return CachedVariant{}, false
 	}
@@ -262,4 +281,91 @@ func (vc *VariantCache) Set(ctx context.Context, rc *redisclient.Client, key str
 		return
 	}
 	redisclient.SetBytes(ctx, rc, redisclient.KeyMediaVariant(key), encoded, redisclient.TTLMediaVariant)
+}
+
+// SetAsync stores v in the in-memory LRU immediately and persists to Valkey/Redis asynchronously
+// so the HTTP hot path never blocks on network cache writes.
+func (vc *VariantCache) SetAsync(rc *redisclient.Client, key string, v CachedVariant) {
+	if vc == nil || key == "" || len(v.Data) == 0 || len(v.Data) > MaxCachedVariantBytes {
+		return
+	}
+	vc.lru.Put(key, v)
+	if rc == nil {
+		return
+	}
+	encoded, ok := EncodeCachedVariant(v)
+	if !ok {
+		return
+	}
+	redisclient.SetBytesAsync(rc, redisclient.KeyMediaVariant(key), encoded, redisclient.TTLMediaVariant)
+}
+
+// DoVariant coalesces concurrent cache-miss image transformations for the same variant key.
+func (vc *VariantCache) DoVariant(
+	ctx context.Context,
+	key string,
+	fn func(context.Context) (CachedVariant, error),
+) (CachedVariant, error) {
+	if vc == nil || key == "" {
+		return fn(ctx)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ch := vc.variantSF.DoChan(key, func() (any, error) {
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mediaSingleflightTimeout)
+		defer cancel()
+		return fn(sfCtx)
+	})
+	select {
+	case <-ctx.Done():
+		return CachedVariant{}, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return CachedVariant{}, res.Err
+		}
+		return res.Val.(CachedVariant), nil
+	}
+}
+
+// GetOrFetchSource returns raw source image bytes from bounded in-memory LRU or coalesces
+// concurrent upstream fetches (e.g. S3 GET) via singleflight.
+func (vc *VariantCache) GetOrFetchSource(
+	ctx context.Context,
+	sourceKey string,
+	fetchFn func(context.Context) ([]byte, error),
+) ([]byte, error) {
+	if vc == nil || vc.sourceLRU == nil || sourceKey == "" {
+		return fetchFn(ctx)
+	}
+	if cached, ok := vc.sourceLRU.Get(sourceKey); ok {
+		return cached.Data, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ch := vc.sourceSF.DoChan(sourceKey, func() (any, error) {
+		if cached, ok := vc.sourceLRU.Get(sourceKey); ok {
+			return cached.Data, nil
+		}
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mediaSingleflightTimeout)
+		defer cancel()
+		raw, err := fetchFn(sfCtx)
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) > 0 && len(raw) <= MaxCachedSourceBytes {
+			vc.sourceLRU.Put(sourceKey, CachedVariant{Data: raw})
+		}
+		return raw, nil
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.([]byte), nil
+	}
 }

@@ -27,6 +27,8 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/post"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/slug"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/postcache"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/utilrs"
@@ -143,6 +145,54 @@ func postAuthorProfileFromUser(u *user.UserDoc) postAuthorProfileJSON {
 		Username:  u.Username,
 		FullName:  fullName,
 		AvatarURL: user.SanitizeImageURL(rawAvatar),
+	}
+}
+
+func postAuthorProfileFromRow(a *post.PostAuthorRow) *postAuthorProfileJSON {
+	if a == nil {
+		return nil
+	}
+	fullName := a.FullName
+	if strings.TrimSpace(fullName) == "" {
+		fullName = a.Username
+	}
+	rawAvatar := ""
+	if a.AvatarImageURL != nil {
+		rawAvatar = *a.AvatarImageURL
+	}
+	return &postAuthorProfileJSON{
+		ID:        a.ID,
+		Username:  a.Username,
+		FullName:  fullName,
+		AvatarURL: user.SanitizeImageURL(rawAvatar),
+	}
+}
+
+func attachAuthorRowRead(
+	doc *post.PostDoc,
+	author *post.PostAuthorRow,
+	viewerID *uuid.UUID,
+) enrichedPostReadJSON {
+	owner := isPostOwner(doc, viewerID)
+	return enrichedPostReadJSON{
+		PostReadJSON:  doc.ToReadJSON(),
+		AuthorProfile: postAuthorProfileFromRow(author),
+		IsOwner:       owner,
+		CanEdit:       owner,
+	}
+}
+
+func attachAuthorRowList(
+	doc *post.PostDoc,
+	author *post.PostAuthorRow,
+	viewerID *uuid.UUID,
+) enrichedPostListJSON {
+	owner := isPostOwner(doc, viewerID)
+	return enrichedPostListJSON{
+		PostListJSON:  doc.ToListJSON(),
+		AuthorProfile: postAuthorProfileFromRow(author),
+		IsOwner:       owner,
+		CanEdit:       owner,
 	}
 }
 
@@ -1433,6 +1483,121 @@ func writeExpressJSONForRequest(w http.ResponseWriter, r *http.Request, status i
 	w.WriteHeader(status)
 }
 
+func canonicalPostsQueryKey(pn, ps jsQueryParam) string {
+	return fmt.Sprintf("pn=%d:%q&ps=%d:%q", pn.kind, pn.value, ps.kind, ps.value)
+}
+
+func writeExpressJSONBytesForRequest(w http.ResponseWriter, r *http.Request, status int, body []byte, etag string) {
+	if etag == "" {
+		etag = apperr.ComputeWeakETag(body)
+	}
+	if r == nil || r.Method != http.MethodHead {
+		apperr.WriteExpressJSONBytesWithETag(w, status, body, etag)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
+}
+
+// decodeCachedPostsListBytes extracts direct JSON bytes from either the new direct response
+// format ({"posts":[...]}) or legacy cachedPostsListPayload envelopes (rolling deploy safe).
+func decodeCachedPostsListBytes(raw []byte) ([]byte, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, false
+	}
+	if bytes.HasPrefix(trimmed, []byte(`{"posts":`)) {
+		return trimmed, true
+	}
+	var legacy cachedPostsListPayload
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&legacy); err != nil {
+		return nil, false
+	}
+	if legacy.Paginated && legacy.Page != nil {
+		if legacy.Page.Posts == nil {
+			legacy.Page.Posts = []enrichedPostListJSON{}
+		}
+		if b, err := apperr.MarshalJSONNoEscape(*legacy.Page); err == nil {
+			return b, true
+		}
+	}
+	if !legacy.Paginated && legacy.Flat != nil {
+		if legacy.Flat.Posts == nil {
+			legacy.Flat.Posts = []enrichedPostListJSON{}
+		}
+		if b, err := apperr.MarshalJSONNoEscape(*legacy.Flat); err == nil {
+			return b, true
+		}
+	}
+	return nil, false
+}
+
+func servePostsListPayload(
+	w http.ResponseWriter,
+	r *http.Request,
+	payload postcache.CachedPayload,
+	viewerID *uuid.UUID,
+	cacheControl string,
+) *apperr.AppError {
+	apperr.SetCacheControl(w, cacheControl)
+	if viewerID == nil {
+		writeExpressJSONBytesForRequest(w, r, http.StatusOK, payload.Body, payload.ETag)
+		return nil
+	}
+	type flexPostsList struct {
+		Posts       []enrichedPostListJSON `json:"posts"`
+		TotalPosts  *int                   `json:"totalPosts,omitempty"`
+		TotalPage   any                    `json:"totalPage,omitempty"`
+		CurrentPage any                    `json:"currentPage,omitempty"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(payload.Body))
+	dec.UseNumber()
+	var parsed flexPostsList
+	if err := dec.Decode(&parsed); err != nil {
+		return apperr.Internal(err.Error())
+	}
+	if parsed.Posts == nil {
+		parsed.Posts = []enrichedPostListJSON{}
+	}
+	applyViewerOwnershipList(parsed.Posts, viewerID)
+	if parsed.TotalPosts != nil {
+		writeExpressJSONForRequest(w, r, http.StatusOK, paginatedPostsResponse{
+			Posts:       parsed.Posts,
+			TotalPosts:  *parsed.TotalPosts,
+			TotalPage:   parsed.TotalPage,
+			CurrentPage: parsed.CurrentPage,
+		})
+		return nil
+	}
+	writeExpressJSONForRequest(w, r, http.StatusOK, postsListResponse{Posts: parsed.Posts})
+	return nil
+}
+
+func servePostDetailPayload(
+	w http.ResponseWriter,
+	r *http.Request,
+	payload postcache.CachedPayload,
+	viewerID *uuid.UUID,
+	cacheControl string,
+) *apperr.AppError {
+	apperr.SetCacheControl(w, cacheControl)
+	if viewerID == nil {
+		writeExpressJSONBytesForRequest(w, r, http.StatusOK, payload.Body, payload.ETag)
+		return nil
+	}
+	var item enrichedPostReadJSON
+	if err := json.Unmarshal(payload.Body, &item); err != nil {
+		return apperr.Internal(err.Error())
+	}
+	applyViewerOwnershipRead(&item, viewerID)
+	writeExpressJSONForRequest(w, r, http.StatusOK, item)
+	return nil
+}
+
 func listPosts(w http.ResponseWriter, r *http.Request, st *state.AppState) *apperr.AppError {
 	ctx := r.Context()
 	rawQuery := ""
@@ -1443,136 +1608,187 @@ func listPosts(w http.ResponseWriter, r *http.Request, st *state.AppState) *appe
 	viewerID := optionalViewerID(r.Header, st.Config.AccessTokenSecret)
 	cacheControl := publicOrPrivateCacheControl(r.Header, viewerID)
 
-	postsVer := redisclient.GetVersion(ctx, st.Redis, redisclient.KeyPostsVersion)
-	cacheKey := redisclient.KeyPostsList(postsVer, rawQuery)
+	cache := st.PostCache
+	canonKey := canonicalPostsQueryKey(pageNumber, pageSize)
+	postsVer := cache.ListVersion(ctx, st.Redis)
+
+	if payload, ok := cache.GetList(canonKey); ok {
+		return servePostsListPayload(w, r, payload, viewerID, cacheControl)
+	}
+
+	redisKey := redisclient.KeyPostsList(postsVer, canonKey)
 	if st.Redis != nil {
-		if cached, ok := redisclient.GetJSON[cachedPostsListPayload](ctx, st.Redis, cacheKey); ok {
-			if cached.Paginated && cached.Page != nil {
-				if cached.Page.Posts == nil {
-					cached.Page.Posts = []enrichedPostListJSON{}
+		if raw, ok := redisclient.GetBytesFast(ctx, st.Redis, redisKey); ok {
+			if body, valid := decodeCachedPostsListBytes(raw); valid {
+				payload := postcache.CachedPayload{
+					Body: body,
+					ETag: apperr.ComputeWeakETag(body),
 				}
-				applyViewerOwnershipList(cached.Page.Posts, viewerID)
-				apperr.SetCacheControl(w, cacheControl)
-				writeExpressJSONForRequest(w, r, http.StatusOK, *cached.Page)
-				return nil
-			}
-			if !cached.Paginated && cached.Flat != nil {
-				if cached.Flat.Posts == nil {
-					cached.Flat.Posts = []enrichedPostListJSON{}
-				}
-				applyViewerOwnershipList(cached.Flat.Posts, viewerID)
-				apperr.SetCacheControl(w, cacheControl)
-				writeExpressJSONForRequest(w, r, http.StatusOK, *cached.Flat)
-				return nil
+				cache.PutList(canonKey, payload)
+				return servePostsListPayload(w, r, payload, viewerID, cacheControl)
 			}
 		}
 	}
 
-	if limit, offset, currentPage, perPage, ok := computeFastSQLPageBounds(pageNumber, pageSize); ok {
-		docs, totalPosts, appErr := post.ListActiveSummariesPage(ctx, st.DB, limit, offset)
-		if appErr != nil {
-			return appErr
+	sfKey := fmt.Sprintf("v%d:%s", postsVer, canonKey)
+	payload, appErr := cache.DoList(ctx, sfKey, func(sfCtx context.Context) (postcache.CachedPayload, *apperr.AppError) {
+		if existing, ok := cache.GetList(canonKey); ok {
+			return existing, nil
 		}
-		posts, appErr := enrichPostsListWithRedis(ctx, st.DB, st.Redis, docs, nil)
-		if appErr != nil {
-			return appErr
-		}
-		resp := paginatedPostsResponse{
-			Posts:       posts,
-			TotalPosts:  int(totalPosts),
-			TotalPage:   base.JSF64ToJSON(math.Ceil(float64(totalPosts) / perPage)),
-			CurrentPage: base.JSF64ToJSON(currentPage),
-		}
-		redisclient.SetJSONExact(ctx, st.Redis, cacheKey, cachedPostsListPayload{Paginated: true, Page: &resp}, redisclient.TTLPosts)
-		applyViewerOwnershipList(resp.Posts, viewerID)
-		apperr.SetCacheControl(w, cacheControl)
-		writeExpressJSONForRequest(w, r, http.StatusOK, resp)
-		return nil
-	}
 
-	if pageNumber.isTruthy() && pageSize.isTruthy() {
-		totalPosts, appErr := post.CountActive(ctx, st.DB)
-		if appErr != nil {
-			return appErr
-		}
-		if page, ok := computePagination(int(totalPosts), pageNumber, pageSize); ok {
-			var docs []post.PostDoc
-			if page.end > page.start {
-				docs, appErr = post.ListActiveSummaries(ctx, st.DB, &post.LimitOffset{
-					Limit:  int64(page.end - page.start),
-					Offset: int64(page.start),
-				})
-				if appErr != nil {
-					return appErr
-				}
+		var resp any
+		if limit, offset, currentPage, perPage, ok := computeFastSQLPageBounds(pageNumber, pageSize); ok {
+			rows, totalPosts, qErr := post.ListActiveSummariesWithAuthorPage(sfCtx, st.DB, limit, offset)
+			if qErr != nil {
+				return postcache.CachedPayload{}, qErr
 			}
-			posts, appErr := enrichPostsListWithRedis(ctx, st.DB, st.Redis, docs, nil)
-			if appErr != nil {
-				return appErr
+			posts := make([]enrichedPostListJSON, len(rows))
+			for i := range rows {
+				posts[i] = attachAuthorRowList(&rows[i].Doc, rows[i].Author, nil)
 			}
-			resp := paginatedPostsResponse{
+			resp = paginatedPostsResponse{
 				Posts:       posts,
-				TotalPosts:  page.totalPosts,
-				TotalPage:   page.totalPage,
-				CurrentPage: page.currentPage,
+				TotalPosts:  int(totalPosts),
+				TotalPage:   base.JSF64ToJSON(math.Ceil(float64(totalPosts) / perPage)),
+				CurrentPage: base.JSF64ToJSON(currentPage),
 			}
-			redisclient.SetJSONExact(ctx, st.Redis, cacheKey, cachedPostsListPayload{Paginated: true, Page: &resp}, redisclient.TTLPosts)
-			applyViewerOwnershipList(resp.Posts, viewerID)
-			apperr.SetCacheControl(w, cacheControl)
-			writeExpressJSONForRequest(w, r, http.StatusOK, resp)
-			return nil
+		} else if pageNumber.isTruthy() && pageSize.isTruthy() {
+			totalPosts, qErr := post.CountActive(sfCtx, st.DB)
+			if qErr != nil {
+				return postcache.CachedPayload{}, qErr
+			}
+			if page, ok := computePagination(int(totalPosts), pageNumber, pageSize); ok {
+				posts := []enrichedPostListJSON{}
+				if page.end > page.start {
+					rows, listErr := post.ListActiveSummariesWithAuthor(sfCtx, st.DB, &post.LimitOffset{
+						Limit:  int64(page.end - page.start),
+						Offset: int64(page.start),
+					})
+					if listErr != nil {
+						return postcache.CachedPayload{}, listErr
+					}
+					posts = make([]enrichedPostListJSON, len(rows))
+					for i := range rows {
+						posts[i] = attachAuthorRowList(&rows[i].Doc, rows[i].Author, nil)
+					}
+				}
+				resp = paginatedPostsResponse{
+					Posts:       posts,
+					TotalPosts:  page.totalPosts,
+					TotalPage:   page.totalPage,
+					CurrentPage: page.currentPage,
+				}
+			}
 		}
-	}
 
-	docs, appErr := post.ListActiveSummaries(ctx, st.DB, nil)
+		if resp == nil {
+			rows, qErr := post.ListActiveSummariesWithAuthor(sfCtx, st.DB, nil)
+			if qErr != nil {
+				return postcache.CachedPayload{}, qErr
+			}
+			posts := make([]enrichedPostListJSON, len(rows))
+			for i := range rows {
+				posts[i] = attachAuthorRowList(&rows[i].Doc, rows[i].Author, nil)
+			}
+			resp = postsListResponse{Posts: posts}
+		}
+
+		body, mErr := apperr.MarshalJSONNoEscape(resp)
+		if mErr != nil {
+			return postcache.CachedPayload{}, apperr.Internal(mErr.Error())
+		}
+		p := postcache.CachedPayload{
+			Body: body,
+			ETag: apperr.ComputeWeakETag(body),
+		}
+		cache.PutList(canonKey, p)
+		if st.Redis != nil {
+			redisclient.SetBytesAsync(st.Redis, redisKey, body, redisclient.TTLPosts)
+		}
+		return p, nil
+	})
 	if appErr != nil {
 		return appErr
 	}
-	posts, appErr := enrichPostsListWithRedis(ctx, st.DB, st.Redis, docs, nil)
-	if appErr != nil {
-		return appErr
-	}
-	resp := postsListResponse{Posts: posts}
-	redisclient.SetJSONExact(ctx, st.Redis, cacheKey, cachedPostsListPayload{Paginated: false, Flat: &resp}, redisclient.TTLPosts)
-	applyViewerOwnershipList(resp.Posts, viewerID)
-	apperr.SetCacheControl(w, cacheControl)
-	writeExpressJSONForRequest(w, r, http.StatusOK, resp)
-	return nil
+	return servePostsListPayload(w, r, payload, viewerID, cacheControl)
 }
 
 func postDetail(w http.ResponseWriter, r *http.Request, st *state.AppState) *apperr.AppError {
 	ctx := r.Context()
 	postSlug := r.PathValue("slug")
+	trimmed := strings.TrimSpace(postSlug)
+	formatted := utilrs.FormatSlugStr(trimmed)
 	viewerID := optionalViewerID(r.Header, st.Config.AccessTokenSecret)
 	cacheControl := publicOrPrivateCacheControl(r.Header, viewerID)
 
-	postsVer := redisclient.GetVersion(ctx, st.Redis, redisclient.KeyPostsVersion)
-	cacheKey := redisclient.KeyPostDetail(postsVer, postSlug)
-	if st.Redis != nil {
-		if cached, ok := redisclient.GetJSON[enrichedPostReadJSON](ctx, st.Redis, cacheKey); ok {
-			applyViewerOwnershipRead(&cached, viewerID)
-			apperr.SetCacheControl(w, cacheControl)
-			writeExpressJSONForRequest(w, r, http.StatusOK, cached)
-			return nil
+	cache := st.PostCache
+	detailVer := cache.DetailVersion(ctx, st.Redis)
+
+	if payload, ok := cache.GetDetail(trimmed); ok {
+		return servePostDetailPayload(w, r, payload, viewerID, cacheControl)
+	}
+	if formatted != "" && formatted != trimmed {
+		if payload, ok := cache.GetDetail(formatted); ok {
+			return servePostDetailPayload(w, r, payload, viewerID, cacheControl)
 		}
 	}
 
-	doc, appErr := post.FindActiveByIDOrSlug(ctx, st.DB, postSlug)
+	redisKey := redisclient.KeyPostDetail(detailVer, trimmed)
+	if st.Redis != nil {
+		if raw, ok := redisclient.GetBytesFast(ctx, st.Redis, redisKey); ok && bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+			body := bytes.TrimSpace(raw)
+			payload := postcache.CachedPayload{
+				Body: body,
+				ETag: apperr.ComputeWeakETag(body),
+			}
+			cache.PutDetail(payload, trimmed)
+			return servePostDetailPayload(w, r, payload, viewerID, cacheControl)
+		}
+	}
+
+	sfKey := fmt.Sprintf("v%d:%s", detailVer, trimmed)
+	if formatted != "" && formatted != trimmed {
+		if _, err := uuid.Parse(trimmed); err != nil {
+			sfKey = fmt.Sprintf("v%d:%s", detailVer, formatted)
+		}
+	}
+
+	payload, appErr := cache.DoDetail(ctx, sfKey, func(sfCtx context.Context) (postcache.CachedPayload, *apperr.AppError) {
+		if existing, ok := cache.GetDetail(trimmed); ok {
+			return existing, nil
+		}
+		item, qErr := post.FindActiveWithAuthorByIDOrSlug(sfCtx, st.DB, postSlug)
+		if qErr != nil {
+			return postcache.CachedPayload{}, qErr
+		}
+		if item == nil {
+			return postcache.CachedPayload{}, apperr.StatusMessage(http.StatusNotFound, "Post not found!")
+		}
+		enriched := attachAuthorRowRead(&item.Doc, item.Author, nil)
+		body, mErr := apperr.MarshalJSONNoEscape(enriched)
+		if mErr != nil {
+			return postcache.CachedPayload{}, apperr.Internal(mErr.Error())
+		}
+		p := postcache.CachedPayload{
+			Body: body,
+			ETag: apperr.ComputeWeakETag(body),
+		}
+		slugRef := item.Doc.Slug
+		idRef := item.Doc.ID.String()
+		cache.PutDetail(p, slugRef, idRef, trimmed)
+		if st.Redis != nil {
+			redisclient.SetBytesAsync(st.Redis, redisclient.KeyPostDetail(detailVer, slugRef), body, redisclient.TTLPosts)
+			redisclient.SetBytesAsync(st.Redis, redisclient.KeyPostDetail(detailVer, idRef), body, redisclient.TTLPosts)
+			if trimmed != slugRef && trimmed != idRef {
+				redisclient.SetBytesAsync(st.Redis, redisKey, body, redisclient.TTLPosts)
+			}
+		}
+		return p, nil
+	})
 	if appErr != nil {
 		return appErr
 	}
-	if doc == nil {
-		return apperr.StatusMessage(http.StatusNotFound, "Post not found!")
-	}
-	enriched, appErr := enrichPostReadWithRedis(ctx, st.DB, st.Redis, doc, nil)
-	if appErr != nil {
-		return appErr
-	}
-	redisclient.SetJSONExact(ctx, st.Redis, cacheKey, enriched, redisclient.TTLPosts)
-	applyViewerOwnershipRead(&enriched, viewerID)
-	apperr.SetCacheControl(w, cacheControl)
-	writeExpressJSONForRequest(w, r, http.StatusOK, enriched)
-	return nil
+	return servePostDetailPayload(w, r, payload, viewerID, cacheControl)
 }
 
 func listMyPosts(w http.ResponseWriter, r *http.Request, st *state.AppState) *apperr.AppError {
@@ -1635,8 +1851,43 @@ func updatePost(w http.ResponseWriter, r *http.Request, st *state.AppState) *app
 	if appErr != nil {
 		return appErr
 	}
-	redisclient.BumpVersion(ctx, st.Redis, redisclient.KeyPostsVersion)
+	if newVer, ok := redisclient.BumpVersionReturn(ctx, st.Redis, redisclient.KeyPostsVersion); ok {
+		st.PostCache.SetListVersion(newVer)
+	}
+	st.PostCache.InvalidateLists()
+	anonEnriched := enriched
+	anonEnriched.IsOwner = false
+	anonEnriched.CanEdit = false
+	slugRef := updated.Slug
+	idRef := updated.ID.String()
+	reqRef := strings.TrimSpace(postRef)
+	detailKeys := []string{slugRef, idRef}
+	if reqRef != "" && reqRef != slugRef && reqRef != idRef {
+		detailKeys = append(detailKeys, reqRef)
+	}
+	detailVer := st.PostCache.DetailVersion(ctx, st.Redis)
+	if anonBody, mErr := apperr.MarshalJSONNoEscape(anonEnriched); mErr == nil {
+		st.PostCache.PutDetail(postcache.CachedPayload{
+			Body: anonBody,
+			ETag: apperr.ComputeWeakETag(anonBody),
+		}, detailKeys...)
+		if st.Redis != nil {
+			redisclient.SetBytes(ctx, st.Redis, redisclient.KeyPostDetail(detailVer, slugRef), anonBody, redisclient.TTLPosts)
+			redisclient.SetBytesAsync(st.Redis, redisclient.KeyPostDetail(detailVer, idRef), anonBody, redisclient.TTLPosts)
+			if reqRef != "" && reqRef != slugRef && reqRef != idRef {
+				redisclient.SetBytesAsync(st.Redis, redisclient.KeyPostDetail(detailVer, reqRef), anonBody, redisclient.TTLPosts)
+			}
+		}
+	} else {
+		st.PostCache.InvalidateDetail(detailKeys...)
+		redisclient.Delete(ctx, st.Redis, redisclient.KeyPostDetail(detailVer, slugRef), redisclient.KeyPostDetail(detailVer, idRef))
+	}
 	redisclient.Delete(ctx, st.Redis, redisclient.KeyCVDetail(authUser.Username, true))
+	if st.Realtime != nil {
+		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopePostsLists})
+		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopePostDetail, Keys: detailKeys})
+	}
+	triggerAsyncPageListsWarmup(st)
 	apperr.WriteExpressJSON(w, http.StatusOK, updatePostResponse{
 		Message: "Post updated successfully",
 		Post:    enriched,
@@ -1670,8 +1921,42 @@ func deletePost(w http.ResponseWriter, r *http.Request, st *state.AppState) *app
 		return apperr.StatusMessage(http.StatusNotFound, "Post not found!")
 	}
 
-	redisclient.BumpVersion(ctx, st.Redis, redisclient.KeyPostsVersion)
-	redisclient.Delete(ctx, st.Redis, redisclient.KeyCVDetail(authUser.Username, true))
+	if newVer, ok := redisclient.BumpVersionReturn(ctx, st.Redis, redisclient.KeyPostsVersion); ok {
+		st.PostCache.SetListVersion(newVer)
+	}
+	slugRef := deleted.Slug
+	idRef := deleted.ID.String()
+	reqRef := strings.TrimSpace(postRef)
+	detailKeys := []string{slugRef, idRef}
+	if reqRef != "" && reqRef != slugRef && reqRef != idRef {
+		detailKeys = append(detailKeys, reqRef)
+	}
+	detailVer := st.PostCache.DetailVersion(ctx, st.Redis)
+	commentsVer := st.PostCache.CommentsVersion(ctx, st.Redis)
+	st.PostCache.InvalidateLists()
+	st.PostCache.InvalidateDetail(detailKeys...)
+	st.PostCache.InvalidateCommentsForPost(detailKeys...)
+	delRedisKeys := []string{
+		redisclient.KeyPostDetail(detailVer, slugRef),
+		redisclient.KeyPostDetail(detailVer, idRef),
+		redisclient.KeyPostComments(commentsVer, slugRef),
+		redisclient.KeyPostComments(commentsVer, idRef),
+		redisclient.KeyCVDetail(authUser.Username, true),
+	}
+	if reqRef != "" && reqRef != slugRef && reqRef != idRef {
+		delRedisKeys = append(
+			delRedisKeys,
+			redisclient.KeyPostDetail(detailVer, reqRef),
+			redisclient.KeyPostComments(commentsVer, reqRef),
+		)
+	}
+	redisclient.Delete(ctx, st.Redis, delRedisKeys...)
+	if st.Realtime != nil {
+		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopePostsLists})
+		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopePostDetail, Keys: detailKeys})
+		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCommentsPost, Keys: detailKeys})
+	}
+	triggerAsyncPageListsWarmup(st)
 	apperr.WriteExpressJSON(w, http.StatusOK, deletePostResponse{
 		Message: "Post deleted successfully",
 		Deleted: true,
@@ -1741,8 +2026,35 @@ func createPost(w http.ResponseWriter, r *http.Request, st *state.AppState) *app
 		return appErr
 	}
 
-	redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyPostsVersion)
+	if newVer, ok := redisclient.BumpVersionReturn(r.Context(), st.Redis, redisclient.KeyPostsVersion); ok {
+		st.PostCache.SetListVersion(newVer)
+	}
+	st.PostCache.InvalidateLists()
 	redisclient.Delete(r.Context(), st.Redis, redisclient.KeyCVDetail(authUser.Username, true))
+	if st.Realtime != nil {
+		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopePostsLists})
+	}
+	// Pre-warm the newly created post detail and page 1 lists in the background without slowing POST /api/posts.
+	go func(created post.PostDoc) {
+		warmCtx, cancel := context.WithTimeout(context.Background(), mutationWarmupTimeout)
+		defer cancel()
+		if enriched, eErr := enrichPostReadWithRedis(warmCtx, st.DB, st.Redis, &created, nil); eErr == nil {
+			if body, mErr := apperr.MarshalJSONNoEscape(enriched); mErr == nil {
+				detailVer := st.PostCache.DetailVersion(warmCtx, st.Redis)
+				slugRef := created.Slug
+				idRef := created.ID.String()
+				st.PostCache.PutDetail(postcache.CachedPayload{
+					Body: body,
+					ETag: apperr.ComputeWeakETag(body),
+				}, slugRef, idRef)
+				if st.Redis != nil {
+					redisclient.SetBytesAsync(st.Redis, redisclient.KeyPostDetail(detailVer, slugRef), body, redisclient.TTLPosts)
+					redisclient.SetBytesAsync(st.Redis, redisclient.KeyPostDetail(detailVer, idRef), body, redisclient.TTLPosts)
+				}
+			}
+		}
+		WarmRecentPostsCache(warmCtx, st, mutationWarmupLimit, false)
+	}(doc)
 	apperr.WriteExpressJSON(w, http.StatusCreated, createPostResponse{
 		Message: "Post created successfully",
 		Post:    doc.ToCreateJSON(),
@@ -1753,26 +2065,55 @@ func createPost(w http.ResponseWriter, r *http.Request, st *state.AppState) *app
 func listCategories(w http.ResponseWriter, r *http.Request, st *state.AppState) *apperr.AppError {
 	ctx := r.Context()
 	pattern := r.PathValue("slug")
-	postsVer := redisclient.GetVersion(ctx, st.Redis, redisclient.KeyPostsVersion)
+	cache := st.PostCache
+	postsVer := cache.ListVersion(ctx, st.Redis)
+	if payload, ok := cache.GetCategories(pattern); ok {
+		writeExpressJSONBytesForRequest(w, r, http.StatusOK, payload.Body, payload.ETag)
+		return nil
+	}
 	cacheKey := redisclient.KeyCategories(postsVer, pattern)
 	if st.Redis != nil {
-		if cached, ok := redisclient.GetJSON[[]string](ctx, st.Redis, cacheKey); ok {
-			if cached == nil {
-				cached = []string{}
+		if raw, ok := redisclient.GetBytesFast(ctx, st.Redis, cacheKey); ok && bytes.HasPrefix(bytes.TrimSpace(raw), []byte("[")) {
+			body := bytes.TrimSpace(raw)
+			payload := postcache.CachedPayload{
+				Body: body,
+				ETag: apperr.ComputeWeakETag(body),
 			}
-			writeExpressJSONForRequest(w, r, http.StatusOK, cached)
+			cache.PutCategories(pattern, payload)
+			writeExpressJSONBytesForRequest(w, r, http.StatusOK, payload.Body, payload.ETag)
 			return nil
 		}
 	}
-	categories, appErr := post.DistinctMatchingCategories(ctx, st.DB, pattern)
+	sfKey := fmt.Sprintf("v%d:%s", postsVer, pattern)
+	payload, appErr := cache.DoCategories(ctx, sfKey, func(sfCtx context.Context) (postcache.CachedPayload, *apperr.AppError) {
+		if existing, ok := cache.GetCategories(pattern); ok {
+			return existing, nil
+		}
+		categories, qErr := post.DistinctMatchingCategories(sfCtx, st.DB, pattern)
+		if qErr != nil {
+			return postcache.CachedPayload{}, qErr
+		}
+		if categories == nil {
+			categories = []string{}
+		}
+		body, mErr := apperr.MarshalJSONNoEscape(categories)
+		if mErr != nil {
+			return postcache.CachedPayload{}, apperr.Internal(mErr.Error())
+		}
+		p := postcache.CachedPayload{
+			Body: body,
+			ETag: apperr.ComputeWeakETag(body),
+		}
+		cache.PutCategories(pattern, p)
+		if st.Redis != nil {
+			redisclient.SetBytesAsyncJittered(st.Redis, cacheKey, body, redisclient.TTLCategories)
+		}
+		return p, nil
+	})
 	if appErr != nil {
 		return appErr
 	}
-	if categories == nil {
-		categories = []string{}
-	}
-	redisclient.SetJSON(ctx, st.Redis, cacheKey, categories, redisclient.TTLCategories)
-	writeExpressJSONForRequest(w, r, http.StatusOK, categories)
+	writeExpressJSONBytesForRequest(w, r, http.StatusOK, payload.Body, payload.ETag)
 	return nil
 }
 

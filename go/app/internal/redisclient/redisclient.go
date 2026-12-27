@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -29,6 +30,9 @@ const (
 	defaultConnMaxLifetime = 30 * time.Minute
 	defaultMaxRetries      = 2
 	defaultClientName      = "cnc-blog-api"
+
+	cacheCircuitFailureThreshold = 3
+	cacheCircuitCooldown         = 3 * time.Second
 )
 
 // BuildOptions parses rawURL (supporting redis://, rediss://, valkey://, valkeys://)
@@ -85,8 +89,42 @@ func BuildOptions(rawURL string) (*goredis.Options, error) {
 
 // Client wraps a pooled *goredis.Client and redacted RedisConfig metadata.
 type Client struct {
-	cfg config.RedisConfig
-	raw *goredis.Client
+	cfg             config.RedisConfig
+	raw             *goredis.Client
+	closed          atomic.Bool
+	cacheFailStreak atomic.Int32
+	cacheOpenUntil  atomic.Int64
+}
+
+func (c *Client) allowCacheOp() bool {
+	if c == nil || c.raw == nil || c.closed.Load() {
+		return false
+	}
+	if until := c.cacheOpenUntil.Load(); until > 0 && time.Now().UnixNano() < until {
+		return false
+	}
+	return true
+}
+
+func (c *Client) recordCacheSuccess() {
+	if c == nil {
+		return
+	}
+	if c.cacheFailStreak.Load() != 0 {
+		c.cacheFailStreak.Store(0)
+	}
+	if c.cacheOpenUntil.Load() != 0 {
+		c.cacheOpenUntil.Store(0)
+	}
+}
+
+func (c *Client) recordCacheFailure() {
+	if c == nil {
+		return
+	}
+	if c.cacheFailStreak.Add(1) >= cacheCircuitFailureThreshold {
+		c.cacheOpenUntil.Store(time.Now().Add(cacheCircuitCooldown).UnixNano())
+	}
 }
 
 // New constructs a Client configured from cfg without requiring a blocking dial during New.
@@ -149,5 +187,6 @@ func (c *Client) Close() error {
 	if c == nil || c.raw == nil {
 		return nil
 	}
+	c.closed.Store(true)
 	return c.raw.Close()
 }

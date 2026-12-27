@@ -20,6 +20,7 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/utilrs"
 )
 
 const (
@@ -311,6 +312,200 @@ func scanCommentRow(row pgx.Row) (*CommentDoc, error) {
 	d.CreatedAt = d.CreatedAt.UTC()
 	d.UpdatedAt = d.UpdatedAt.UTC()
 	return &d, nil
+}
+
+// PostCommentsLookup holds the resolved active post identity and its active comments from 1 SQL query.
+type PostCommentsLookup struct {
+	PostID   uuid.UUID    `json:"postId"`
+	PostSlug string       `json:"postSlug"`
+	Comments []CommentDoc `json:"comments"`
+}
+
+// FindPostAndListActiveByIDOrSlug resolves an active post by UUID or slug and loads all of its
+// active comments (joined with users) in a single PostgreSQL round-trip.
+// Returns (nil, nil) when no active post matches raw.
+func FindPostAndListActiveByIDOrSlug(ctx context.Context, q base.DBTX, raw string) (*PostCommentsLookup, *apperr.AppError) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+
+	formattedSlug := utilrs.FormatSlugStr(trimmed)
+	var (
+		sql  string
+		args []any
+	)
+
+	const selectTail = "SELECT tp.id, tp.slug, " +
+		"c.id, c.post_id, c.post_slug, c.user_id, " +
+		"COALESCE(NULLIF(BTRIM(u.username), ''), c.author_username), " +
+		"COALESCE(NULLIF(BTRIM(u.full_name), ''), c.author_full_name), " +
+		"COALESCE(NULLIF(BTRIM(u.avatar_image_url), ''), c.author_avatar_url), " +
+		"c.parent_id, c.reply_to_comment_id, c.reply_to_user_id, " +
+		"c.reply_to_username, c.reply_to_full_name, c.mentioned_usernames, c.content, c.like_user_ids, " +
+		"c.deleted, c.created_at, c.updated_at " +
+		"FROM target_post tp " +
+		"LEFT JOIN comments c ON c.post_id = tp.id AND c.deleted = FALSE " +
+		"LEFT JOIN users u ON u.id = c.user_id " +
+		"ORDER BY c.created_at ASC, c.id ASC"
+
+	if id, err := uuid.Parse(trimmed); err == nil {
+		if formattedSlug == trimmed {
+			sql = "WITH target_post AS ( " +
+				"(SELECT id, slug FROM posts WHERE id = $1 AND deleted = FALSE LIMIT 1) " +
+				"UNION ALL " +
+				"(SELECT id, slug FROM posts WHERE slug = $2 AND deleted = FALSE LIMIT 1) " +
+				"LIMIT 1) " + selectTail
+			args = []any{id, trimmed}
+		} else {
+			sql = "WITH target_post AS ( " +
+				"(SELECT id, slug FROM posts WHERE id = $1 AND deleted = FALSE LIMIT 1) " +
+				"UNION ALL " +
+				"(SELECT id, slug FROM posts WHERE deleted = FALSE AND slug IN ($2, $3) LIMIT 1) " +
+				"LIMIT 1) " + selectTail
+			args = []any{id, trimmed, formattedSlug}
+		}
+	} else if formattedSlug == trimmed {
+		sql = "WITH target_post AS (SELECT id, slug FROM posts WHERE slug = $1 AND deleted = FALSE LIMIT 1) " + selectTail
+		args = []any{trimmed}
+	} else {
+		sql = "WITH target_post AS (SELECT id, slug FROM posts WHERE deleted = FALSE AND slug IN ($1, $2) LIMIT 1) " + selectTail
+		args = []any{trimmed, formattedSlug}
+	}
+
+	rows, err := q.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	defer rows.Close()
+
+	var result *PostCommentsLookup
+	for rows.Next() {
+		var (
+			postID        uuid.UUID
+			postSlug      string
+			commentID     *uuid.UUID
+			cPostID       *uuid.UUID
+			cPostSlug     *string
+			cUserID       *uuid.UUID
+			authorUser    *string
+			authorFull    *string
+			authorAvatar  *string
+			parentID      *uuid.UUID
+			replyToCmtID  *uuid.UUID
+			replyToUserID *uuid.UUID
+			replyToUser   *string
+			replyToFull   *string
+			mentions      []string
+			content       *string
+			likes         []uuid.UUID
+			deleted       *bool
+			createdAt     *time.Time
+			updatedAt     *time.Time
+		)
+		if scanErr := rows.Scan(
+			&postID, &postSlug,
+			&commentID, &cPostID, &cPostSlug, &cUserID,
+			&authorUser, &authorFull, &authorAvatar,
+			&parentID, &replyToCmtID, &replyToUserID,
+			&replyToUser, &replyToFull, &mentions, &content, &likes,
+			&deleted, &createdAt, &updatedAt,
+		); scanErr != nil {
+			return nil, apperr.Internal(scanErr.Error())
+		}
+		if result == nil {
+			result = &PostCommentsLookup{
+				PostID:   postID,
+				PostSlug: postSlug,
+				Comments: []CommentDoc{},
+			}
+		}
+		if commentID == nil {
+			continue
+		}
+		doc := CommentDoc{
+			ID:                 *commentID,
+			PostID:             postID,
+			PostSlug:           postSlug,
+			ParentID:           parentID,
+			ReplyToCommentID:   replyToCmtID,
+			ReplyToUserID:      replyToUserID,
+			ReplyToUsername:    replyToUser,
+			ReplyToFullName:    replyToFull,
+			MentionedUsernames: mentions,
+			LikeUserIDs:        likes,
+		}
+		if cPostID != nil {
+			doc.PostID = *cPostID
+		}
+		if cPostSlug != nil {
+			doc.PostSlug = *cPostSlug
+		}
+		if cUserID != nil {
+			doc.UserID = *cUserID
+		}
+		if authorUser != nil {
+			doc.AuthorUsername = *authorUser
+		}
+		if authorFull != nil {
+			doc.AuthorFullName = *authorFull
+		}
+		if authorAvatar != nil {
+			doc.AuthorAvatarURL = *authorAvatar
+		}
+		if content != nil {
+			doc.Content = *content
+		}
+		if deleted != nil {
+			doc.Deleted = *deleted
+		}
+		if createdAt != nil {
+			doc.CreatedAt = createdAt.UTC()
+		}
+		if updatedAt != nil {
+			doc.UpdatedAt = updatedAt.UTC()
+		}
+		if doc.MentionedUsernames == nil {
+			doc.MentionedUsernames = []string{}
+		}
+		if doc.LikeUserIDs == nil {
+			doc.LikeUserIDs = []uuid.UUID{}
+		}
+		result.Comments = append(result.Comments, doc)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	return result, nil
+}
+
+// ListActiveByPostIDs batch-fetches active comments for multiple posts in 1 query for startup warm-up.
+func ListActiveByPostIDs(ctx context.Context, q base.DBTX, postIDs []uuid.UUID) (map[uuid.UUID][]CommentDoc, *apperr.AppError) {
+	out := make(map[uuid.UUID][]CommentDoc, len(postIDs))
+	if len(postIDs) == 0 {
+		return out, nil
+	}
+	rows, err := q.Query(
+		ctx,
+		"SELECT "+commentSelectColumnsJoined+" FROM comments c LEFT JOIN users u ON u.id = c.user_id WHERE c.post_id = ANY($1) AND c.deleted = FALSE ORDER BY c.post_id ASC, c.created_at ASC, c.id ASC",
+		postIDs,
+	)
+	if err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		d, scanErr := scanCommentRow(rows)
+		if scanErr != nil {
+			return nil, apperr.Internal(scanErr.Error())
+		}
+		out[d.PostID] = append(out[d.PostID], *d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	return out, nil
 }
 
 // ListActiveByPost fetches all active comments for postID ordered chronologically (created_at ASC, id ASC).

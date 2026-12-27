@@ -16,6 +16,7 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/mailer"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/media"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/postcache"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/presence"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
@@ -39,6 +40,7 @@ type AppState struct {
 	StickerRateLimiter *stickers.StickerRateLimiter
 	MediaCache         *media.VariantCache
 	MediaHTTPClient    *http.Client
+	PostCache          *postcache.Cache
 }
 
 // Close releases pooled database and Redis resources. Safe to call on a partially-initialized AppState.
@@ -140,6 +142,8 @@ func BuildStateWithConfig(ctx context.Context, cfg *config.AppConfig) (*AppState
 
 	realtimeHub := realtime.NewRealtimeHub()
 	presenceHub := presence.NewPresenceHub()
+	postCache := postcache.New()
+	realtimeHub.RegisterCacheInvalidator(postCache.ApplyRemoteInvalidation)
 	mailerClient := mailer.NewClient(cfg.Resend)
 	if mailerClient.Enabled() {
 		slog.Info("Resend transactional mailer enabled", "from", mailerClient.From())
@@ -180,6 +184,7 @@ func BuildStateWithConfig(ctx context.Context, cfg *config.AppConfig) (*AppState
 		StickerRateLimiter: stickerLimiter,
 		MediaCache:         media.NewVariantCache(),
 		MediaHTTPClient:    media.NewSafePublicHTTPClient(),
+		PostCache:          postCache,
 	}, nil
 }
 

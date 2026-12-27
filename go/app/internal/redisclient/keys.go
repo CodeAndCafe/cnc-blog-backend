@@ -41,11 +41,23 @@ const (
 	// TTLMediaVariant caps cached resized/optimized image variants at 7 days.
 	TTLMediaVariant = 7 * 24 * time.Hour
 
+	// TTLPostComments caps cached public post comment threads (well under 7-day post policy).
+	TTLPostComments = 10 * time.Minute
+
 	// DefaultOpTimeout bounds short cache, lock, and rate-limit Redis operations.
 	DefaultOpTimeout = 1 * time.Second
 
-	// KeyPostsVersion tracks post feed/detail/category cache epoch (no TTL so volatile-lru never evicts it).
+	// CacheReadOpTimeout bounds non-critical hot-path cache reads so Valkey slowness fails fast.
+	CacheReadOpTimeout = 250 * time.Millisecond
+
+	// KeyPostsVersion tracks post list and category cache epoch (no TTL so volatile-lru never evicts it).
 	KeyPostsVersion = "cnc:v1:posts:ver"
+
+	// KeyPostDetailVersion tracks post detail cache epoch (bumped only on global author profile syncs).
+	KeyPostDetailVersion = "cnc:v1:posts:detail:ver"
+
+	// KeyCommentsVersion tracks global comment cache epoch (bumped on author profile syncs).
+	KeyCommentsVersion = "cnc:v1:comments:ver"
 
 	// KeyCVIndex caches GET /api/cv indefinitely until any public CV changes.
 	KeyCVIndex = "cnc:v1:cv:idx"
@@ -84,6 +96,11 @@ func KeyPostDetail(ver uint64, slug string) string {
 // KeyCategories builds the versioned cache key for GET /api/categories/{slug}.
 func KeyCategories(ver uint64, pattern string) string {
 	return fmt.Sprintf("cnc:v1:cats:v%d:%s", ver, hashSegment(pattern))
+}
+
+// KeyPostComments builds the versioned cache key for GET /api/posts/{slug}/comments.
+func KeyPostComments(ver uint64, postRef string) string {
+	return fmt.Sprintf("cnc:v1:comments:v%d:%s", ver, hashSegment(strings.TrimSpace(postRef)))
 }
 
 // KeyCVDetail builds the fixed cache key for public GET /api/cv/{username} without incrementing version keys.

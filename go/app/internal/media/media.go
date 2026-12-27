@@ -55,9 +55,11 @@ const (
 	// MaxWidthBucket is the largest allowed output width bucket.
 	MaxWidthBucket = 1200
 
-	// maxOpaqueWebPPixels bounds when lossless VP8L WebP is also tried for opaque images
-	// (diagrams/screenshots benefit from VP8L while large photos are always smaller as JPEG).
-	maxOpaqueWebPPixels = 1200 * 1200
+	// maxOpaqueWebPPixels bounds when lossless VP8L WebP is considered for small flat opaque graphics.
+	maxOpaqueWebPPixels = 640 * 480
+
+	// maxTransparentWebPPixels bounds when lossless VP8L WebP is tried for transparent images.
+	maxTransparentWebPPixels = 800 * 800
 )
 
 var (
@@ -227,11 +229,11 @@ func scaleImage(src image.Image, newW, newH int, transparent bool) image.Image {
 	rect := image.Rect(0, 0, newW, newH)
 	if transparent {
 		dst := image.NewNRGBA(rect)
-		xdraw.CatmullRom.Scale(dst, dst.Bounds(), src, src.Bounds(), xdraw.Src, nil)
+		xdraw.BiLinear.Scale(dst, dst.Bounds(), src, src.Bounds(), xdraw.Src, nil)
 		return dst
 	}
 	dst := image.NewRGBA(rect)
-	xdraw.CatmullRom.Scale(dst, dst.Bounds(), src, src.Bounds(), xdraw.Src, nil)
+	xdraw.BiLinear.Scale(dst, dst.Bounds(), src, src.Bounds(), xdraw.Src, nil)
 	return dst
 }
 
@@ -245,11 +247,61 @@ func encodeJPEG(img image.Image, quality int) ([]byte, error) {
 
 func encodePNG(img image.Image) ([]byte, error) {
 	var buf bytes.Buffer
-	enc := png.Encoder{CompressionLevel: png.BestCompression}
+	enc := png.Encoder{CompressionLevel: png.DefaultCompression}
 	if err := enc.Encode(&buf, img); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// shouldTryLosslessWebP samples a tiny 16x16 grid (<10 microseconds) to decide whether
+// pure-Go lossless VP8L WebP is likely to beat JPEG on an opaque image.
+// Decoded JPEGs and noisy/gradient photographs never compress smaller as lossless VP8L,
+// whereas flat diagrams and solid UI cards have few unique colors and high adjacent-pixel runs.
+func shouldTryLosslessWebP(img image.Image, decodedFmt string) bool {
+	if strings.EqualFold(decodedFmt, "jpeg") || strings.EqualFold(decodedFmt, "jpg") {
+		return false
+	}
+	if img == nil {
+		return false
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	const grid = 16
+	stepX := max(1, w/grid)
+	stepY := max(1, h/grid)
+
+	unique := make(map[uint32]struct{}, 96)
+	adjTotal := 0
+	adjEqual := 0
+
+	for sy := 0; sy < grid; sy++ {
+		y := b.Min.Y + sy*stepY
+		if y >= b.Max.Y {
+			break
+		}
+		for sx := 0; sx < grid; sx++ {
+			x := b.Min.X + sx*stepX
+			if x >= b.Max.X {
+				break
+			}
+			r, g, bl, _ := img.At(x, y).RGBA()
+			key := ((r >> 8) << 16) | ((g >> 8) << 8) | (bl >> 8)
+			unique[key] = struct{}{}
+			if x+1 < b.Max.X {
+				r2, g2, b2, _ := img.At(x+1, y).RGBA()
+				key2 := ((r2 >> 8) << 16) | ((g2 >> 8) << 8) | (b2 >> 8)
+				adjTotal++
+				if key == key2 {
+					adjEqual++
+				}
+			}
+		}
+	}
+	return len(unique) <= 48 && adjTotal > 0 && adjEqual*100 >= adjTotal*70
 }
 
 func encodeWebP(img image.Image) ([]byte, error) {
@@ -349,7 +401,7 @@ func TransformImage(srcBytes []byte, targetWidth int, quality int, acceptWebP bo
 		bestBytes = pngBytes
 		bestCT = "image/png"
 
-		if acceptWebP {
+		if acceptWebP && int64(newW)*int64(newH) <= maxTransparentWebPPixels {
 			if webpBytes, wErr := encodeWebP(outImg); wErr == nil && len(webpBytes) > 0 && len(webpBytes) < len(bestBytes) {
 				bestBytes = webpBytes
 				bestCT = "image/webp"
@@ -364,8 +416,9 @@ func TransformImage(srcBytes []byte, targetWidth int, quality int, acceptWebP bo
 		bestCT = "image/jpeg"
 
 		// For flat/diagram covers (e.g. code cards or solid UI graphics), pure-Go VP8L WebP
-		// can be both sharper and smaller than JPEG; adopt it strictly when smaller.
-		if acceptWebP && int64(newW)*int64(newH) <= maxOpaqueWebPPixels {
+		// can be both sharper and smaller than JPEG; adopt it strictly when smaller, and skip
+		// expensive lossless VP8L encoding on photographic/gradient covers.
+		if acceptWebP && int64(newW)*int64(newH) <= maxOpaqueWebPPixels && shouldTryLosslessWebP(outImg, decodedFmt) {
 			if webpBytes, wErr := encodeWebP(outImg); wErr == nil && len(webpBytes) > 0 && len(webpBytes) < len(bestBytes) {
 				bestBytes = webpBytes
 				bestCT = "image/webp"

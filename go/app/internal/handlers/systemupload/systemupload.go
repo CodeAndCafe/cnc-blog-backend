@@ -293,17 +293,31 @@ func StaticImagesHandler(st *state.AppState) http.Handler {
 					return
 				}
 				if info.Size() <= media.MaxSourceBytes {
-					if rawBytes, readErr := os.ReadFile(absTarget); readErr == nil {
-						if transformed, tErr := media.TransformImage(rawBytes, targetW, quality, acceptWebP); tErr == nil {
-							variant := media.CachedVariant{
-								Data:        transformed.Data,
-								ContentType: transformed.ContentType,
-								ETag:        transformed.ETag,
-							}
-							cache.Set(r.Context(), st.Redis, cacheKey, variant)
-							writeMediaVariantResponse(w, r, variant)
-							return
+					sourceKey := fmt.Sprintf("static-src:%s:%d:%d", cleaned, info.Size(), modTime.UnixNano())
+					if variant, sfErr := cache.DoVariant(r.Context(), cacheKey, func(sfCtx context.Context) (media.CachedVariant, error) {
+						if cached, hit := cache.Get(sfCtx, st.Redis, cacheKey); hit {
+							return cached, nil
 						}
+						rawBytes, readErr := cache.GetOrFetchSource(sfCtx, sourceKey, func(_ context.Context) ([]byte, error) {
+							return os.ReadFile(absTarget)
+						})
+						if readErr != nil {
+							return media.CachedVariant{}, readErr
+						}
+						transformed, tErr := media.TransformImage(rawBytes, targetW, quality, acceptWebP)
+						if tErr != nil {
+							return media.CachedVariant{}, tErr
+						}
+						v := media.CachedVariant{
+							Data:        transformed.Data,
+							ContentType: transformed.ContentType,
+							ETag:        transformed.ETag,
+						}
+						cache.SetAsync(st.Redis, cacheKey, v)
+						return v, nil
+					}); sfErr == nil {
+						writeMediaVariantResponse(w, r, variant)
+						return
 					}
 				}
 			}

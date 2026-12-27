@@ -302,6 +302,7 @@ func InitExpressApp(ctx context.Context) (*middleware.ExpressApp, *state.AppStat
 	bridge := NewChatBridge()
 	callshandler.SpawnCallReaper(ctx, st, bridge)
 	chathandler.SpawnPresenceSweeper(ctx, st)
+	postscategories.SpawnPostCacheWarmer(ctx, st)
 	app := BuildExpressApp(st)
 	return app, st, st.Realtime, nil
 }

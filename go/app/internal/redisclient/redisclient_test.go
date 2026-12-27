@@ -127,6 +127,20 @@ func TestClientRedactionNilSafetyAndPingError(t *testing.T) {
 	if pingErr := c.Ping(pingCtx); pingErr == nil {
 		t.Fatal("expected Ping to unreachable address to return an error")
 	}
+
+	// Cache circuit breaker opens after 3 transport failures so subsequent reads fail fast without waiting.
+	for i := 0; i < cacheCircuitFailureThreshold; i++ {
+		if _, ok := GetBytesFast(context.Background(), c, "k-fail"); ok {
+			t.Fatal("expected GetBytesFast miss on unreachable Redis")
+		}
+	}
+	tFast := time.Now()
+	if _, ok := GetBytesFast(context.Background(), c, "k-circuit-open"); ok {
+		t.Fatal("expected GetBytesFast fail-fast when circuit open")
+	}
+	if elapsed := time.Since(tFast); elapsed > 50*time.Millisecond {
+		t.Fatalf("expected circuit-open GetBytesFast to return immediately, took %v", elapsed)
+	}
 }
 
 func TestKeyBuildersClientIPAndNilFailOpen(t *testing.T) {
@@ -158,6 +172,18 @@ func TestKeyBuildersClientIPAndNilFailOpen(t *testing.T) {
 	mv2 := KeyMediaVariant("media-s3:https://s3.codeandcafe.com/cnc-blog/a.png|w=800|q=82|webp=true")
 	if mv1 == mv2 || !strings.HasPrefix(mv1, "cnc:v1:media:img:") {
 		t.Fatalf("unexpected KeyMediaVariant keys: %q %q", mv1, mv2)
+	}
+	if KeyPostDetailVersion != "cnc:v1:posts:detail:ver" || KeyCommentsVersion != "cnc:v1:comments:ver" {
+		t.Fatalf("unexpected detail/comments version keys: %q %q", KeyPostDetailVersion, KeyCommentsVersion)
+	}
+	if TTLPostComments <= 0 || TTLPostComments > TTLPosts {
+		t.Fatalf("TTLPostComments must be > 0 and <= TTLPosts (7d), got %v", TTLPostComments)
+	}
+	if ck := KeyPostComments(2, " my-slug "); !strings.HasPrefix(ck, "cnc:v1:comments:v2:") || ck != KeyPostComments(2, "my-slug") {
+		t.Fatalf("unexpected KeyPostComments: %q", ck)
+	}
+	if CacheReadOpTimeout <= 0 || CacheReadOpTimeout >= DefaultOpTimeout {
+		t.Fatalf("expected CacheReadOpTimeout < DefaultOpTimeout, got %v vs %v", CacheReadOpTimeout, DefaultOpTimeout)
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "/api/users/login", nil)
@@ -248,9 +274,23 @@ func TestRedisPrimitivesIntegration(t *testing.T) {
 	}
 
 	// Version bump + MGetStrings.
-	BumpVersion(ctx, rc, KeyPostsVersion)
-	if v := GetVersion(ctx, rc, KeyPostsVersion); v != 1 {
-		t.Fatalf("expected KeyPostsVersion=1, got %d", v)
+	if nextVer, ok := BumpVersionReturn(ctx, rc, KeyPostsVersion); !ok || nextVer != 1 {
+		t.Fatalf("expected BumpVersionReturn=1, got (%d, %v)", nextVer, ok)
+	}
+	if v, ok := GetVersionFast(ctx, rc, KeyPostsVersion); !ok || v != 1 {
+		t.Fatalf("expected GetVersionFast=1, got (%d, %v)", v, ok)
+	}
+	SetBytesAsync(rc, "cnc:v1:test:async", []byte("hello-async"), 30*time.Second)
+	var asyncGot []byte
+	for i := 0; i < 40; i++ {
+		if b, ok := GetBytesFast(ctx, rc, "cnc:v1:test:async"); ok {
+			asyncGot = b
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if string(asyncGot) != "hello-async" {
+		t.Fatalf("expected SetBytesAsync to persist hello-async, got %q", string(asyncGot))
 	}
 	mvals, ok := MGetStrings(ctx, rc, []string{cvKey, "cnc:v1:missing"})
 	if !ok || len(mvals) != 2 || mvals[0] == nil || mvals[1] != nil {

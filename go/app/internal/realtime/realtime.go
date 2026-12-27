@@ -75,6 +75,12 @@ type PresenceStreamEvent struct {
 	LastSeenAt      *string   `json:"lastSeenAt"`
 }
 
+// CacheInvalidationEvent notifies peer API instances to evict stale in-process L1 cache entries.
+type CacheInvalidationEvent struct {
+	Scope string   `json:"scope"`
+	Keys  []string `json:"keys,omitempty"`
+}
+
 // Subscription delivers broadcast events for a single subscriber and signals lag if
 // more than StreamChannelCapacity events are published before the subscriber drains them.
 type Subscription[T any] struct {
@@ -223,6 +229,9 @@ type RealtimeHub struct {
 	bridgeOnce   sync.Once
 	outbox       chan pubsubOutbound
 
+	cacheInvMu   sync.RWMutex
+	cacheInvSubs []func(CacheInvalidationEvent)
+
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{}
 	shuttingDown atomic.Bool
@@ -324,6 +333,34 @@ func (h *RealtimeHub) SubscribePresence() *Subscription[PresenceStreamEvent] {
 // or cross-instance Pub/Sub bridging is active.
 func (h *RealtimeHub) HasPresenceSubscribers() bool {
 	return h.bridgeActive.Load() || h.presence.count() > 0
+}
+
+// RegisterCacheInvalidator registers a callback invoked when a peer instance publishes a cache invalidation.
+func (h *RealtimeHub) RegisterCacheInvalidator(fn func(CacheInvalidationEvent)) {
+	if h == nil || fn == nil {
+		return
+	}
+	h.cacheInvMu.Lock()
+	h.cacheInvSubs = append(h.cacheInvSubs, fn)
+	h.cacheInvMu.Unlock()
+}
+
+// PublishCacheInvalidation broadcasts a cache invalidation event to peer instances over Redis Pub/Sub.
+func (h *RealtimeHub) PublishCacheInvalidation(event CacheInvalidationEvent) {
+	if h == nil {
+		return
+	}
+	h.enqueuePubSub(ChannelCacheInvalidate, nil, event)
+}
+
+func (h *RealtimeHub) dispatchCacheInvalidation(event CacheInvalidationEvent) {
+	h.cacheInvMu.RLock()
+	subs := make([]func(CacheInvalidationEvent), len(h.cacheInvSubs))
+	copy(subs, h.cacheInvSubs)
+	h.cacheInvMu.RUnlock()
+	for _, fn := range subs {
+		fn(event)
+	}
 }
 
 // SetSSEHeaders applies standard Server-Sent Events headers (matching Axum Sse + nginx buffering off).

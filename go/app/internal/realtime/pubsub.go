@@ -20,6 +20,8 @@ const (
 	ChannelChat = "cnc:v1:pubsub:chat"
 	// ChannelPresence is the Redis Pub/Sub channel for foreground presence updates.
 	ChannelPresence = "cnc:v1:pubsub:presence"
+	// ChannelCacheInvalidate is the Redis Pub/Sub channel for cross-instance L1 cache eviction.
+	ChannelCacheInvalidate = "cnc:v1:pubsub:cache"
 
 	pubsubOutboxCapacity   = 1024
 	pubsubPublishTimeout   = 1 * time.Second
@@ -127,6 +129,7 @@ func (h *RealtimeHub) runPubSubSubscriber(ctx context.Context, _ context.CancelF
 		ChannelNotifications,
 		ChannelChat,
 		ChannelPresence,
+		ChannelCacheInvalidate,
 	}
 
 	for {
@@ -235,5 +238,13 @@ func (h *RealtimeHub) handlePubSubMessage(channel, data string) {
 			ev.OnlineClients = []string{}
 		}
 		h.presence.publish(ev)
+
+	case ChannelCacheInvalidate:
+		var ev CacheInvalidationEvent
+		if err := json.Unmarshal(env.Payload, &ev); err != nil {
+			slog.Warn("Invalid Pub/Sub cache invalidation payload", "error", err)
+			return
+		}
+		h.dispatchCacheInvalidation(ev)
 	}
 }

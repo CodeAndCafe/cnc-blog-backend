@@ -211,89 +211,106 @@ func serveMediaImage(
 		return
 	}
 
-	var srcBytes []byte
-	switch resolved.Kind {
-	case media.SourceLocalImage:
-		if localInfo.Size() > media.MaxSourceBytes {
-			apperr.PayloadTooLarge("Source image exceeds maximum size").WriteResponse(w)
-			return
+	variant, sfErr := cache.DoVariant(ctx, cacheKey, func(sfCtx context.Context) (media.CachedVariant, error) {
+		if cached, hit := cache.Get(sfCtx, st.Redis, cacheKey); hit {
+			return cached, nil
 		}
-		var readErr error
-		srcBytes, readErr = os.ReadFile(localTarget)
-		if readErr != nil {
-			if errors.Is(readErr, os.ErrNotExist) {
-				apperr.StatusMessage(http.StatusNotFound, "Image not found").WriteResponse(w)
-				return
+
+		var srcBytes []byte
+		switch resolved.Kind {
+		case media.SourceLocalImage:
+			if localInfo.Size() > media.MaxSourceBytes {
+				return media.CachedVariant{}, apperr.PayloadTooLarge("Source image exceeds maximum size")
 			}
-			apperr.Internal("Failed to read local image").WriteResponse(w)
-			return
-		}
-
-	case media.SourceS3Object:
-		fetchCtx, cancel := context.WithTimeout(ctx, mediaFetchTimeout)
-		defer cancel()
-
-		if st.S3 != nil {
-			stream, s3Err := st.S3.GetObjectStream(fetchCtx, resolved.S3Bucket, resolved.S3Key)
-			if s3Err != nil {
-				if errors.Is(s3Err, s3pkg.ErrNotFound) {
-					apperr.StatusMessage(http.StatusNotFound, "Image not found").WriteResponse(w)
-					return
+			sourceKey := fmt.Sprintf("local-src:%s:%d:%d", resolved.LocalRelPath, localInfo.Size(), localInfo.ModTime().UTC().UnixNano())
+			raw, readErr := cache.GetOrFetchSource(sfCtx, sourceKey, func(_ context.Context) ([]byte, error) {
+				b, err := os.ReadFile(localTarget)
+				if err != nil {
+					if errors.Is(err, os.ErrNotExist) {
+						return nil, apperr.StatusMessage(http.StatusNotFound, "Image not found")
+					}
+					return nil, apperr.Internal("Failed to read local image")
 				}
-				slog.Warn("Failed to fetch media object from S3", "bucket", resolved.S3Bucket, "key", resolved.S3Key, "error", s3Err)
-				apperr.StatusMessage(http.StatusBadGateway, "Unable to fetch media image").WriteResponse(w)
-				return
-			}
-			raw, readErr := io.ReadAll(io.LimitReader(stream.Body, media.MaxSourceBytes+1))
-			_ = stream.Body.Close()
+				return b, nil
+			})
 			if readErr != nil {
-				apperr.StatusMessage(http.StatusBadGateway, "Unable to read media image").WriteResponse(w)
-				return
-			}
-			if len(raw) > media.MaxSourceBytes {
-				apperr.PayloadTooLarge("Source image exceeds maximum size").WriteResponse(w)
-				return
+				return media.CachedVariant{}, readErr
 			}
 			srcBytes = raw
-		} else {
-			client := resolveMediaHTTPClient(st, fallbackHTTP)
-			raw, fetchErr := media.FetchPublicMedia(fetchCtx, client, resolved.CanonicalURL)
-			if fetchErr != nil {
-				if errors.Is(fetchErr, media.ErrRemoteNotFound) {
-					apperr.StatusMessage(http.StatusNotFound, "Image not found").WriteResponse(w)
-					return
-				}
-				if errors.Is(fetchErr, media.ErrImageTooLarge) {
-					apperr.PayloadTooLarge("Source image exceeds maximum size").WriteResponse(w)
-					return
-				}
-				slog.Warn("Failed to fetch public media object", "url", resolved.CanonicalURL, "error", fetchErr)
-				apperr.StatusMessage(http.StatusBadGateway, "Unable to fetch media image").WriteResponse(w)
-				return
-			}
-			srcBytes = raw
-		}
-	}
 
-	transformed, tErr := media.TransformImage(srcBytes, targetW, quality, acceptWebP)
-	if tErr != nil {
-		if errors.Is(tErr, media.ErrImageTooLarge) {
-			apperr.PayloadTooLarge("Source image exceeds maximum dimensions").WriteResponse(w)
-			return
+		case media.SourceS3Object:
+			sourceKey := "s3-src:" + resolved.CanonicalURL
+			raw, fetchErr := cache.GetOrFetchSource(sfCtx, sourceKey, func(srcCtx context.Context) ([]byte, error) {
+				fetchCtx, cancel := context.WithTimeout(srcCtx, mediaFetchTimeout)
+				defer cancel()
+
+				if st.S3 != nil {
+					stream, s3Err := st.S3.GetObjectStream(fetchCtx, resolved.S3Bucket, resolved.S3Key)
+					if s3Err != nil {
+						if errors.Is(s3Err, s3pkg.ErrNotFound) {
+							return nil, apperr.StatusMessage(http.StatusNotFound, "Image not found")
+						}
+						slog.Warn("Failed to fetch media object from S3", "bucket", resolved.S3Bucket, "key", resolved.S3Key, "error", s3Err)
+						return nil, apperr.StatusMessage(http.StatusBadGateway, "Unable to fetch media image")
+					}
+					b, rErr := io.ReadAll(io.LimitReader(stream.Body, media.MaxSourceBytes+1))
+					_ = stream.Body.Close()
+					if rErr != nil {
+						return nil, apperr.StatusMessage(http.StatusBadGateway, "Unable to read media image")
+					}
+					if len(b) > media.MaxSourceBytes {
+						return nil, apperr.PayloadTooLarge("Source image exceeds maximum size")
+					}
+					return b, nil
+				}
+
+				client := resolveMediaHTTPClient(st, fallbackHTTP)
+				b, fErr := media.FetchPublicMedia(fetchCtx, client, resolved.CanonicalURL)
+				if fErr != nil {
+					if errors.Is(fErr, media.ErrRemoteNotFound) {
+						return nil, apperr.StatusMessage(http.StatusNotFound, "Image not found")
+					}
+					if errors.Is(fErr, media.ErrImageTooLarge) {
+						return nil, apperr.PayloadTooLarge("Source image exceeds maximum size")
+					}
+					slog.Warn("Failed to fetch public media object", "url", resolved.CanonicalURL, "error", fErr)
+					return nil, apperr.StatusMessage(http.StatusBadGateway, "Unable to fetch media image")
+				}
+				return b, nil
+			})
+			if fetchErr != nil {
+				return media.CachedVariant{}, fetchErr
+			}
+			srcBytes = raw
 		}
-		if errors.Is(tErr, media.ErrUnsupportedImage) {
-			apperr.StatusMessage(http.StatusUnsupportedMediaType, "Unsupported image format").WriteResponse(w)
+
+		transformed, tErr := media.TransformImage(srcBytes, targetW, quality, acceptWebP)
+		if tErr != nil {
+			if errors.Is(tErr, media.ErrImageTooLarge) {
+				return media.CachedVariant{}, apperr.PayloadTooLarge("Source image exceeds maximum dimensions")
+			}
+			if errors.Is(tErr, media.ErrUnsupportedImage) {
+				return media.CachedVariant{}, apperr.StatusMessage(http.StatusUnsupportedMediaType, "Unsupported image format")
+			}
+			return media.CachedVariant{}, apperr.Internal("Failed to transform image")
+		}
+
+		v := media.CachedVariant{
+			Data:        transformed.Data,
+			ContentType: transformed.ContentType,
+			ETag:        transformed.ETag,
+		}
+		cache.SetAsync(st.Redis, cacheKey, v)
+		return v, nil
+	})
+	if sfErr != nil {
+		if appErr, ok := sfErr.(*apperr.AppError); ok {
+			appErr.WriteResponse(w)
 			return
 		}
 		apperr.Internal("Failed to transform image").WriteResponse(w)
 		return
 	}
 
-	variant := media.CachedVariant{
-		Data:        transformed.Data,
-		ContentType: transformed.ContentType,
-		ETag:        transformed.ETag,
-	}
-	cache.Set(ctx, st.Redis, cacheKey, variant)
 	writeMediaVariantResponse(w, r, variant)
 }

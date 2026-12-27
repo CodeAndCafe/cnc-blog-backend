@@ -7,16 +7,71 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"strconv"
+	"sync"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
 )
+
+const (
+	asyncWriteQueueSize = 512
+	asyncWriteWorkers   = 4
+)
+
+type asyncWriteTask struct {
+	client *Client
+	key    string
+	data   []byte
+	ttl    time.Duration
+}
+
+var (
+	asyncWriteOnce sync.Once
+	asyncWriteCh   chan asyncWriteTask
+)
+
+func ensureAsyncWriters() chan asyncWriteTask {
+	asyncWriteOnce.Do(func() {
+		asyncWriteCh = make(chan asyncWriteTask, asyncWriteQueueSize)
+		for i := 0; i < asyncWriteWorkers; i++ {
+			go runAsyncWriteWorker(asyncWriteCh)
+		}
+	})
+	return asyncWriteCh
+}
+
+func runAsyncWriteWorker(ch <-chan asyncWriteTask) {
+	for task := range ch {
+		if task.client == nil || !task.client.allowCacheOp() || task.key == "" {
+			continue
+		}
+		wctx, cancel := context.WithTimeout(context.Background(), DefaultOpTimeout)
+		err := task.client.Raw().Set(wctx, task.key, task.data, task.ttl).Err()
+		cancel()
+		if err != nil {
+			if errors.Is(err, goredis.ErrClosed) || task.client.closed.Load() {
+				continue
+			}
+			task.client.recordCacheFailure()
+			warnRedisErr("SET_ASYNC", task.key, err)
+		} else {
+			task.client.recordCacheSuccess()
+		}
+	}
+}
 
 func opCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	return context.WithTimeout(ctx, DefaultOpTimeout)
+}
+
+func cacheReadCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(ctx, CacheReadOpTimeout)
 }
 
 func withJitter(ttl time.Duration) time.Duration {
@@ -152,10 +207,94 @@ func SetBytes(ctx context.Context, c *Client, key string, val []byte, ttl time.D
 	defer cancel()
 
 	if err := c.Raw().Set(cctx, key, val, ttl).Err(); err != nil {
+		c.recordCacheFailure()
 		warnRedisErr("SET", key, err)
 		return false
 	}
+	c.recordCacheSuccess()
 	return true
+}
+
+// GetBytesFast reads raw binary bytes from Redis with a tight read timeout and fail-fast circuit breaker.
+func GetBytesFast(ctx context.Context, c *Client, key string) ([]byte, bool) {
+	if key == "" || !c.allowCacheOp() {
+		return nil, false
+	}
+	cctx, cancel := cacheReadCtx(ctx)
+	defer cancel()
+
+	val, err := c.Raw().Get(cctx, key).Bytes()
+	if err != nil {
+		if errors.Is(err, goredis.Nil) {
+			c.recordCacheSuccess()
+		} else {
+			c.recordCacheFailure()
+			warnRedisErr("GET", key, err)
+		}
+		return nil, false
+	}
+	c.recordCacheSuccess()
+	return val, true
+}
+
+// GetVersionFast reads an integer cache version epoch with a tight read timeout and fail-fast circuit breaker.
+func GetVersionFast(ctx context.Context, c *Client, key string) (uint64, bool) {
+	if key == "" || !c.allowCacheOp() {
+		return 0, false
+	}
+	cctx, cancel := cacheReadCtx(ctx)
+	defer cancel()
+
+	raw, err := c.Raw().Get(cctx, key).Result()
+	if err != nil {
+		if errors.Is(err, goredis.Nil) {
+			c.recordCacheSuccess()
+			return 0, true
+		}
+		c.recordCacheFailure()
+		warnRedisErr("GET", key, err)
+		return 0, false
+	}
+	c.recordCacheSuccess()
+	v, parseErr := strconv.ParseUint(raw, 10, 64)
+	if parseErr != nil {
+		warnRedisErr("PARSE_UINT", key, parseErr)
+		return 0, false
+	}
+	return v, true
+}
+
+// SetBytesAsync enqueues a best-effort non-blocking Redis SET on a bounded worker pool.
+// Never blocks the caller; drops cleanly if the queue is saturated or the cache circuit is open.
+func SetBytesAsync(c *Client, key string, val []byte, ttl time.Duration) {
+	if key == "" || !c.allowCacheOp() {
+		return
+	}
+	cp := make([]byte, len(val))
+	copy(cp, val)
+	ch := ensureAsyncWriters()
+	select {
+	case ch <- asyncWriteTask{client: c, key: key, data: cp, ttl: ttl}:
+	default:
+	}
+}
+
+// SetBytesAsyncJittered enqueues a best-effort non-blocking Redis SET with downward-only jitter up to ttl.
+func SetBytesAsyncJittered(c *Client, key string, val []byte, ttl time.Duration) {
+	SetBytesAsync(c, key, val, withJitter(ttl))
+}
+
+// SetJSONExactAsync marshals val and enqueues a best-effort non-blocking Redis SET with exact ttl.
+func SetJSONExactAsync(c *Client, key string, val any, ttl time.Duration) {
+	if key == "" || !c.allowCacheOp() {
+		return
+	}
+	data, err := json.Marshal(val)
+	if err != nil {
+		warnRedisErr("MARSHAL", key, err)
+		return
+	}
+	SetBytesAsync(c, key, data, ttl)
 }
 
 // GetDelString atomically reads and deletes key via GETDEL (for one-time consumption).
@@ -206,15 +345,27 @@ func GetVersion(ctx context.Context, c *Client, key string) uint64 {
 
 // BumpVersion atomically increments a version key via INCR so prior entries become unreachable in O(1).
 func BumpVersion(ctx context.Context, c *Client, key string) {
+	_, _ = BumpVersionReturn(ctx, c, key)
+}
+
+// BumpVersionReturn atomically increments a version key via INCR and returns the new epoch.
+func BumpVersionReturn(ctx context.Context, c *Client, key string) (uint64, bool) {
 	if c == nil || c.Raw() == nil || key == "" {
-		return
+		return 0, false
 	}
 	cctx, cancel := opCtx(ctx)
 	defer cancel()
 
-	if err := c.Raw().Incr(cctx, key).Err(); err != nil {
+	v, err := c.Raw().Incr(cctx, key).Result()
+	if err != nil {
 		warnRedisErr("INCR", key, err)
+		return 0, false
 	}
+	c.recordCacheSuccess()
+	if v < 0 {
+		return 0, true
+	}
+	return uint64(v), true
 }
 
 // Delete removes one or more keys (ignoring empty keys, nil client, and errors).

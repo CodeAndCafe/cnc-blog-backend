@@ -290,8 +290,16 @@ func WriteExpressJSON(w http.ResponseWriter, status int, payload any) {
 
 // WriteExpressJSONBytes writes pre-serialized JSON bytes with Express-compatible headers and weak ETag.
 func WriteExpressJSONBytes(w http.ResponseWriter, status int, body []byte) {
+	WriteExpressJSONBytesWithETag(w, status, body, "")
+}
+
+// WriteExpressJSONBytesWithETag writes pre-serialized JSON bytes reusing a pre-computed weak ETag when non-empty.
+func WriteExpressJSONBytesWithETag(w http.ResponseWriter, status int, body []byte, etag string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("ETag", ComputeWeakETag(body))
+	if etag == "" {
+		etag = ComputeWeakETag(body)
+	}
+	w.Header().Set("ETag", etag)
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
 }

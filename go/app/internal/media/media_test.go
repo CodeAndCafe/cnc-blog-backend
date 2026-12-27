@@ -2,6 +2,7 @@ package media
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -9,7 +10,9 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/config"
 )
@@ -437,5 +440,112 @@ func TestVariantLRUAndBinaryCodec(t *testing.T) {
 	}
 	if lru.Len() != 2 || lru.TotalBytes() != 16 {
 		t.Fatalf("LRU state len=%d bytes=%d, want 2, 16", lru.Len(), lru.TotalBytes())
+	}
+}
+
+func TestFlatWebPHeuristicAndVariantCacheSingleflightSourceReuse(t *testing.T) {
+	// 1. Flat diagram PNG triggers lossless WebP trial; photographic JPEG/PNG skips wasted VP8L encoding.
+	flatImg, _, err := image.Decode(bytes.NewReader(makeFlatDiagramPNG(t, 480, 300)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !shouldTryLosslessWebP(flatImg, "png") {
+		t.Fatal("expected flat diagram PNG to qualify for lossless WebP trial")
+	}
+	photoImg, _, err := image.Decode(bytes.NewReader(makeRealisticPhotoJPEG(t, 480, 300, 85)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shouldTryLosslessWebP(photoImg, "jpeg") {
+		t.Fatal("expected decoded JPEG photo to skip lossless VP8L trial")
+	}
+	coverImg, _, err := image.Decode(bytes.NewReader(makeOpaqueBlogCoverPNG(t, 480, 300)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shouldTryLosslessWebP(coverImg, "png") {
+		t.Fatal("expected noisy gradient cover PNG to skip lossless VP8L trial")
+	}
+
+	// 2. GetOrFetchSource coalesces concurrent S3 downloads and caches across widths.
+	vc := NewVariantCache()
+	var sourceFetches int
+	var mu sync.Mutex
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			raw, fetchErr := vc.GetOrFetchSource(context.Background(), "s3-src:cover.png", func(_ context.Context) ([]byte, error) {
+				mu.Lock()
+				sourceFetches++
+				first := sourceFetches == 1
+				mu.Unlock()
+				if first {
+					close(started)
+				}
+				<-release
+				return []byte("raw-cover-bytes"), nil
+			})
+			if fetchErr != nil || string(raw) != "raw-cover-bytes" {
+				t.Errorf("GetOrFetchSource = (%q, %v)", string(raw), fetchErr)
+			}
+		}()
+	}
+	<-started
+	time.Sleep(15 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	// Subsequent call for another width hits sourceLRU without invoking fetchFn again.
+	raw2, err := vc.GetOrFetchSource(context.Background(), "s3-src:cover.png", func(_ context.Context) ([]byte, error) {
+		mu.Lock()
+		sourceFetches++
+		mu.Unlock()
+		return []byte("should-not-run"), nil
+	})
+	if err != nil || string(raw2) != "raw-cover-bytes" || sourceFetches != 1 {
+		t.Fatalf("expected exactly 1 source fetch across concurrent + subsequent calls, got %d (%q, %v)", sourceFetches, string(raw2), err)
+	}
+
+	// 3. DoVariant coalesces concurrent variant transforms for the same cacheKey.
+	var variantRuns int
+	vStarted := make(chan struct{})
+	vRelease := make(chan struct{})
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			v, vErr := vc.DoVariant(context.Background(), "k-480", func(_ context.Context) (CachedVariant, error) {
+				mu.Lock()
+				variantRuns++
+				first := variantRuns == 1
+				mu.Unlock()
+				if first {
+					close(vStarted)
+				}
+				<-vRelease
+				out := CachedVariant{Data: []byte("img480"), ContentType: "image/jpeg", ETag: `W/"6-ok"`}
+				vc.SetAsync(nil, "k-480", out)
+				return out, nil
+			})
+			if vErr != nil || string(v.Data) != "img480" {
+				t.Errorf("DoVariant = (%+v, %v)", v, vErr)
+			}
+		}()
+	}
+	<-vStarted
+	time.Sleep(15 * time.Millisecond)
+	close(vRelease)
+	wg.Wait()
+
+	if variantRuns != 1 {
+		t.Fatalf("expected exactly 1 variant transform under concurrent DoVariant, got %d", variantRuns)
+	}
+	if cached, ok := vc.Get(context.Background(), nil, "k-480"); !ok || string(cached.Data) != "img480" {
+		t.Fatalf("expected SetAsync to populate LRU immediately, got (%+v, %v)", cached, ok)
 	}
 }

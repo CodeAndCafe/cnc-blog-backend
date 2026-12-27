@@ -63,27 +63,33 @@ const postSelectColumns = "id, user_id, title, content, description, image, " +
 	"categories, slug, default_locale, translations, deleted, deleted_at, created_at, updated_at, version"
 
 const postSummarySelectColumns = "id, user_id, title, ''::text AS content, description, image, " +
-	"categories, slug, default_locale, " +
-	"(SELECT COALESCE( " +
-	"jsonb_object_agg( " +
-	"kv.k, " +
-	"jsonb_build_object( " +
-	"'title', COALESCE(kv.v->>'title', ''), " +
-	"'description', COALESCE(kv.v->>'description', '') " +
-	") " +
-	"), " +
-	"'{}'::jsonb " +
-	") " +
-	"FROM jsonb_each( " +
-	"CASE WHEN jsonb_typeof(translations) = 'object' THEN translations ELSE '{}'::jsonb END " +
-	") AS kv(k, v) " +
-	"WHERE jsonb_typeof(kv.v) = 'object' " +
-	"AND btrim(COALESCE(kv.v->>'title', '')) <> '' " +
-	"AND btrim(COALESCE(kv.v->>'content', '')) <> '' " +
-	") AS translations, " +
+	"categories, slug, default_locale, COALESCE(translations_summary, '{}'::jsonb) AS translations, " +
 	"deleted, deleted_at, created_at, updated_at, version"
 
 const postMetaSelectColumns = "id, slug, user_id, title"
+
+const postSelectColumnsAliased = "p.id, p.user_id, p.title, p.content, p.description, p.image, " +
+	"p.categories, p.slug, p.default_locale, p.translations, p.deleted, p.deleted_at, p.created_at, p.updated_at, p.version"
+
+const postSummarySelectColumnsAliased = "p.id, p.user_id, p.title, ''::text AS content, p.description, p.image, " +
+	"p.categories, p.slug, p.default_locale, COALESCE(p.translations_summary, '{}'::jsonb) AS translations, " +
+	"p.deleted, p.deleted_at, p.created_at, p.updated_at, p.version"
+
+const joinedAuthorColumns = "u.id, u.username, u.full_name, u.avatar_image_url"
+
+// PostAuthorRow holds the non-sensitive user profile columns joined onto a post query.
+type PostAuthorRow struct {
+	ID             uuid.UUID
+	Username       string
+	FullName       string
+	AvatarImageURL *string
+}
+
+// PostWithAuthor pairs a PostDoc with its optionally LEFT JOINed author row from a single SQL query.
+type PostWithAuthor struct {
+	Doc    PostDoc
+	Author *PostAuthorRow
+}
 
 // PostMeta is a lightweight post metadata projection omitting content and translations JSONB.
 type PostMeta struct {
@@ -686,6 +692,233 @@ func ListActiveSummariesPage(ctx context.Context, q base.DBTX, limit, offset int
 		return nil, 0, appErr
 	}
 	return []PostDoc{}, fallbackTotal, nil
+}
+
+func scanPostWithAuthorRow(row pgx.Row, requireTranslationContent bool, withTotal *int64) (*PostWithAuthor, error) {
+	var p PostDoc
+	var rawLocale string
+	var rawTranslations []byte
+	var cats []string
+	var authorID *uuid.UUID
+	var authorUsername *string
+	var authorFullName *string
+	var authorAvatar *string
+
+	dest := []any{
+		&p.ID,
+		&p.UserID,
+		&p.Title,
+		&p.Content,
+		&p.Description,
+		&p.Image,
+		&cats,
+		&p.Slug,
+		&rawLocale,
+		&rawTranslations,
+		&p.Deleted,
+		&p.DeletedAt,
+		&p.CreatedAt,
+		&p.UpdatedAt,
+		&p.Version,
+	}
+	if withTotal != nil {
+		dest = append(dest, withTotal)
+	}
+	dest = append(dest, &authorID, &authorUsername, &authorFullName, &authorAvatar)
+
+	if err := row.Scan(dest...); err != nil {
+		return nil, err
+	}
+	if loc, ok := NormalizePostLocale(rawLocale); ok {
+		p.DefaultLocale = loc
+	} else {
+		p.DefaultLocale = DefaultPostLocale
+	}
+	p.Translations = decodeTranslationsBytes(rawTranslations, requireTranslationContent)
+	p.Categories = nonNilStringSlice(cats)
+	p.CreatedAt = p.CreatedAt.UTC()
+	p.UpdatedAt = p.UpdatedAt.UTC()
+	if p.DeletedAt != nil {
+		utc := p.DeletedAt.UTC()
+		p.DeletedAt = &utc
+	}
+
+	var author *PostAuthorRow
+	if authorID != nil && authorUsername != nil {
+		fullName := ""
+		if authorFullName != nil {
+			fullName = *authorFullName
+		}
+		author = &PostAuthorRow{
+			ID:             *authorID,
+			Username:       *authorUsername,
+			FullName:       fullName,
+			AvatarImageURL: authorAvatar,
+		}
+	}
+	return &PostWithAuthor{Doc: p, Author: author}, nil
+}
+
+func queryPostsWithAuthor(ctx context.Context, q base.DBTX, requireTranslationContent bool, sql string, args ...any) ([]PostWithAuthor, *apperr.AppError) {
+	rows, err := q.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	defer rows.Close()
+
+	out := []PostWithAuthor{}
+	for rows.Next() {
+		item, scanErr := scanPostWithAuthorRow(rows, requireTranslationContent, nil)
+		if scanErr != nil {
+			return nil, apperr.Internal(scanErr.Error())
+		}
+		out = append(out, *item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	return out, nil
+}
+
+// ListActiveSummariesWithAuthorPage fetches one paginated page of post summaries, joined author
+// profiles, and exact total active count in a single PostgreSQL round-trip.
+// Wrapping LIMIT/OFFSET inside a CTE ensures jsonb_each(translations) only runs on returned rows
+// and total_count uses an index-only count on idx_posts_active_created.
+func ListActiveSummariesWithAuthorPage(ctx context.Context, q base.DBTX, limit, offset int64) ([]PostWithAuthor, int64, *apperr.AppError) {
+	if limit <= 0 {
+		total, appErr := CountActive(ctx, q)
+		if appErr != nil {
+			return nil, 0, appErr
+		}
+		return []PostWithAuthor{}, total, nil
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	sql := "WITH page AS ( " +
+		"SELECT id, user_id, title, description, image, categories, slug, default_locale, translations_summary, " +
+		"deleted, deleted_at, created_at, updated_at, version " +
+		"FROM posts WHERE deleted = FALSE ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2 " +
+		") " +
+		"SELECT " + postSummarySelectColumnsAliased + ", " +
+		"(SELECT COUNT(*)::BIGINT FROM posts WHERE deleted = FALSE) AS total_count, " +
+		joinedAuthorColumns + " " +
+		"FROM page p LEFT JOIN users u ON u.id = p.user_id " +
+		"ORDER BY p.created_at DESC, p.id DESC"
+	rows, err := q.Query(ctx, sql, limit, offset)
+	if err != nil {
+		return nil, 0, apperr.Internal(err.Error())
+	}
+	defer rows.Close()
+
+	out := []PostWithAuthor{}
+	var total int64
+	hasTotal := false
+	for rows.Next() {
+		var rowTotal int64
+		item, scanErr := scanPostWithAuthorRow(rows, false, &rowTotal)
+		if scanErr != nil {
+			return nil, 0, apperr.Internal(scanErr.Error())
+		}
+		if !hasTotal {
+			total = rowTotal
+			hasTotal = true
+		}
+		out = append(out, *item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, apperr.Internal(err.Error())
+	}
+	if hasTotal {
+		if total < 0 {
+			total = int64(len(out))
+		}
+		return out, total, nil
+	}
+	fallbackTotal, appErr := CountActive(ctx, q)
+	if appErr != nil {
+		return nil, 0, appErr
+	}
+	return []PostWithAuthor{}, fallbackTotal, nil
+}
+
+// ListActiveSummariesWithAuthor lists active post summaries with LEFT JOINed author profiles in 1 query.
+func ListActiveSummariesWithAuthor(ctx context.Context, q base.DBTX, lo *LimitOffset) ([]PostWithAuthor, *apperr.AppError) {
+	if lo != nil {
+		if lo.Limit <= 0 {
+			return []PostWithAuthor{}, nil
+		}
+		offset := lo.Offset
+		if offset < 0 {
+			offset = 0
+		}
+		sql := "WITH page AS ( " +
+			"SELECT id, user_id, title, description, image, categories, slug, default_locale, translations_summary, " +
+			"deleted, deleted_at, created_at, updated_at, version " +
+			"FROM posts WHERE deleted = FALSE ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2 " +
+			") " +
+			"SELECT " + postSummarySelectColumnsAliased + ", " + joinedAuthorColumns + " " +
+			"FROM page p LEFT JOIN users u ON u.id = p.user_id " +
+			"ORDER BY p.created_at DESC, p.id DESC"
+		return queryPostsWithAuthor(ctx, q, false, sql, lo.Limit, offset)
+	}
+	sql := "SELECT " + postSummarySelectColumnsAliased + ", " + joinedAuthorColumns + " " +
+		"FROM posts p LEFT JOIN users u ON u.id = p.user_id " +
+		"WHERE p.deleted = FALSE ORDER BY p.created_at DESC, p.id DESC"
+	return queryPostsWithAuthor(ctx, q, false, sql)
+}
+
+// FindActiveWithAuthorByIDOrSlug fetches an active post and its author profile in a single SQL query.
+func FindActiveWithAuthorByIDOrSlug(ctx context.Context, q base.DBTX, raw string) (*PostWithAuthor, *apperr.AppError) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if id, err := uuid.Parse(trimmed); err == nil {
+		sql := "SELECT " + postSelectColumnsAliased + ", " + joinedAuthorColumns + " " +
+			"FROM posts p LEFT JOIN users u ON u.id = p.user_id " +
+			"WHERE p.id = $1 AND p.deleted = FALSE LIMIT 1"
+		res, scanErr := scanPostWithAuthorRow(q.QueryRow(ctx, sql, id), true, nil)
+		if scanErr == nil {
+			return res, nil
+		}
+		if !errors.Is(scanErr, pgx.ErrNoRows) {
+			return nil, apperr.Internal(scanErr.Error())
+		}
+	}
+	formattedSlug := utilrs.FormatSlugStr(trimmed)
+	var row pgx.Row
+	if formattedSlug == trimmed {
+		sql := "SELECT " + postSelectColumnsAliased + ", " + joinedAuthorColumns + " " +
+			"FROM posts p LEFT JOIN users u ON u.id = p.user_id " +
+			"WHERE p.slug = $1 AND p.deleted = FALSE LIMIT 1"
+		row = q.QueryRow(ctx, sql, trimmed)
+	} else {
+		sql := "SELECT " + postSelectColumnsAliased + ", " + joinedAuthorColumns + " " +
+			"FROM posts p LEFT JOIN users u ON u.id = p.user_id " +
+			"WHERE p.deleted = FALSE AND p.slug IN ($1, $2) LIMIT 1"
+		row = q.QueryRow(ctx, sql, trimmed, formattedSlug)
+	}
+	res, err := scanPostWithAuthorRow(row, true, nil)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	return res, nil
+}
+
+// ListRecentActiveWithAuthor fetches up to limit full active posts with their authors in 1 batch query
+// for non-blocking startup cache warm-up.
+func ListRecentActiveWithAuthor(ctx context.Context, q base.DBTX, limit int64) ([]PostWithAuthor, *apperr.AppError) {
+	if limit <= 0 {
+		return []PostWithAuthor{}, nil
+	}
+	sql := "SELECT " + postSelectColumnsAliased + ", " + joinedAuthorColumns + " " +
+		"FROM posts p LEFT JOIN users u ON u.id = p.user_id " +
+		"WHERE p.deleted = FALSE ORDER BY p.created_at DESC, p.id DESC LIMIT $1"
+	return queryPostsWithAuthor(ctx, q, true, sql, limit)
 }
 
 // ListActive lists all active (non-deleted) posts sorted newest-first.

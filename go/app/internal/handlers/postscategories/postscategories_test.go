@@ -2,12 +2,16 @@ package postscategories
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,11 +19,15 @@ import (
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/config"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/db"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/comment"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/post"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/slug"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/postcache"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/utilrs"
 )
@@ -882,5 +890,249 @@ func TestBuildUniquePostSlug(t *testing.T) {
 	want4 := "post-a1b2c3d4"
 	if got4 != want4 {
 		t.Fatalf("buildUniquePostSlug empty fallback = %q, want %q", got4, want4)
+	}
+}
+
+func TestCanonicalPostsQueryKeyAndLegacyEnvelopeCompatibility(t *testing.T) {
+	pn1, ps1 := parsePaginationQuery("pageNumber=1&pageSize=6")
+	pn2, ps2 := parsePaginationQuery("pageSize=6&pageNumber=1&utm_source=fb")
+	if canonicalPostsQueryKey(pn1, ps1) != canonicalPostsQueryKey(pn2, ps2) {
+		t.Fatalf("expected identical canonical key for reordered/extra query params: %q vs %q",
+			canonicalPostsQueryKey(pn1, ps1), canonicalPostsQueryKey(pn2, ps2))
+	}
+
+	pnEmpty, psEmpty := parsePaginationQuery("pageNumber=&pageSize=6")
+	if canonicalPostsQueryKey(pnEmpty, psEmpty) == canonicalPostsQueryKey(pn1, ps1) {
+		t.Fatal("expected empty pageNumber to differ from pageNumber=1")
+	}
+
+	// Direct response JSON passes through untouched.
+	direct := []byte(`{"posts":[],"totalPosts":0,"totalPage":0,"currentPage":1}`)
+	if got, ok := decodeCachedPostsListBytes(direct); !ok || string(got) != string(direct) {
+		t.Fatalf("direct decode = (%q, %v)", string(got), ok)
+	}
+
+	// Legacy cachedPostsListPayload envelope decodes cleanly for rolling-deploy compatibility.
+	legacy := []byte(`{"paginated":true,"page":{"posts":[],"totalPosts":5,"totalPage":1,"currentPage":1}}`)
+	if got, ok := decodeCachedPostsListBytes(legacy); !ok || string(got) != `{"posts":[],"totalPosts":5,"totalPage":1,"currentPage":1}` {
+		t.Fatalf("legacy decode = (%q, %v)", string(got), ok)
+	}
+}
+
+func TestPostsListDetailWarmupSingleflightAndTargetedInvalidationLiveDB(t *testing.T) {
+	dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
+	if dbURL == "" {
+		dbURL = "postgres://cnc_blog:cnc_blog_pw@127.0.0.1:54329/cnc_blog?connect_timeout=2"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Use an isolated temporary schema so local dev tables are never touched.
+	tmpSchema := fmt.Sprintf("test_post_perf_%d", time.Now().UnixNano())
+	adminPool, err := db.CreateLazyPool(ctx, dbURL)
+	if err != nil {
+		t.Skipf("skipping live DB perf test: %v", err)
+	}
+	adminConn, err := adminPool.Acquire(ctx)
+	if err != nil {
+		adminPool.Close()
+		t.Skipf("skipping live DB perf test (DB unreachable): %v", err)
+	}
+	if _, err := adminConn.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %s", tmpSchema)); err != nil {
+		adminConn.Release()
+		adminPool.Close()
+		t.Fatalf("create schema: %v", err)
+	}
+	if _, err := adminConn.Exec(ctx, fmt.Sprintf("SET search_path TO %s", tmpSchema)); err != nil {
+		adminConn.Release()
+		adminPool.Close()
+		t.Fatalf("set search_path: %v", err)
+	}
+	if err := db.EnsureSchema(ctx, adminConn); err != nil {
+		adminConn.Release()
+		adminPool.Close()
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+	adminConn.Release()
+
+	t.Cleanup(func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanCancel()
+		_, _ = adminPool.Exec(cleanCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", tmpSchema))
+		adminPool.Close()
+	})
+
+	sep := "?"
+	if strings.Contains(dbURL, "?") {
+		sep = "&"
+	}
+	scopedURL := dbURL + sep + "search_path=" + tmpSchema
+	pool, err := db.CreateLazyPool(ctx, scopedURL)
+	if err != nil {
+		t.Fatalf("scoped pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	// Seed 1 author, 12 posts with multilingual HTML content, and 2 comments on post 1.
+	authorID := base.GenerateUUID()
+	avatar := "https://s3.codeandcafe.com/cnc-blog/blog/images/author.png"
+	u := user.UserDoc{
+		ID:             authorID,
+		Username:       "perfauthor",
+		Email:          "perfauthor@example.com",
+		FullName:       "Perf Author",
+		AvatarImageURL: &avatar,
+		CreatedAt:      time.Now().UTC(),
+		UpdatedAt:      time.Now().UTC(),
+	}
+	if appErr := u.Insert(ctx, pool); appErr != nil {
+		t.Fatalf("insert user: %v", appErr)
+	}
+
+	var firstSlug string
+	var firstID uuid.UUID
+	bigBody := "<p>" + strings.Repeat("Go PostgreSQL Valkey cache performance body text. ", 200) + "</p>"
+	baseTS := time.Now().UTC().Add(-2 * time.Hour)
+	for i := 0; i < 12; i++ {
+		pid := base.GenerateUUID()
+		pslug := fmt.Sprintf("perf-post-%02d", i)
+		ts := baseTS.Add(time.Duration(i) * time.Minute)
+		p := post.PostDoc{
+			ID:            pid,
+			UserID:        &authorID,
+			Title:         fmt.Sprintf("Perf Post %02d", i),
+			Content:       bigBody,
+			Description:   fmt.Sprintf("Summary %02d", i),
+			Image:         "https://s3.codeandcafe.com/cnc-blog/blog/images/cover.png",
+			Categories:    []string{"Go", "Perf"},
+			Slug:          pslug,
+			DefaultLocale: "vi",
+			Translations: post.PostTranslations{
+				"vi": {Title: fmt.Sprintf("Perf Post %02d", i), Description: fmt.Sprintf("Summary %02d", i), Content: bigBody},
+				"en": {Title: fmt.Sprintf("Perf Post EN %02d", i), Description: fmt.Sprintf("Summary EN %02d", i), Content: bigBody},
+			},
+			CreatedAt: ts,
+			UpdatedAt: ts,
+		}
+		if appErr := p.Insert(ctx, pool); appErr != nil {
+			t.Fatalf("insert post %d: %v", i, appErr)
+		}
+		if i == 11 {
+			firstSlug = pslug
+			firstID = pid
+		}
+	}
+
+	cmt := comment.CommentDoc{
+		ID:                 base.GenerateUUID(),
+		PostID:             firstID,
+		PostSlug:           firstSlug,
+		UserID:             authorID,
+		AuthorUsername:     u.Username,
+		AuthorFullName:     u.FullName,
+		AuthorAvatarURL:    avatar,
+		Content:            "First seeded comment",
+		MentionedUsernames: []string{},
+		LikeUserIDs:        []uuid.UUID{authorID},
+		CreatedAt:          time.Now().UTC(),
+		UpdatedAt:          time.Now().UTC(),
+	}
+	if appErr := cmt.Insert(ctx, pool); appErr != nil {
+		t.Fatalf("insert comment: %v", appErr)
+	}
+
+	st := newTestState("live-perf-secret")
+	st.DB = pool
+	st.Realtime = realtime.NewRealtimeHub()
+	st.PostCache = postcache.New()
+
+	mux := http.NewServeMux()
+	RegisterRoutes(mux, st)
+	app := middleware.NewExpressApp(middleware.CompressionMiddleware(middleware.WrapServeMux(mux)), "http://localhost:3000")
+
+	// 1. Cold concurrent singleflight GET /api/posts/:slug returns valid authorProfile, ETag, and compresses.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/api/posts/"+firstSlug, nil)
+			rec := httptest.NewRecorder()
+			app.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"username":"perfauthor"`) || !strings.Contains(rec.Body.String(), `"isOwner":false`) {
+				t.Errorf("concurrent detail = %d len=%d", rec.Code, rec.Body.Len())
+			}
+		}()
+	}
+	wg.Wait()
+
+	// 2. Detail lookup by UUID hits the dual-key L1 cache populated by the slug request.
+	if _, ok := st.PostCache.GetDetail(firstID.String()); !ok {
+		t.Fatalf("expected detail cached under UUID %s after slug fetch", firstID)
+	}
+
+	// 3. Authenticated viewer gets isOwner=true, canEdit=true, private no-store without poisoning anonymous L1 cache.
+	tok, _ := middleware.SignJWT(middleware.JwtUser{Username: u.Username, Email: u.Email, ID: authorID}, st.Config.AccessTokenSecret)
+	authReq := httptest.NewRequest(http.MethodGet, "/api/posts/"+firstSlug, nil)
+	authReq.Header.Set("Authorization", "Bearer "+tok)
+	authRec := httptest.NewRecorder()
+	app.ServeHTTP(authRec, authReq)
+	if authRec.Code != http.StatusOK ||
+		!strings.Contains(authRec.Body.String(), `"isOwner":true,"canEdit":true`) ||
+		authRec.Header().Get("Cache-Control") != apperr.CacheControlPrivateNoStore {
+		t.Fatalf("authed detail = %d cc=%q", authRec.Code, authRec.Header().Get("Cache-Control"))
+	}
+
+	// Anonymous follow-up still sees isOwner=false and supports 304 Not Modified via cached ETag.
+	anonReq := httptest.NewRequest(http.MethodGet, "/api/posts/"+firstSlug, nil)
+	anonRec := httptest.NewRecorder()
+	app.ServeHTTP(anonRec, anonReq)
+	if anonRec.Code != http.StatusOK || !strings.Contains(anonRec.Body.String(), `"isOwner":false,"canEdit":false`) {
+		t.Fatalf("anon detail after auth = %d", anonRec.Code)
+	}
+	etag := anonRec.Header().Get("ETag")
+	condReq := httptest.NewRequest(http.MethodGet, "/api/posts/"+firstSlug, nil)
+	condReq.Header.Set("If-None-Match", etag)
+	condRec := httptest.NewRecorder()
+	app.ServeHTTP(condRec, condReq)
+	if condRec.Code != http.StatusNotModified || condRec.Body.Len() != 0 {
+		t.Fatalf("expected 304 on cached ETag, got %d len=%d", condRec.Code, condRec.Body.Len())
+	}
+
+	// 4. Startup WarmRecentPostsCache warms page 1/2 lists, all 12 post details, and comments in one batch.
+	st.PostCache.InvalidateAll()
+	warmed := WarmRecentPostsCache(ctx, st, 30, true)
+	if warmed != 12 {
+		t.Fatalf("WarmRecentPostsCache warmed=%d, want 12", warmed)
+	}
+	if _, ok := st.PostCache.GetList(canonicalPostsQueryKey(jsQueryParam{kind: jsQuerySingle, value: "1"}, jsQueryParam{kind: jsQuerySingle, value: "6"})); !ok {
+		t.Fatal("expected page 1 (size 6) warmed in L1")
+	}
+	if _, ok := st.PostCache.GetDetail("perf-post-00"); !ok {
+		t.Fatal("expected oldest post perf-post-00 warmed in L1")
+	}
+	if _, ok := st.PostCache.GetComments(firstSlug); !ok {
+		t.Fatal("expected comments for firstSlug warmed in L1")
+	}
+
+	// 5. Creating a new post invalidates lists ONLY while keeping existing post details warm!
+	createBody := `{"title":"Brand New Post","description":"Desc","content":"<p>Body</p>","image":"https://s3.codeandcafe.com/cnc-blog/blog/images/new.png","categories":["Go"]}`
+	createReq := httptest.NewRequest(http.MethodPost, "/api/posts", strings.NewReader(createBody))
+	createReq.Header.Set("Content-Type", "application/json")
+	createReq.Header.Set("Authorization", "Bearer "+tok)
+	createRec := httptest.NewRecorder()
+	app.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/posts = %d %s", createRec.Code, createRec.Body.String())
+	}
+	if _, ok := st.PostCache.GetDetail("perf-post-00"); !ok {
+		t.Fatal("creating a new post must NOT evict unrelated cached post detail perf-post-00")
+	}
+
+	// 6. Single-query comment lookup returns exact post + comments in 1 query.
+	lookup, appErr := comment.FindPostAndListActiveByIDOrSlug(ctx, pool, firstSlug)
+	if appErr != nil || lookup == nil || lookup.PostID != firstID || len(lookup.Comments) != 1 || lookup.Comments[0].Content != "First seeded comment" {
+		t.Fatalf("FindPostAndListActiveByIDOrSlug = (%+v, %v)", lookup, appErr)
 	}
 }

@@ -16,6 +16,8 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/cv"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/post"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/postcache"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 )
@@ -261,7 +263,22 @@ func upsertMyCV(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 		}
 		if syncProfile {
 			redisclient.Delete(ctx, st.Redis, redisclient.KeyUserProfile(u.ID))
-			redisclient.BumpVersion(ctx, st.Redis, redisclient.KeyPostsVersion)
+			if newListVer, ok := redisclient.BumpVersionReturn(ctx, st.Redis, redisclient.KeyPostsVersion); ok {
+				st.PostCache.SetListVersion(newListVer)
+			}
+			if newDetailVer, ok := redisclient.BumpVersionReturn(ctx, st.Redis, redisclient.KeyPostDetailVersion); ok {
+				st.PostCache.SetDetailVersion(newDetailVer)
+			}
+			if newCommentsVer, ok := redisclient.BumpVersionReturn(ctx, st.Redis, redisclient.KeyCommentsVersion); ok {
+				st.PostCache.SetCommentsVersion(newCommentsVer)
+			}
+		}
+	}
+	if syncProfile {
+		st.PostCache.InvalidateAll()
+		if st.Realtime != nil {
+			st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopePostsAll})
+			st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCommentsAll})
 		}
 	}
 

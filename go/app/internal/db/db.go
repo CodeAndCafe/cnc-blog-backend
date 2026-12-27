@@ -150,6 +150,53 @@ CREATE TABLE IF NOT EXISTS posts (
 
 ALTER TABLE posts ADD COLUMN IF NOT EXISTS default_locale TEXT NOT NULL DEFAULT 'vi';
 ALTER TABLE posts ADD COLUMN IF NOT EXISTS translations JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS translations_summary JSONB;
+
+CREATE OR REPLACE FUNCTION cnc_extract_post_translations_summary(raw_translations JSONB)
+RETURNS JSONB
+LANGUAGE sql
+IMMUTABLE
+AS $$
+    SELECT COALESCE(
+        jsonb_object_agg(
+            kv.k,
+            jsonb_build_object(
+                'title', COALESCE(kv.v->>'title', ''),
+                'description', COALESCE(kv.v->>'description', '')
+            )
+        ),
+        '{}'::jsonb
+    )
+    FROM jsonb_each(
+        CASE WHEN jsonb_typeof(raw_translations) = 'object' THEN raw_translations ELSE '{}'::jsonb END
+    ) AS kv(k, v)
+    WHERE jsonb_typeof(kv.v) = 'object'
+      AND btrim(COALESCE(kv.v->>'title', '')) <> ''
+      AND btrim(COALESCE(kv.v->>'content', '')) <> '';
+$$;
+
+CREATE OR REPLACE FUNCTION cnc_sync_post_translations_summary()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    NEW.translations_summary := cnc_extract_post_translations_summary(NEW.translations);
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_posts_translations_summary ON posts;
+CREATE TRIGGER trg_posts_translations_summary
+    BEFORE INSERT OR UPDATE OF translations ON posts
+    FOR EACH ROW
+    EXECUTE FUNCTION cnc_sync_post_translations_summary();
+
+UPDATE posts
+SET translations_summary = cnc_extract_post_translations_summary(translations)
+WHERE translations_summary IS NULL;
+
+ALTER TABLE posts ALTER COLUMN translations_summary SET DEFAULT '{}'::jsonb;
+ALTER TABLE posts ALTER COLUMN translations_summary SET NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_posts_active_created ON posts (created_at DESC, id DESC) WHERE deleted = FALSE;
 DO $$
@@ -192,6 +239,7 @@ BEGIN
     END IF;
 END $$;
 CREATE INDEX IF NOT EXISTS idx_posts_user_id_active ON posts (user_id, created_at DESC, id DESC) WHERE deleted = FALSE;
+CREATE INDEX IF NOT EXISTS idx_posts_categories_gin ON posts USING GIN (categories) WHERE deleted = FALSE;
 
 CREATE TABLE IF NOT EXISTS blogs (
     id UUID PRIMARY KEY DEFAULT cnc_uuidv7(),
@@ -276,6 +324,7 @@ CREATE TABLE IF NOT EXISTS comments (
 
 CREATE INDEX IF NOT EXISTS idx_comments_post_id_active ON comments (post_id, created_at ASC, id ASC) WHERE deleted = FALSE;
 CREATE INDEX IF NOT EXISTS idx_comments_parent_id_active ON comments (parent_id, created_at ASC, id ASC) WHERE deleted = FALSE;
+CREATE INDEX IF NOT EXISTS idx_comments_user_id ON comments (user_id);
 
 CREATE TABLE IF NOT EXISTS notifications (
     id UUID PRIMARY KEY DEFAULT cnc_uuidv7(),
