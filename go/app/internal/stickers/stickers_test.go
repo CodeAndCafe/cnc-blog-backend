@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func TestCatalogContainsAllThreePacksAndCanonicalURLs(t *testing.T) {
+func TestCatalogContainsAllFivePacksAndCanonicalURLs(t *testing.T) {
 	base := ResolveStickerBaseURL("")
 	if base != DefaultStickerBaseURL {
 		t.Fatalf("got %q, want %q", base, DefaultStickerBaseURL)
@@ -21,8 +21,8 @@ func TestCatalogContainsAllThreePacksAndCanonicalURLs(t *testing.T) {
 	}
 
 	catalog := BuildStickerCatalogResponse(base)
-	if len(catalog.Packs) != 3 {
-		t.Fatalf("len(packs) = %d, want 3", len(catalog.Packs))
+	if len(catalog.Packs) != 5 {
+		t.Fatalf("len(packs) = %d, want 5", len(catalog.Packs))
 	}
 
 	expected := []struct {
@@ -52,8 +52,25 @@ func TestCatalogContainsAllThreePacksAndCanonicalURLs(t *testing.T) {
 				"love", "zoomies", "ok_boss",
 			},
 		},
+		{
+			"fat_tiger", "Hổ Béo Meme", "smug",
+			[]string{
+				"hi", "smug", "haha", "love", "shock", "cry", "angry", "ok",
+				"eat", "sleep", "coffee", "work", "rich", "broke", "side_eye", "thumbs_up_cry",
+				"shy", "sorry", "flex", "lazy", "party", "thinking", "run", "chef_kiss",
+			},
+		},
+		{
+			"fat_dragon", "Rồng Béo Meme", "fire",
+			[]string{
+				"hi", "fire", "haha", "love", "shock", "cry", "angry", "ok",
+				"eat", "sleep", "tea", "work", "smug", "side_eye", "beg", "dead",
+				"dance", "shy", "rich", "broke", "clap", "thinking", "bonk", "heart_eyes",
+			},
+		},
 	}
 
+	totalStickers := 0
 	for i, exp := range expected {
 		pack := catalog.Packs[i]
 		if pack.ID != exp.id || pack.Name != exp.name {
@@ -66,6 +83,7 @@ func TestCatalogContainsAllThreePacksAndCanonicalURLs(t *testing.T) {
 		if len(pack.Stickers) != len(exp.ids) {
 			t.Fatalf("pack %s len = %d, want %d", exp.id, len(pack.Stickers), len(exp.ids))
 		}
+		totalStickers += len(pack.Stickers)
 		for j, expID := range exp.ids {
 			s := pack.Stickers[j]
 			if s.ID != expID || s.PackID != exp.id {
@@ -81,13 +99,16 @@ func TestCatalogContainsAllThreePacksAndCanonicalURLs(t *testing.T) {
 			if s.Label.VI == "" || s.Label.EN == "" || s.Label.JA == "" {
 				t.Fatalf("empty label on %s/%s", exp.id, expID)
 			}
-			if strings.ContainsAny(s.Label.VI, "—–") {
-				t.Fatalf("Vietnamese label contains em/en dash: %s", s.Label.VI)
+			if strings.ContainsAny(s.Label.VI, "\u2014\u2013") || strings.ContainsAny(s.Label.EN, "\u2014\u2013") || strings.ContainsAny(s.Label.JA, "\u2014\u2013") {
+				t.Fatalf("label contains em/en dash on %s/%s: %+v", exp.id, expID, s.Label)
 			}
 			if len(s.Keywords) == 0 {
 				t.Fatalf("empty keywords on %s/%s", exp.id, expID)
 			}
 		}
+	}
+	if totalStickers != 92 {
+		t.Fatalf("totalStickers = %d, want 92", totalStickers)
 	}
 
 	raw, err := json.Marshal(catalog)
@@ -102,6 +123,14 @@ func TestCatalogContainsAllThreePacksAndCanonicalURLs(t *testing.T) {
 	p0 := packs[0].(map[string]any)
 	if p0["iconUrl"] != "https://s3.codeandcafe.com/cnc-blog/stickers/capybara/hi.webp" {
 		t.Fatalf("unexpected iconUrl: %v", p0["iconUrl"])
+	}
+	p3 := packs[3].(map[string]any)
+	if p3["id"] != "fat_tiger" || p3["name"] != "Hổ Béo Meme" || p3["iconUrl"] != "https://s3.codeandcafe.com/cnc-blog/stickers/fat_tiger/smug.webp" {
+		t.Fatalf("unexpected fat_tiger pack json: %+v", p3)
+	}
+	p4 := packs[4].(map[string]any)
+	if p4["id"] != "fat_dragon" || p4["name"] != "Rồng Béo Meme" || p4["iconUrl"] != "https://s3.codeandcafe.com/cnc-blog/stickers/fat_dragon/fire.webp" {
+		t.Fatalf("unexpected fat_dragon pack json: %+v", p4)
 	}
 }
 
@@ -118,7 +147,19 @@ func TestFindAndHydrateSticker(t *testing.T) {
 	if _, ok := FindSticker("husky", "derp"); !ok {
 		t.Fatal("expected husky/derp")
 	}
-	for _, bad := range [][2]string{{"capybara", "unknown"}, {"other", "hi"}, {"CAPYBARA", "hi"}, {"capybara", "HI"}} {
+	if _, ok := FindSticker("fat_tiger", "smug"); !ok {
+		t.Fatal("expected fat_tiger/smug")
+	}
+	if _, ok := FindSticker("fat_tiger", "chef_kiss"); !ok {
+		t.Fatal("expected fat_tiger/chef_kiss")
+	}
+	if _, ok := FindSticker("fat_dragon", "fire"); !ok {
+		t.Fatal("expected fat_dragon/fire")
+	}
+	if _, ok := FindSticker("fat_dragon", "heart_eyes"); !ok {
+		t.Fatal("expected fat_dragon/heart_eyes")
+	}
+	for _, bad := range [][2]string{{"capybara", "unknown"}, {"fat_tiger", "unknown"}, {"fat_dragon", "unknown"}, {"other", "hi"}, {"CAPYBARA", "hi"}, {"capybara", "HI"}} {
 		if _, ok := FindSticker(bad[0], bad[1]); ok {
 			t.Fatalf("expected reject for %v", bad)
 		}
@@ -128,6 +169,21 @@ func TestFindAndHydrateSticker(t *testing.T) {
 	hydrated := HydrateChatSticker(&p, &id, "https://s3.custom.test/bucket/")
 	if hydrated == nil || hydrated.URL != "https://s3.custom.test/bucket/stickers/capybara/chill.webp" || hydrated.Label.VI != "Thư giãn" {
 		t.Fatalf("unexpected hydrated: %+v", hydrated)
+	}
+	fp, fid := "fat_tiger", "chef_kiss"
+	hydratedTiger := HydrateChatSticker(&fp, &fid, "https://s3.custom.test/bucket/")
+	if hydratedTiger == nil || hydratedTiger.URL != "https://s3.custom.test/bucket/stickers/fat_tiger/chef_kiss.webp" || hydratedTiger.Label.VI != "Hết nước chấm" || hydratedTiger.Label.EN != "Chef's Kiss" || hydratedTiger.Label.JA != "最高！" {
+		t.Fatalf("unexpected hydrated fat_tiger: %+v", hydratedTiger)
+	}
+	dp, did := "fat_dragon", "fire"
+	hydratedDragon := HydrateChatSticker(&dp, &did, "https://s3.custom.test/bucket/")
+	if hydratedDragon == nil || hydratedDragon.URL != "https://s3.custom.test/bucket/stickers/fat_dragon/fire.webp" || hydratedDragon.Label.VI != "Khè lửa" || hydratedDragon.Label.EN != "Fire Breath" || hydratedDragon.Label.JA != "ファイア！" {
+		t.Fatalf("unexpected hydrated fat_dragon: %+v", hydratedDragon)
+	}
+	dp2, did2 := "fat_dragon", "heart_eyes"
+	hydratedDragon2 := HydrateChatSticker(&dp2, &did2, "https://s3.custom.test/bucket/")
+	if hydratedDragon2 == nil || hydratedDragon2.URL != "https://s3.custom.test/bucket/stickers/fat_dragon/heart_eyes.webp" || hydratedDragon2.Label.VI != "Mê chữ ê" || hydratedDragon2.Label.EN != "Obsessed" || hydratedDragon2.Label.JA != "メロメロ" {
+		t.Fatalf("unexpected hydrated fat_dragon heart_eyes: %+v", hydratedDragon2)
 	}
 	if HydrateChatSticker(&p, nil, DefaultStickerBaseURL) != nil {
 		t.Fatal("expected nil on missing id")

@@ -696,8 +696,8 @@ func TestGetChatStickersReturnsCatalogWithCacheControlAndBaseURLOverride(t *test
 		t.Fatalf("unmarshal: %v", err)
 	}
 	packs := payload["packs"].([]any)
-	if len(packs) != 3 {
-		t.Fatalf("got %d packs, want 3", len(packs))
+	if len(packs) != 5 {
+		t.Fatalf("got %d packs, want 5", len(packs))
 	}
 	p0 := packs[0].(map[string]any)
 	if p0["id"] != "capybara" || p0["name"] != "Capybara Chill" ||
@@ -710,6 +710,18 @@ func TestGetChatStickersReturnsCatalogWithCacheControlAndBaseURLOverride(t *test
 	}
 	if packs[2].(map[string]any)["id"] != "husky" || len(packs[2].(map[string]any)["stickers"].([]any)) != 12 {
 		t.Fatalf("unexpected husky pack")
+	}
+	p3 := packs[3].(map[string]any)
+	if p3["id"] != "fat_tiger" || p3["name"] != "Hổ Béo Meme" ||
+		p3["iconUrl"] != "https://s3.codeandcafe.com/cnc-blog/stickers/fat_tiger/smug.webp" ||
+		len(p3["stickers"].([]any)) != 24 {
+		t.Fatalf("unexpected fat_tiger pack: %+v", p3)
+	}
+	p4 := packs[4].(map[string]any)
+	if p4["id"] != "fat_dragon" || p4["name"] != "Rồng Béo Meme" ||
+		p4["iconUrl"] != "https://s3.codeandcafe.com/cnc-blog/stickers/fat_dragon/fire.webp" ||
+		len(p4["stickers"].([]any)) != 24 {
+		t.Fatalf("unexpected fat_dragon pack: %+v", p4)
 	}
 
 	appCustom, _ := buildChatTestAppWithState(t, strPtr("https://cdn.custom.test/bucket/"))
@@ -728,6 +740,14 @@ func TestGetChatStickersReturnsCatalogWithCacheControlAndBaseURLOverride(t *test
 	coffee := cp0["stickers"].([]any)[3].(map[string]any)
 	if coffee["url"] != "https://cdn.custom.test/bucket/stickers/capybara/coffee.webp" {
 		t.Fatalf("unexpected custom coffee url: %v", coffee["url"])
+	}
+	cp4 := payload2["packs"].([]any)[4].(map[string]any)
+	if cp4["iconUrl"] != "https://cdn.custom.test/bucket/stickers/fat_dragon/fire.webp" {
+		t.Fatalf("unexpected custom fat_dragon iconUrl: %v", cp4["iconUrl"])
+	}
+	fireSticker := cp4["stickers"].([]any)[1].(map[string]any)
+	if fireSticker["id"] != "fire" || fireSticker["url"] != "https://cdn.custom.test/bucket/stickers/fat_dragon/fire.webp" {
+		t.Fatalf("unexpected custom fat_dragon fire sticker: %+v", fireSticker)
 	}
 }
 
@@ -758,6 +778,9 @@ func TestSendMessageRejectsInvalidAndPartialStickersWith400AndAcceptsBothCasings
 	}
 	if spec, err := validateSendStickerRequest(strPtr("capybara"), strPtr("hi")); err != nil || spec == nil || spec.ID != "hi" {
 		t.Fatalf("valid: got (%v, %v)", spec, err)
+	}
+	if spec, err := validateSendStickerRequest(strPtr("fat_dragon"), strPtr("fire")); err != nil || spec == nil || spec.PackID != "fat_dragon" || spec.ID != "fire" {
+		t.Fatalf("valid fat_dragon: got (%v, %v)", spec, err)
 	}
 	for _, tc := range [][2]*string{
 		{strPtr("capybara"), strPtr("nonexistent")},

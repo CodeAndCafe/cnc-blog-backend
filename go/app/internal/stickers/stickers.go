@@ -1,5 +1,5 @@
 // Package stickers implements the static shared-link chat sticker catalog
-// (Capybara Chill, Cat Meme, Husky packs) and in-memory anti-spam rate limiter.
+// (Capybara Chill, Cat Meme, Husky, Fat Tiger Meme, and Fat Dragon Meme packs) and in-memory anti-spam rate limiter.
 package stickers
 
 import (
@@ -24,6 +24,14 @@ const (
 	HuskyPackID     = "husky"
 	HuskyPackName   = "Husky Ngáo"
 	HuskyPackIconID = "derp"
+
+	FatTigerPackID     = "fat_tiger"
+	FatTigerPackName   = "Hổ Béo Meme"
+	FatTigerPackIconID = "smug"
+
+	FatDragonPackID     = "fat_dragon"
+	FatDragonPackName   = "Rồng Béo Meme"
+	FatDragonPackIconID = "fire"
 
 	StickerImageWidth  uint32 = 512
 	StickerImageHeight uint32 = 512
@@ -157,6 +165,62 @@ var HuskyStickers = []StickerSpec{
 	{PackID: HuskyPackID, ID: "ok_boss", LabelVI: "Rõ thưa sếp", LabelEN: "Roger!", LabelJA: "了解！", Keywords: []string{"ok", "roger", "salute", "ro thua sep", "yes", "husky"}, Width: StickerImageWidth, Height: StickerImageHeight},
 }
 
+// FatTigerStickers holds all 24 Fat Tiger Meme stickers matching shared SeaweedFS S3 assets 1:1.
+var FatTigerStickers = []StickerSpec{
+	{PackID: FatTigerPackID, ID: "hi", LabelVI: "Xin chào", LabelEN: "Hi!", LabelJA: "やあ！", Keywords: []string{"hi", "hello", "chao", "xin chao", "wave", "ho beo", "tiger"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "smug", LabelVI: "Khinh bỉ", LabelEN: "Smug", LabelJA: "ドヤ顔", Keywords: []string{"smug", "khinh bi", "nhin deu", "meme", "ho beo", "tiger"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "haha", LabelVI: "Cười lăn", LabelEN: "LMAO", LabelJA: "爆笑", Keywords: []string{"haha", "lmao", "lol", "cuoi", "cuoi lan", "laugh", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "love", LabelVI: "Yêu quá", LabelEN: "Love", LabelJA: "大好き", Keywords: []string{"love", "heart", "yeu", "tim", "yeu qua", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "shock", LabelVI: "Hả gì cơ?!", LabelEN: "WTF?!", LabelJA: "マジか！？", Keywords: []string{"shock", "wtf", "ha", "soc", "bat ngo", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "cry", LabelVI: "Khóc thét", LabelEN: "Sobbing", LabelJA: "号泣", Keywords: []string{"cry", "sob", "huhu", "khoc", "buon", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "angry", LabelVI: "Quạu nha", LabelEN: "Furious", LabelJA: "激おこ", Keywords: []string{"angry", "mad", "quau", "gian", "doi", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "ok", LabelVI: "Ok sếp", LabelEN: "OK Boss", LabelJA: "了解！", Keywords: []string{"ok", "boss", "duoc", "chuan", "thumbs up", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "eat", LabelVI: "Ăn thôi", LabelEN: "Nom Nom", LabelJA: "もぐもぐ", Keywords: []string{"eat", "food", "nom", "an", "doi", "com", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "sleep", LabelVI: "Ngủ nướng", LabelEN: "Sleepy", LabelJA: "爆睡", Keywords: []string{"sleep", "zzz", "ngu", "buon ngu", "tired", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "coffee", LabelVI: "Cà phê gấp", LabelEN: "Need Coffee", LabelJA: "コーヒー必須", Keywords: []string{"coffee", "cafe", "ca phe", "tinh tao", "work", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "work", LabelVI: "Gõ code", LabelEN: "Grinding", LabelJA: "作業中", Keywords: []string{"work", "code", "deadline", "laptop", "lam viec", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "rich", LabelVI: "Đại gia", LabelEN: "Rich", LabelJA: "お金持ち", Keywords: []string{"rich", "money", "dai gia", "tien", "luong", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "broke", LabelVI: "Hết tiền", LabelEN: "Broke", LabelJA: "金欠", Keywords: []string{"broke", "poor", "het tien", "vi rong", "chay tui", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "side_eye", LabelVI: "Ủa sao kì", LabelEN: "Side Eye", LabelJA: "ジト目", Keywords: []string{"side eye", "sus", "ua", "ky la", "nghi ngo", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "thumbs_up_cry", LabelVI: "Ổn lắm luôn", LabelEN: "It's Fine", LabelJA: "大丈夫...", Keywords: []string{"fine", "cry", "on", "khoc", "thumbs up", "meme", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "shy", LabelVI: "Ngại ghê", LabelEN: "Shy", LabelJA: "照れる", Keywords: []string{"shy", "blush", "ngai", "xau ho", "cute", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "sorry", LabelVI: "Xin lỗi ạ", LabelEN: "So Sorry", LabelJA: "ごめんなさい", Keywords: []string{"sorry", "apologize", "xin loi", "nan ni", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "flex", LabelVI: "Quá mạnh", LabelEN: "Flex", LabelJA: "ムキムキ", Keywords: []string{"flex", "strong", "manh", "ngau", "cool", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "lazy", LabelVI: "Lười quá", LabelEN: "Too Lazy", LabelJA: "だるい", Keywords: []string{"lazy", "chill", "luoi", "nam", "met", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "party", LabelVI: "Quẩy lên", LabelEN: "Party!", LabelJA: "パーティー！", Keywords: []string{"party", "yay", "quay", "chuc mung", "celebrate", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "thinking", LabelVI: "Để tính", LabelEN: "Thinking", LabelJA: "考え中", Keywords: []string{"think", "hmm", "de tinh", "suy nghi", "wonder", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "run", LabelVI: "Chạy lẹ", LabelEN: "Run Away", LabelJA: "逃げる！", Keywords: []string{"run", "escape", "chay", "tron", "panic", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatTigerPackID, ID: "chef_kiss", LabelVI: "Hết nước chấm", LabelEN: "Chef's Kiss", LabelJA: "最高！", Keywords: []string{"chef kiss", "perfect", "tuyet voi", "dinh", "het nuoc cham", "ho beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+}
+
+// FatDragonStickers holds all 24 Fat Dragon Meme stickers matching shared SeaweedFS S3 assets 1:1.
+var FatDragonStickers = []StickerSpec{
+	{PackID: FatDragonPackID, ID: "hi", LabelVI: "Xin chào", LabelEN: "Hi!", LabelJA: "やあ！", Keywords: []string{"hi", "hello", "chao", "xin chao", "wave", "rong beo", "dragon"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "fire", LabelVI: "Khè lửa", LabelEN: "Fire Breath", LabelJA: "ファイア！", Keywords: []string{"fire", "flame", "khe lua", "chay", "nong", "rong beo", "dragon"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "haha", LabelVI: "Cười xỉu", LabelEN: "LMAO", LabelJA: "爆笑", Keywords: []string{"haha", "lmao", "lol", "cuoi", "cuoi xiu", "laugh", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "love", LabelVI: "Thả tim", LabelEN: "Love", LabelJA: "大好き", Keywords: []string{"love", "heart", "tim", "tha tim", "yeu", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "shock", LabelVI: "Sốc ngang", LabelEN: "Shocked", LabelJA: "ショック！", Keywords: []string{"shock", "wow", "soc", "ha", "bat ngo", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "cry", LabelVI: "Mếu máo", LabelEN: "Crying", LabelJA: "号泣", Keywords: []string{"cry", "sad", "huhu", "meu", "khoc", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "angry", LabelVI: "Cáu nha", LabelEN: "Angry", LabelJA: "激おこ", Keywords: []string{"angry", "mad", "cau", "gian", "quau", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "ok", LabelVI: "Chốt đơn", LabelEN: "OK!", LabelJA: "オッケー！", Keywords: []string{"ok", "good", "chot don", "duoc", "thumbs up", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "eat", LabelVI: "Măm măm", LabelEN: "Yummy", LabelJA: "もぐもぐ", Keywords: []string{"eat", "food", "mam mam", "an", "doi", "drumstick", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "sleep", LabelVI: "Khò khò", LabelEN: "Sleepy", LabelJA: "ぐっすり", Keywords: []string{"sleep", "zzz", "kho kho", "ngu", "buon ngu", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "tea", LabelVI: "Trà sữa nè", LabelEN: "Boba Time", LabelJA: "タピオカ", Keywords: []string{"tea", "boba", "tra sua", "uong", "chill", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "work", LabelVI: "Cày việc", LabelEN: "Working", LabelJA: "仕事中", Keywords: []string{"work", "code", "deadline", "cay viec", "laptop", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "smug", LabelVI: "Đắc ý", LabelEN: "Smug", LabelJA: "ドヤ顔", Keywords: []string{"smug", "dac y", "nhin deu", "meme", "cool", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "side_eye", LabelVI: "Liếc nhẹ", LabelEN: "Side Eye", LabelJA: "ジト目", Keywords: []string{"side eye", "sus", "liec", "nghi ngo", "ua", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "beg", LabelVI: "Năn nỉ đó", LabelEN: "Please", LabelJA: "お願い！", Keywords: []string{"beg", "please", "nan ni", "xin", "puppy eyes", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "dead", LabelVI: "Hết pin", LabelEN: "Drained", LabelJA: "電池切れ", Keywords: []string{"dead", "tired", "het pin", "xiu", "met", "exhausted", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "dance", LabelVI: "Lắc hông", LabelEN: "Vibing", LabelJA: "ノリノリ", Keywords: []string{"dance", "vibe", "lac hong", "quay", "vui", "music", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "shy", LabelVI: "Mắc cỡ", LabelEN: "Shy", LabelJA: "照れる", Keywords: []string{"shy", "blush", "mac co", "ngai", "cute", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "rich", LabelVI: "Lên hương", LabelEN: "Rich", LabelJA: "大富豪", Keywords: []string{"rich", "money", "gold", "len huong", "giau", "tien", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "broke", LabelVI: "Cháy túi", LabelEN: "Broke", LabelJA: "金欠", Keywords: []string{"broke", "poor", "chay tui", "het tien", "vi rong", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "clap", LabelVI: "Đỉnh nóc", LabelEN: "Bravo!", LabelJA: "拍手！", Keywords: []string{"clap", "bravo", "dinh noc", "khen", "vo tay", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "thinking", LabelVI: "Ủa khoan", LabelEN: "Hmm...", LabelJA: "うーん", Keywords: []string{"think", "hmm", "ua khoan", "suy nghi", "wonder", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "bonk", LabelVI: "Gõ đầu", LabelEN: "Bonk!", LabelJA: "ポカッ！", Keywords: []string{"bonk", "go dau", "danh", "meme", "bat", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+	{PackID: FatDragonPackID, ID: "heart_eyes", LabelVI: "Mê chữ ê", LabelEN: "Obsessed", LabelJA: "メロメロ", Keywords: []string{"heart eyes", "me", "cute", "thich", "love", "rong beo"}, Width: StickerImageWidth, Height: StickerImageHeight},
+}
+
 // StickerPacks lists all built-in sticker packs in canonical order.
 var StickerPacks = []StickerPackSpec{
 	{
@@ -176,6 +240,18 @@ var StickerPacks = []StickerPackSpec{
 		Name:          HuskyPackName,
 		IconStickerID: HuskyPackIconID,
 		Stickers:      HuskyStickers,
+	},
+	{
+		ID:            FatTigerPackID,
+		Name:          FatTigerPackName,
+		IconStickerID: FatTigerPackIconID,
+		Stickers:      FatTigerStickers,
+	},
+	{
+		ID:            FatDragonPackID,
+		Name:          FatDragonPackName,
+		IconStickerID: FatDragonPackIconID,
+		Stickers:      FatDragonStickers,
 	},
 }
 
