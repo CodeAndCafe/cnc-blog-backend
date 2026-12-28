@@ -111,7 +111,7 @@ func createOrGetDirect(w http.ResponseWriter, r *http.Request, st *state.AppStat
 		return apperr.StatusMessage(http.StatusBadRequest, "recipientUserId or recipientUsername is required")
 	}
 
-	if peer == nil {
+	if peer == nil || !peer.EmailVerified {
 		return apperr.StatusMessage(http.StatusNotFound, "Recipient user not found")
 	}
 	if peer.ID == authUser.ID {
@@ -198,7 +198,9 @@ func createGroup(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 	}
 	existingSet := make(map[uuid.UUID]struct{}, len(foundUsers))
 	for i := range foundUsers {
-		existingSet[foundUsers[i].ID] = struct{}{}
+		if foundUsers[i].EmailVerified {
+			existingSet[foundUsers[i].ID] = struct{}{}
+		}
 	}
 	validOthers := make([]uuid.UUID, 0, len(candidateOthers))
 	for _, uid := range candidateOthers {
@@ -268,7 +270,9 @@ func addGroupMembers(w http.ResponseWriter, r *http.Request, st *state.AppState)
 	}
 	validSet := make(map[uuid.UUID]struct{}, len(foundUsers))
 	for i := range foundUsers {
-		validSet[foundUsers[i].ID] = struct{}{}
+		if foundUsers[i].EmailVerified {
+			validSet[foundUsers[i].ID] = struct{}{}
+		}
 	}
 	validIDs := make([]uuid.UUID, 0, len(parsedIDs))
 	for _, uid := range parsedIDs {

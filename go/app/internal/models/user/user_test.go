@@ -2,12 +2,77 @@ package user
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/db"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
 )
+
+func openIsolatedUserSchemaPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
+	if dbURL == "" {
+		dbURL = "postgres://cnc_blog:cnc_blog_pw@127.0.0.1:54329/cnc_blog?connect_timeout=2"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	adminPool, err := db.CreateLazyPool(ctx, dbURL)
+	if err != nil {
+		t.Skipf("skipping live PostgreSQL user model test (pool config): %v", err)
+	}
+	conn, err := adminPool.Acquire(ctx)
+	if err != nil {
+		adminPool.Close()
+		t.Skipf("skipping live PostgreSQL user model test (DB unreachable): %v", err)
+	}
+
+	tmpSchema := fmt.Sprintf("test_user_model_%d", time.Now().UnixNano())
+	if _, err := conn.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %s", tmpSchema)); err != nil {
+		conn.Release()
+		adminPool.Close()
+		t.Fatalf("create temp schema: %v", err)
+	}
+	if _, err := conn.Exec(ctx, fmt.Sprintf("SET search_path TO %s", tmpSchema)); err != nil {
+		conn.Release()
+		adminPool.Close()
+		t.Fatalf("set search_path: %v", err)
+	}
+	if err := db.EnsureSchema(ctx, conn); err != nil {
+		conn.Release()
+		adminPool.Close()
+		t.Fatalf("EnsureSchema failed: %v", err)
+	}
+	conn.Release()
+
+	sep := "?"
+	if strings.Contains(dbURL, "?") {
+		sep = "&"
+	}
+	scopedPool, err := db.CreateLazyPool(ctx, dbURL+sep+"search_path="+tmpSchema)
+	if err != nil {
+		adminPool.Close()
+		t.Fatalf("scoped pool failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		scopedPool.Close()
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanCancel()
+		_, _ = adminPool.Exec(cleanCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", tmpSchema))
+		adminPool.Close()
+	})
+
+	return scopedPool
+}
 
 func TestSanitizeImageURL(t *testing.T) {
 	if got := SanitizeImageURL("https://example.com/avatar.png"); got != "https://example.com/avatar.png" {
@@ -57,5 +122,187 @@ func TestEmptySliceShortCircuits(t *testing.T) {
 	}
 	if m, appErr := ListLastSeenAtClient(ctx, pool, nil); appErr != nil || m == nil || len(m) != 0 {
 		t.Fatalf("ListLastSeenAtClient empty = (%#v, %v)", m, appErr)
+	}
+}
+
+func TestEmailVerificationLifecycleSearchDirectoryAndAntiSquatting(t *testing.T) {
+	pool := openIsolatedUserSchemaPool(t)
+	ctx := context.Background()
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	verifiedAt := now.Add(-1 * time.Hour)
+	pwHash := "$2b$10$examplehashvalue"
+	local := "local"
+
+	viewer := UserDoc{
+		ID:              base.GenerateUUID(),
+		Username:        "viewer_user",
+		Email:           "viewer@example.com",
+		Password:        &pwHash,
+		FullName:        "Viewer User",
+		AuthProvider:    &local,
+		EmailVerified:   true,
+		EmailVerifiedAt: &verifiedAt,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	if appErr := viewer.Insert(ctx, pool); appErr != nil {
+		t.Fatalf("insert viewer: %v", appErr)
+	}
+
+	verifiedPeer := UserDoc{
+		ID:              base.GenerateUUID(),
+		Username:        "verified_peer",
+		Email:           "verified@example.com",
+		Password:        &pwHash,
+		FullName:        "Verified Peer",
+		AuthProvider:    &local,
+		EmailVerified:   true,
+		EmailVerifiedAt: &verifiedAt,
+		CreatedAt:       now.Add(-48 * time.Hour),
+		UpdatedAt:       now,
+	}
+	if appErr := verifiedPeer.Insert(ctx, pool); appErr != nil {
+		t.Fatalf("insert verifiedPeer: %v", appErr)
+	}
+
+	unverifiedPeer := UserDoc{
+		ID:              base.GenerateUUID(),
+		Username:        "pending_peer",
+		Email:           "pending@example.com",
+		Password:        &pwHash,
+		FullName:        "Pending Peer",
+		AuthProvider:    &local,
+		EmailVerified:   false,
+		EmailVerifiedAt: nil,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	if appErr := unverifiedPeer.Insert(ctx, pool); appErr != nil {
+		t.Fatalf("insert unverifiedPeer: %v", appErr)
+	}
+
+	// 1. SearchDirectory excludes unverified users (both unfiltered and filtered).
+	dirAll, appErr := SearchDirectory(ctx, pool, viewer.ID, nil, 50)
+	if appErr != nil {
+		t.Fatalf("SearchDirectory all: %v", appErr)
+	}
+	if len(dirAll) != 1 || dirAll[0].ID != verifiedPeer.ID {
+		t.Fatalf("SearchDirectory all expected only verifiedPeer, got %+v", dirAll)
+	}
+	qPending := "pending"
+	dirFiltered, appErr := SearchDirectory(ctx, pool, viewer.ID, &qPending, 50)
+	if appErr != nil {
+		t.Fatalf("SearchDirectory filtered: %v", appErr)
+	}
+	if len(dirFiltered) != 0 {
+		t.Fatalf("SearchDirectory filtered expected empty for unverified user, got %+v", dirFiltered)
+	}
+
+	// 2. Password reset token cannot be consumed for an unverified user.
+	if appErr := CreatePasswordResetToken(ctx, pool, unverifiedPeer.ID, "pw_hash_unverified", now.Add(30*time.Minute)); appErr != nil {
+		t.Fatalf("CreatePasswordResetToken: %v", appErr)
+	}
+	if uid, appErr := ConsumePasswordResetToken(ctx, pool, "pw_hash_unverified", now); appErr != nil || uid != uuid.Nil {
+		t.Fatalf("expected unverified password reset token rejected, got uid=%s err=%v", uid, appErr)
+	}
+
+	// 3. Create verification token #1, then issue token #2 (invalidates #1).
+	if appErr := CreateEmailVerificationToken(ctx, pool, unverifiedPeer.ID, "tok_hash_1", now.Add(24*time.Hour)); appErr != nil {
+		t.Fatalf("CreateEmailVerificationToken #1: %v", appErr)
+	}
+	if appErr := CreateEmailVerificationToken(ctx, pool, unverifiedPeer.ID, "tok_hash_2", now.Add(24*time.Hour)); appErr != nil {
+		t.Fatalf("CreateEmailVerificationToken #2: %v", appErr)
+	}
+	if got, appErr := ConsumeEmailVerificationTokenAndActivateUser(ctx, pool, "tok_hash_1", now); appErr != nil || got != nil {
+		t.Fatalf("expected superseded token #1 rejected, got (%+v, %v)", got, appErr)
+	}
+
+	// Expired token check (now after expires_at).
+	if got, appErr := ConsumeEmailVerificationTokenAndActivateUser(ctx, pool, "tok_hash_2", now.Add(25*time.Hour)); appErr != nil || got != nil {
+		t.Fatalf("expected expired token rejected, got (%+v, %v)", got, appErr)
+	}
+
+	// Valid consumption activates user and returns updated UserDoc.
+	activateTime := now.Add(5 * time.Minute)
+	activated, appErr := ConsumeEmailVerificationTokenAndActivateUser(ctx, pool, "tok_hash_2", activateTime)
+	if appErr != nil || activated == nil {
+		t.Fatalf("expected token #2 activation success, got (%+v, %v)", activated, appErr)
+	}
+	if !activated.EmailVerified || activated.EmailVerifiedAt == nil || !activated.EmailVerifiedAt.Equal(activateTime) {
+		t.Fatalf("unexpected activated user fields: verified=%v at=%v", activated.EmailVerified, activated.EmailVerifiedAt)
+	}
+
+	// Second consumption of same token fails (single-use).
+	if again, appErr := ConsumeEmailVerificationTokenAndActivateUser(ctx, pool, "tok_hash_2", activateTime.Add(time.Second)); appErr != nil || again != nil {
+		t.Fatalf("expected second token use rejected, got (%+v, %v)", again, appErr)
+	}
+
+	// Activated user now appears in SearchDirectory.
+	dirAfter, appErr := SearchDirectory(ctx, pool, viewer.ID, &qPending, 50)
+	if appErr != nil || len(dirAfter) != 1 || dirAfter[0].ID != unverifiedPeer.ID {
+		t.Fatalf("expected activated user in SearchDirectory, got (%+v, %v)", dirAfter, appErr)
+	}
+
+	// 4. Anti-squatting cleanup deletes only expired (>24h) unverified users.
+	oldUnverified := UserDoc{
+		ID:            base.GenerateUUID(),
+		Username:      "squatter_old",
+		Email:         "squatter_old@example.com",
+		Password:      &pwHash,
+		FullName:      "Old Squatter",
+		AuthProvider:  &local,
+		EmailVerified: false,
+		CreatedAt:     now.Add(-25 * time.Hour),
+		UpdatedAt:     now.Add(-25 * time.Hour),
+	}
+	if appErr := oldUnverified.Insert(ctx, pool); appErr != nil {
+		t.Fatalf("insert oldUnverified: %v", appErr)
+	}
+	freshUnverified := UserDoc{
+		ID:            base.GenerateUUID(),
+		Username:      "squatter_fresh",
+		Email:         "squatter_fresh@example.com",
+		Password:      &pwHash,
+		FullName:      "Fresh Squatter",
+		AuthProvider:  &local,
+		EmailVerified: false,
+		CreatedAt:     now.Add(-2 * time.Hour),
+		UpdatedAt:     now.Add(-2 * time.Hour),
+	}
+	if appErr := freshUnverified.Insert(ctx, pool); appErr != nil {
+		t.Fatalf("insert freshUnverified: %v", appErr)
+	}
+
+	cutoff := now.Add(-24 * time.Hour)
+	// Verified old user must NOT be deleted.
+	if deleted, appErr := DeleteExpiredUnverifiedUserByUsernameOrEmail(ctx, pool, verifiedPeer.Username, verifiedPeer.Email, cutoff); appErr != nil || deleted != 0 {
+		t.Fatalf("verified user must not be deleted: deleted=%d err=%v", deleted, appErr)
+	}
+	// Fresh unverified user (<24h) must NOT be deleted.
+	if deleted, appErr := DeleteExpiredUnverifiedUserByUsernameOrEmail(ctx, pool, freshUnverified.Username, freshUnverified.Email, cutoff); appErr != nil || deleted != 0 {
+		t.Fatalf("fresh unverified user must not be deleted: deleted=%d err=%v", deleted, appErr)
+	}
+	// Expired unverified user (>24h) MUST be deleted (case-insensitive).
+	if deleted, appErr := DeleteExpiredUnverifiedUserByUsernameOrEmail(ctx, pool, "SQUATTER_OLD", "other@example.com", cutoff); appErr != nil || deleted != 1 {
+		t.Fatalf("expired unverified user must be deleted: deleted=%d err=%v", deleted, appErr)
+	}
+
+	// 5. UpgradeUnverifiedUserToSSO clears local password, marks email_verified=TRUE, and invalidates pending tokens.
+	if appErr := CreateEmailVerificationToken(ctx, pool, freshUnverified.ID, "sso_pending_tok", now.Add(24*time.Hour)); appErr != nil {
+		t.Fatalf("CreateEmailVerificationToken for SSO test: %v", appErr)
+	}
+	if appErr := UpgradeUnverifiedUserToSSO(ctx, pool, freshUnverified.ID, "Real SSO Owner", "rauthy", "sub-real-1"); appErr != nil {
+		t.Fatalf("UpgradeUnverifiedUserToSSO: %v", appErr)
+	}
+	upgraded, appErr := FindByID(ctx, pool, freshUnverified.ID)
+	if appErr != nil || upgraded == nil {
+		t.Fatalf("FindByID upgraded: (%+v, %v)", upgraded, appErr)
+	}
+	if !upgraded.EmailVerified || upgraded.EmailVerifiedAt == nil || !upgraded.IsSSOUser || upgraded.Password != nil {
+		t.Fatalf("upgraded SSO user must be verified with nil password: %+v", upgraded)
+	}
+	if got, appErr := ConsumeEmailVerificationTokenAndActivateUser(ctx, pool, "sso_pending_tok", now); appErr != nil || got != nil {
+		t.Fatalf("pending verification token must be invalidated after SSO upgrade: (%+v, %v)", got, appErr)
 	}
 }

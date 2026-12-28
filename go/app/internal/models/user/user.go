@@ -12,13 +12,14 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
 )
 
 const userSelectColumns = "id, username, email, password, full_name, date_of_birth, " +
-	"avatar_image_url, auth_provider, auth_provider_id, is_sso_user, last_seen_at, created_at, updated_at, version"
+	"avatar_image_url, auth_provider, auth_provider_id, is_sso_user, email_verified, email_verified_at, last_seen_at, created_at, updated_at, version"
 
 const maxImageURLChars = 2048
 
@@ -74,20 +75,22 @@ func EscapeLikePattern(raw string) string {
 
 // UserDoc is a persistent users record backed by native PostgreSQL UUID.
 type UserDoc struct {
-	ID             uuid.UUID  `json:"id"`
-	Username       string     `json:"username"`
-	Email          string     `json:"email"`
-	Password       *string    `json:"password,omitempty"`
-	FullName       string     `json:"fullName"`
-	DateOfBirth    *string    `json:"dateOfBirth,omitempty"`
-	AvatarImageURL *string    `json:"avatarImageUrl,omitempty"`
-	AuthProvider   *string    `json:"authProvider"`
-	AuthProviderID *string    `json:"authProviderId,omitempty"`
-	IsSSOUser      bool       `json:"isSSOUser"`
-	LastSeenAt     *time.Time `json:"lastSeenAt,omitempty"`
-	CreatedAt      time.Time  `json:"createdAt"`
-	UpdatedAt      time.Time  `json:"updatedAt"`
-	Version        int32      `json:"__v"`
+	ID              uuid.UUID  `json:"id"`
+	Username        string     `json:"username"`
+	Email           string     `json:"email"`
+	Password        *string    `json:"password,omitempty"`
+	FullName        string     `json:"fullName"`
+	DateOfBirth     *string    `json:"dateOfBirth,omitempty"`
+	AvatarImageURL  *string    `json:"avatarImageUrl,omitempty"`
+	AuthProvider    *string    `json:"authProvider"`
+	AuthProviderID  *string    `json:"authProviderId,omitempty"`
+	IsSSOUser       bool       `json:"isSSOUser"`
+	EmailVerified   bool       `json:"emailVerified"`
+	EmailVerifiedAt *time.Time `json:"emailVerifiedAt,omitempty"`
+	LastSeenAt      *time.Time `json:"lastSeenAt,omitempty"`
+	CreatedAt       time.Time  `json:"createdAt"`
+	UpdatedAt       time.Time  `json:"updatedAt"`
+	Version         int32      `json:"__v"`
 }
 
 func scanUserRow(row pgx.Row) (*UserDoc, error) {
@@ -103,6 +106,8 @@ func scanUserRow(row pgx.Row) (*UserDoc, error) {
 		&u.AuthProvider,
 		&u.AuthProviderID,
 		&u.IsSSOUser,
+		&u.EmailVerified,
+		&u.EmailVerifiedAt,
 		&u.LastSeenAt,
 		&u.CreatedAt,
 		&u.UpdatedAt,
@@ -113,6 +118,10 @@ func scanUserRow(row pgx.Row) (*UserDoc, error) {
 	}
 	u.CreatedAt = u.CreatedAt.UTC()
 	u.UpdatedAt = u.UpdatedAt.UTC()
+	if u.EmailVerifiedAt != nil {
+		utc := u.EmailVerifiedAt.UTC()
+		u.EmailVerifiedAt = &utc
+	}
 	if u.LastSeenAt != nil {
 		utc := u.LastSeenAt.UTC()
 		u.LastSeenAt = &utc
@@ -189,6 +198,7 @@ func SearchDirectory(ctx context.Context, q base.DBTX, excludeUserID uuid.UUID, 
 		prefixPattern := escaped + "%"
 		sql := "SELECT " + userSelectColumns + " FROM users " +
 			"WHERE id <> $1 " +
+			"AND email_verified = TRUE " +
 			`AND (username ILIKE $2 ESCAPE '\' OR full_name ILIKE $2 ESCAPE '\') ` +
 			"ORDER BY (LOWER(username) = LOWER($3)) DESC, " +
 			`(username ILIKE $4 ESCAPE '\') DESC, ` +
@@ -199,6 +209,7 @@ func SearchDirectory(ctx context.Context, q base.DBTX, excludeUserID uuid.UUID, 
 	}
 	sql := "SELECT " + userSelectColumns + " FROM users " +
 		"WHERE id <> $1 " +
+		"AND email_verified = TRUE " +
 		"ORDER BY LOWER(CASE WHEN full_name <> '' THEN full_name ELSE username END) ASC, " +
 		"username ASC " +
 		"LIMIT $2"
@@ -257,8 +268,9 @@ func (u *UserDoc) Insert(ctx context.Context, q base.DBTX) *apperr.AppError {
 		"INSERT INTO users ( "+
 			"id, username, email, password, full_name, date_of_birth, "+
 			"avatar_image_url, auth_provider, auth_provider_id, is_sso_user, "+
+			"email_verified, email_verified_at, "+
 			"created_at, updated_at, version "+
-			") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+			") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
 		u.ID,
 		u.Username,
 		u.Email,
@@ -269,11 +281,25 @@ func (u *UserDoc) Insert(ctx context.Context, q base.DBTX) *apperr.AppError {
 		u.AuthProvider,
 		u.AuthProviderID,
 		u.IsSSOUser,
+		u.EmailVerified,
+		u.EmailVerifiedAt,
 		u.CreatedAt,
 		u.UpdatedAt,
 		u.Version,
 	)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return apperr.StatusMessage(409, "Email is already registered!")
+		}
+		return apperr.Internal(err.Error())
+	}
+	return nil
+}
+
+// DeleteUnverifiedByID deletes an unverified user record (used for fail-closed rollback on email delivery failure).
+func DeleteUnverifiedByID(ctx context.Context, q base.DBTX, id uuid.UUID) *apperr.AppError {
+	if _, err := q.Exec(ctx, "DELETE FROM users WHERE id = $1 AND email_verified = FALSE", id); err != nil {
 		return apperr.Internal(err.Error())
 	}
 	return nil
@@ -302,6 +328,44 @@ func UpdateSSOLogin(ctx context.Context, q base.DBTX, id uuid.UUID, fullName str
 		)
 	}
 	if err != nil {
+		return apperr.Internal(err.Error())
+	}
+	return nil
+}
+
+// UpgradeUnverifiedUserToSSO links an unverified local account to a verified SSO identity,
+// clearing any unverified local password and invalidating pending verification/reset tokens
+// to prevent pre-account-takeover attacks.
+func UpgradeUnverifiedUserToSSO(ctx context.Context, db TxDB, id uuid.UUID, fullName, provider, providerID string) *apperr.AppError {
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return apperr.Internal(err.Error())
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	now := time.Now().UTC()
+	if _, err := tx.Exec(
+		ctx,
+		"UPDATE users SET full_name = $1, auth_provider = $2, auth_provider_id = $3, is_sso_user = TRUE, password = NULL, email_verified = TRUE, email_verified_at = COALESCE(email_verified_at, $4), updated_at = $4, version = version + 1 WHERE id = $5",
+		fullName, provider, providerID, now, id,
+	); err != nil {
+		return apperr.Internal(err.Error())
+	}
+	if _, err := tx.Exec(
+		ctx,
+		"UPDATE email_verification_tokens SET used_at = $1 WHERE user_id = $2 AND used_at IS NULL",
+		now, id,
+	); err != nil {
+		return apperr.Internal(err.Error())
+	}
+	if _, err := tx.Exec(
+		ctx,
+		"UPDATE password_reset_tokens SET used_at = $1 WHERE user_id = $2 AND used_at IS NULL",
+		now, id,
+	); err != nil {
+		return apperr.Internal(err.Error())
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return apperr.Internal(err.Error())
 	}
 	return nil

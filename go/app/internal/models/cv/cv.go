@@ -41,9 +41,13 @@ const (
 var ReservedUsernames = []string{
 	"login",
 	"create-account",
+	"verify-email",
+	"activate",
 	"forgot-password",
+	"reset-password",
 	"about",
 	"app",
+	"admin",
 	"new-post",
 	"edit-post",
 	"posts",
@@ -1237,6 +1241,7 @@ func ListPublishedCVIndex(ctx context.Context, q base.DBTX) ([]PublicCVIndexEntr
 			"FROM users u "+
 			"LEFT JOIN cvs c ON c.user_id = u.id "+
 			"WHERE BTRIM(u.username) <> '' "+
+			"AND u.email_verified = TRUE "+
 			"AND COALESCE(c.is_published, TRUE) = TRUE "+
 			"AND LOWER(BTRIM(u.username)) <> ALL($1) "+
 			"ORDER BY COALESCE(c.updated_at, u.updated_at, u.created_at) DESC, "+

@@ -107,8 +107,12 @@ func listMessages(w http.ResponseWriter, r *http.Request, st *state.AppState) *a
 		return appErr
 	}
 	messageIDs := make([]uuid.UUID, len(messageDocs))
+	replyIDs := make([]uuid.UUID, 0)
 	for i := range messageDocs {
 		messageIDs[i] = messageDocs[i].ID
+		if messageDocs[i].ReplyToMessageID != nil {
+			replyIDs = append(replyIDs, *messageDocs[i].ReplyToMessageID)
+		}
 	}
 	attachmentsMap, appErr := chat.ListAttachmentsForMessagesClient(ctx, conn, messageIDs)
 	if appErr != nil {
@@ -125,6 +129,12 @@ func listMessages(w http.ResponseWriter, r *http.Request, st *state.AppState) *a
 		}
 	}
 	stickerBaseURL := st.Config.StickerBaseURL()
+	replyPreviewsMap, appErr := chat.ListReplyPreviewsForMessagesClient(
+		ctx, conn, convID, replyIDs, nicknameByUser, stickerBaseURL,
+	)
+	if appErr != nil {
+		return appErr
+	}
 	messages := make([]chat.ChatMessageViewJSON, 0, len(messageDocs))
 	for i := range messageDocs {
 		doc := &messageDocs[i]
@@ -133,10 +143,18 @@ func listMessages(w http.ResponseWriter, r *http.Request, st *state.AppState) *a
 			n := nick
 			senderNickname = &n
 		}
-		messages = append(messages, doc.ToViewJSONFull(
+		var replyPreview *chat.ChatReplyPreviewJSON
+		if doc.ReplyToMessageID != nil {
+			if preview, ok := replyPreviewsMap[*doc.ReplyToMessageID]; ok {
+				cp := preview
+				replyPreview = &cp
+			}
+		}
+		messages = append(messages, doc.ToViewJSONWithReply(
 			senderNickname,
 			attachmentsMap[doc.ID],
 			reactionsMap[doc.ID],
+			replyPreview,
 			stickerBaseURL,
 		))
 	}
@@ -175,6 +193,15 @@ func sendMessage(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 	}
 	sharedPostRef := trimmedNonEmptyPtr(body.SharedPostRef)
 
+	var replyToMessageID *uuid.UUID
+	if rawReplyID := trimmedNonEmptyPtr(body.ReplyToMessageID); rawReplyID != nil {
+		parsedReplyID, parseErr := base.ParseUUIDID(*rawReplyID, "Message")
+		if parseErr != nil {
+			return parseErr
+		}
+		replyToMessageID = &parsedReplyID
+	}
+
 	if stickerSpec != nil && sharedPostRef != nil {
 		return apperr.StatusMessage(http.StatusBadRequest, "Cannot combine a sticker with a shared post")
 	}
@@ -198,6 +225,17 @@ func sendMessage(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 		return appErr
 	}
 	chat.HydrateParticipants(st.Presence, members)
+
+	var (
+		replyTargetDoc         *chat.ChatMessageDoc
+		replyTargetAttachments []chat.ChatAttachmentViewJSON
+	)
+	if replyToMessageID != nil {
+		replyTargetDoc, replyTargetAttachments, appErr = chat.ResolveReplyTargetClient(ctx, conn, convID, *replyToMessageID)
+		if appErr != nil {
+			return appErr
+		}
+	}
 
 	var sharedPost *chat.SharedPostInsert
 	if sharedPostRef != nil {
@@ -234,7 +272,7 @@ func sendMessage(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 	preview := chat.MakeMessagePreviewWithSticker(content, sharedTitle, stickerLabelVI)
 
 	msgDoc, updatedConv, appErr := chat.InsertMessageAndTouchConversationClient(
-		ctx, conn, convID, sender, content, sharedPost, stickerSpec, preview,
+		ctx, conn, convID, sender, content, sharedPost, stickerSpec, replyToMessageID, preview,
 	)
 	if appErr != nil {
 		return appErr
@@ -248,15 +286,30 @@ func sendMessage(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 	}
 
 	var senderNickname *string
+	var replyTargetNickname *string
 	for i := range members {
 		if members[i].ID == msgDoc.SenderID && members[i].Nickname != nil {
 			n := *members[i].Nickname
 			senderNickname = &n
-			break
+		}
+		if replyTargetDoc != nil && members[i].ID == replyTargetDoc.SenderID && members[i].Nickname != nil {
+			n := *members[i].Nickname
+			replyTargetNickname = &n
 		}
 	}
 	stickerBaseURL := st.Config.StickerBaseURL()
-	msgView := msgDoc.ToViewJSONFull(senderNickname, []chat.ChatAttachmentViewJSON{}, []chat.ChatReactionSummaryJSON{}, stickerBaseURL)
+	var replyPreview *chat.ChatReplyPreviewJSON
+	if replyTargetDoc != nil {
+		p := replyTargetDoc.ToReplyPreviewJSON(replyTargetNickname, replyTargetAttachments, stickerBaseURL)
+		replyPreview = &p
+	}
+	msgView := msgDoc.ToViewJSONWithReply(
+		senderNickname,
+		[]chat.ChatAttachmentViewJSON{},
+		[]chat.ChatReactionSummaryJSON{},
+		replyPreview,
+		stickerBaseURL,
+	)
 	conversation := updatedConv.ToViewJSON(authUser.ID, members, 0)
 
 	bgConn := conn
@@ -386,7 +439,7 @@ func forwardPost(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 	stickerBaseURL := st.Config.StickerBaseURL()
 	for _, convID := range targetConvIDs {
 		msgDoc, updatedConv, appErr := chat.InsertMessageAndTouchConversationClient(
-			ctx, conn, convID, &sender, content, &sharedPost, nil, preview,
+			ctx, conn, convID, &sender, content, &sharedPost, nil, nil, preview,
 		)
 		if appErr != nil {
 			return appErr

@@ -361,7 +361,7 @@ func getPublicCV(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 		appErr.WriteResponse(w)
 		return
 	}
-	if u == nil {
+	if u == nil || !u.EmailVerified {
 		apperr.StatusMessage(http.StatusNotFound, "User CV not found").WriteResponse(w)
 		return
 	}

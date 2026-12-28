@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
@@ -47,7 +48,7 @@ const (
 		"sender_full_name, sender_avatar_url, content, shared_post_id, shared_post_slug, " +
 		"shared_post_title, shared_post_description, shared_post_image, shared_post_categories, " +
 		"shared_post_author_username, shared_post_author_full_name, sticker_pack_id, sticker_id, " +
-		"created_at"
+		"reply_to_message_id, created_at"
 
 	messageSelectColumnsJoined = "m.id, m.conversation_id, m.sender_id, " +
 		"COALESCE(NULLIF(BTRIM(u.username), ''), m.sender_username), " +
@@ -56,7 +57,7 @@ const (
 		"m.content, m.shared_post_id, m.shared_post_slug, " +
 		"m.shared_post_title, m.shared_post_description, m.shared_post_image, m.shared_post_categories, " +
 		"m.shared_post_author_username, m.shared_post_author_full_name, m.sticker_pack_id, m.sticker_id, " +
-		"m.created_at"
+		"m.reply_to_message_id, m.created_at"
 
 	attachmentSelectColumns = "id, conversation_id, message_id, uploader_id, " +
 		"storage_backend, storage_bucket, storage_key, file_name, mime_type, size_bytes, kind, created_at"
@@ -198,17 +199,40 @@ func (r ChatReactionSummaryJSON) MarshalJSON() ([]byte, error) {
 	return apperr.MarshalJSONNoEscape(a)
 }
 
+// ChatReplyAttachmentPreviewJSON is a compact preview of the first attachment on a quoted message.
+type ChatReplyAttachmentPreviewJSON struct {
+	ID          uuid.UUID `json:"id"`
+	FileName    string    `json:"fileName"`
+	MimeType    string    `json:"mimeType"`
+	Kind        string    `json:"kind"`
+	DownloadURL string    `json:"downloadUrl"`
+}
+
+// ChatReplyPreviewJSON is a compact Teams-style snapshot of a quoted message hydrated inside ChatMessageViewJSON.
+type ChatReplyPreviewJSON struct {
+	ID              uuid.UUID                       `json:"id"`
+	Sender          ChatMessageSenderJSON           `json:"sender"`
+	Content         string                          `json:"content"`
+	CreatedAt       string                          `json:"createdAt"`
+	Sticker         *stickers.ChatStickerDTO        `json:"sticker,omitempty"`
+	SharedPostTitle *string                         `json:"sharedPostTitle,omitempty"`
+	AttachmentCount int                             `json:"attachmentCount,omitempty"`
+	FirstAttachment *ChatReplyAttachmentPreviewJSON `json:"firstAttachment,omitempty"`
+}
+
 // ChatMessageViewJSON is the JSON DTO for a single chat message returned by REST and SSE.
 type ChatMessageViewJSON struct {
-	ID             uuid.UUID                 `json:"id"`
-	ConversationID uuid.UUID                 `json:"conversationId"`
-	Sender         ChatMessageSenderJSON     `json:"sender"`
-	Content        string                    `json:"content"`
-	SharedPost     *SharedPostPreviewJSON    `json:"sharedPost,omitempty"`
-	Sticker        *stickers.ChatStickerDTO  `json:"sticker,omitempty"`
-	Attachments    []ChatAttachmentViewJSON  `json:"attachments,omitempty"`
-	Reactions      []ChatReactionSummaryJSON `json:"reactions,omitempty"`
-	CreatedAt      string                    `json:"createdAt"`
+	ID               uuid.UUID                 `json:"id"`
+	ConversationID   uuid.UUID                 `json:"conversationId"`
+	Sender           ChatMessageSenderJSON     `json:"sender"`
+	Content          string                    `json:"content"`
+	SharedPost       *SharedPostPreviewJSON    `json:"sharedPost,omitempty"`
+	Sticker          *stickers.ChatStickerDTO  `json:"sticker,omitempty"`
+	Attachments      []ChatAttachmentViewJSON  `json:"attachments,omitempty"`
+	Reactions        []ChatReactionSummaryJSON `json:"reactions,omitempty"`
+	ReplyToMessageID *uuid.UUID                `json:"replyToMessageId,omitempty"`
+	ReplyTo          *ChatReplyPreviewJSON     `json:"replyTo,omitempty"`
+	CreatedAt        string                    `json:"createdAt"`
 }
 
 // ChatConversationViewJSON is the viewer-tailored JSON DTO for a direct or group chat conversation.
@@ -280,6 +304,7 @@ type ChatMessageDoc struct {
 	SharedPostAuthorFullName *string    `json:"sharedPostAuthorFullName,omitempty"`
 	StickerPackID            *string    `json:"stickerPackId,omitempty"`
 	StickerID                *string    `json:"stickerId,omitempty"`
+	ReplyToMessageID         *uuid.UUID `json:"replyToMessageId,omitempty"`
 	CreatedAt                time.Time  `json:"createdAt"`
 }
 
@@ -363,6 +388,32 @@ func cloneUUIDPtr(p *uuid.UUID) *uuid.UUID {
 	}
 	cp := *p
 	return &cp
+}
+
+func cloneReplyPreviewPtr(p *ChatReplyPreviewJSON) *ChatReplyPreviewJSON {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.Sender.Nickname = cloneStringPtr(p.Sender.Nickname)
+	cp.SharedPostTitle = cloneStringPtr(p.SharedPostTitle)
+	if p.Sticker != nil {
+		st := *p.Sticker
+		cp.Sticker = &st
+	}
+	if p.FirstAttachment != nil {
+		fa := *p.FirstAttachment
+		cp.FirstAttachment = &fa
+	}
+	return &cp
+}
+
+func isReplyTargetFKError(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	return pgErr.Code == "23503" && strings.Contains(toASCIILower(pgErr.ConstraintName), "reply_to_message_id")
 }
 
 func cloneNonNilStrings(in []string) []string {
@@ -598,9 +649,9 @@ func SanitizeAttachmentFilename(raw string) string {
 func ClassifyAttachmentKind(mimeType string) string {
 	baseMime, _, _ := strings.Cut(mimeType, ";")
 	switch toASCIILower(strings.TrimSpace(baseMime)) {
-	case "image/jpeg", "image/png", "image/gif", "image/webp", "image/avif":
+	case "image/jpeg", "image/png", "image/gif", "image/webp", "image/avif", "image/heic", "image/heif":
 		return "image"
-	case "video/mp4", "video/webm", "video/quicktime", "video/ogg", "video/x-m4v":
+	case "video/mp4", "video/webm", "video/quicktime", "video/ogg", "video/x-m4v", "video/3gpp", "video/x-matroska":
 		return "video"
 	case "audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav", "audio/webm":
 		return "audio"
@@ -619,27 +670,30 @@ func MakeAttachmentMessagePreview(content string, attachments []ChatAttachmentIn
 	if count == 0 {
 		return ""
 	}
-	allImages := true
-	allVideos := true
+	imageCount := 0
+	videoCount := 0
 	for i := range attachments {
-		if attachments[i].Kind != "image" {
-			allImages = false
-		}
-		if attachments[i].Kind != "video" {
-			allVideos = false
+		switch attachments[i].Kind {
+		case "image":
+			imageCount++
+		case "video":
+			videoCount++
 		}
 	}
-	if allImages {
+	if imageCount == count {
 		if count == 1 {
 			return truncatePreview("Đã gửi hình ảnh: " + attachments[0].FileName)
 		}
 		return fmt.Sprintf("Đã gửi %d hình ảnh", count)
 	}
-	if allVideos {
+	if videoCount == count {
 		if count == 1 {
 			return "Đã gửi một video"
 		}
 		return fmt.Sprintf("Đã gửi %d video", count)
+	}
+	if imageCount > 0 && videoCount > 0 && imageCount+videoCount == count {
+		return fmt.Sprintf("Đã gửi %d hình ảnh và %d video", imageCount, videoCount)
 	}
 	if count == 1 {
 		return truncatePreview("Đã gửi tệp: " + attachments[0].FileName)
@@ -1839,6 +1893,7 @@ func scanMessageRow(row pgx.Row) (*ChatMessageDoc, error) {
 		&m.SharedPostAuthorFullName,
 		&m.StickerPackID,
 		&m.StickerID,
+		&m.ReplyToMessageID,
 		&m.CreatedAt,
 	)
 	if err != nil {
@@ -1869,12 +1924,71 @@ func (m *ChatMessageDoc) ToViewJSONWithExtras(
 	return m.ToViewJSONFull(nil, attachments, reactions, stickerBaseURL)
 }
 
+// ToReplyPreviewJSON builds a compact Teams-style snapshot of this message when quoted by another message.
+func (m *ChatMessageDoc) ToReplyPreviewJSON(
+	senderNickname *string,
+	attachments []ChatAttachmentViewJSON,
+	stickerBaseURL string,
+) ChatReplyPreviewJSON {
+	senderFullName := m.SenderFullName
+	if strings.TrimSpace(senderFullName) == "" {
+		senderFullName = m.SenderUsername
+	}
+	var normalizedNickname *string
+	if senderNickname != nil {
+		normalizedNickname = nonEmptyTrimmedPtr(*senderNickname)
+	}
+	var sharedPostTitle *string
+	if m.SharedPostTitle != nil {
+		sharedPostTitle = nonEmptyTrimmedPtr(*m.SharedPostTitle)
+	}
+	var firstAttachment *ChatReplyAttachmentPreviewJSON
+	if len(attachments) > 0 {
+		first := attachments[0]
+		firstAttachment = &ChatReplyAttachmentPreviewJSON{
+			ID:          first.ID,
+			FileName:    first.FileName,
+			MimeType:    first.MimeType,
+			Kind:        first.Kind,
+			DownloadURL: first.DownloadURL,
+		}
+	}
+	return ChatReplyPreviewJSON{
+		ID: m.ID,
+		Sender: ChatMessageSenderJSON{
+			ID:        m.SenderID,
+			Username:  m.SenderUsername,
+			FullName:  senderFullName,
+			AvatarURL: user.SanitizeImageURL(m.SenderAvatarURL),
+			Nickname:  normalizedNickname,
+		},
+		Content:         m.Content,
+		CreatedAt:       base.FormatJSISO(m.CreatedAt),
+		Sticker:         stickers.HydrateChatSticker(m.StickerPackID, m.StickerID, stickerBaseURL),
+		SharedPostTitle: sharedPostTitle,
+		AttachmentCount: len(attachments),
+		FirstAttachment: firstAttachment,
+	}
+}
+
 // ToViewJSONFull builds the REST/SSE JSON DTO with hydrated conversation-scoped senderNickname,
 // attached files, reaction summaries, and in-memory sticker hydration.
 func (m *ChatMessageDoc) ToViewJSONFull(
 	senderNickname *string,
 	attachments []ChatAttachmentViewJSON,
 	reactions []ChatReactionSummaryJSON,
+	stickerBaseURL string,
+) ChatMessageViewJSON {
+	return m.ToViewJSONWithReply(senderNickname, attachments, reactions, nil, stickerBaseURL)
+}
+
+// ToViewJSONWithReply builds the REST/SSE JSON DTO with hydrated conversation-scoped senderNickname,
+// attached files, reaction summaries, optional reply preview, and in-memory sticker hydration.
+func (m *ChatMessageDoc) ToViewJSONWithReply(
+	senderNickname *string,
+	attachments []ChatAttachmentViewJSON,
+	reactions []ChatReactionSummaryJSON,
+	replyTo *ChatReplyPreviewJSON,
 	stickerBaseURL string,
 ) ChatMessageViewJSON {
 	senderFullName := m.SenderFullName
@@ -1929,13 +2043,121 @@ func (m *ChatMessageDoc) ToViewJSONFull(
 			AvatarURL: user.SanitizeImageURL(m.SenderAvatarURL),
 			Nickname:  normalizedNickname,
 		},
-		Content:     m.Content,
-		SharedPost:  sharedPost,
-		Sticker:     sticker,
-		Attachments: attachments,
-		Reactions:   reactions,
-		CreatedAt:   base.FormatJSISO(m.CreatedAt),
+		Content:          m.Content,
+		SharedPost:       sharedPost,
+		Sticker:          sticker,
+		Attachments:      attachments,
+		Reactions:        reactions,
+		ReplyToMessageID: cloneUUIDPtr(m.ReplyToMessageID),
+		ReplyTo:          cloneReplyPreviewPtr(replyTo),
+		CreatedAt:        base.FormatJSISO(m.CreatedAt),
 	}
+}
+
+// ResolveReplyTargetClient validates that replyID exists strictly inside conversationID and
+// returns the target message along with its ordered attachments, or HTTP 400 when missing or
+// belonging to another conversation.
+func ResolveReplyTargetClient(
+	ctx context.Context,
+	q base.DBTX,
+	conversationID, replyID uuid.UUID,
+) (*ChatMessageDoc, []ChatAttachmentViewJSON, *apperr.AppError) {
+	if replyID == uuid.Nil {
+		return nil, nil, apperr.StatusMessage(http.StatusBadRequest, "Quoted message not found in this conversation")
+	}
+	sql := "SELECT " + messageSelectColumnsJoined + " " +
+		"FROM chat_messages m " +
+		"LEFT JOIN users u ON u.id = m.sender_id " +
+		"WHERE m.id = $1 AND m.conversation_id = $2 " +
+		"LIMIT 1"
+	doc, err := scanMessageRow(q.QueryRow(ctx, sql, replyID, conversationID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, apperr.StatusMessage(http.StatusBadRequest, "Quoted message not found in this conversation")
+	}
+	if err != nil {
+		return nil, nil, apperr.Internal(err.Error())
+	}
+	attachmentsMap, appErr := ListAttachmentsForMessagesClient(ctx, q, []uuid.UUID{doc.ID})
+	if appErr != nil {
+		return nil, nil, appErr
+	}
+	return doc, attachmentsMap[doc.ID], nil
+}
+
+// ListReplyPreviewsForMessagesClient batch-loads reply preview snapshots for replyIDs strictly
+// scoped to conversationID in O(1) queries (1 query for messages + 1 query for attachments).
+func ListReplyPreviewsForMessagesClient(
+	ctx context.Context,
+	q base.DBTX,
+	conversationID uuid.UUID,
+	replyIDs []uuid.UUID,
+	nicknameByUser map[uuid.UUID]string,
+	stickerBaseURL string,
+) (map[uuid.UUID]ChatReplyPreviewJSON, *apperr.AppError) {
+	previews := make(map[uuid.UUID]ChatReplyPreviewJSON)
+	if len(replyIDs) == 0 {
+		return previews, nil
+	}
+	seen := make(map[uuid.UUID]struct{}, len(replyIDs))
+	uniqueIDs := make([]uuid.UUID, 0, len(replyIDs))
+	for _, id := range replyIDs {
+		if id == uuid.Nil {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	if len(uniqueIDs) == 0 {
+		return previews, nil
+	}
+
+	sql := "SELECT " + messageSelectColumnsJoined + " " +
+		"FROM chat_messages m " +
+		"LEFT JOIN users u ON u.id = m.sender_id " +
+		"WHERE m.conversation_id = $1 AND m.id = ANY($2)"
+	rows, err := q.Query(ctx, sql, conversationID, uniqueIDs)
+	if err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	defer rows.Close()
+
+	docs := make([]ChatMessageDoc, 0, len(uniqueIDs))
+	foundIDs := make([]uuid.UUID, 0, len(uniqueIDs))
+	for rows.Next() {
+		doc, scanErr := scanMessageRow(rows)
+		if scanErr != nil {
+			return nil, apperr.Internal(scanErr.Error())
+		}
+		docs = append(docs, *doc)
+		foundIDs = append(foundIDs, doc.ID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	if len(docs) == 0 {
+		return previews, nil
+	}
+
+	attachmentsMap, appErr := ListAttachmentsForMessagesClient(ctx, q, foundIDs)
+	if appErr != nil {
+		return nil, appErr
+	}
+
+	for i := range docs {
+		doc := &docs[i]
+		var senderNickname *string
+		if nicknameByUser != nil {
+			if nick, ok := nicknameByUser[doc.SenderID]; ok {
+				n := nick
+				senderNickname = &n
+			}
+		}
+		previews[doc.ID] = doc.ToReplyPreviewJSON(senderNickname, attachmentsMap[doc.ID], stickerBaseURL)
+	}
+	return previews, nil
 }
 
 // FindMessageByIDClient finds a single chat message by UUID messageID using an existing client.
@@ -2010,6 +2232,7 @@ func InsertMessageAndTouchConversationClient(
 	content string,
 	sharedPost *SharedPostInsert,
 	sticker *stickers.StickerSpec,
+	replyToMessageID *uuid.UUID,
 	preview string,
 ) (*ChatMessageDoc, *ChatConversationDoc, *apperr.AppError) {
 	msgID := base.GenerateUUID()
@@ -2051,7 +2274,7 @@ func InsertMessageAndTouchConversationClient(
 		"updated_conv AS ( " +
 		"UPDATE chat_conversations c " +
 		"SET last_message_id = $1::uuid, " +
-		"last_message_preview = $18::text, " +
+		"last_message_preview = $19::text, " +
 		"last_message_sender_id = $3::uuid, " +
 		"last_message_at = GREATEST( " +
 		"statement_timestamp(), " +
@@ -2080,13 +2303,13 @@ func InsertMessageAndTouchConversationClient(
 		"id, conversation_id, sender_id, sender_username, sender_full_name, sender_avatar_url, " +
 		"content, shared_post_id, shared_post_slug, shared_post_title, shared_post_description, " +
 		"shared_post_image, shared_post_categories, shared_post_author_username, " +
-		"shared_post_author_full_name, sticker_pack_id, sticker_id, created_at " +
+		"shared_post_author_full_name, sticker_pack_id, sticker_id, reply_to_message_id, created_at " +
 		") " +
 		"SELECT " +
 		"$1::uuid, uc.conv_id, $3::uuid, $4::text, $5::text, $6::text, " +
 		"$7::text, $8::uuid, $9::text, $10::text, $11::text, " +
 		"$12::text, $13::text[], $14::text, " +
-		"$15::text, $16::text, $17::text, " +
+		"$15::text, $16::text, $17::text, $18::uuid, " +
 		"uc.conv_last_message_at " +
 		"FROM updated_conv uc " +
 		"RETURNING " + messageSelectColumns + " " +
@@ -2103,7 +2326,7 @@ func InsertMessageAndTouchConversationClient(
 		"im.shared_post_id, im.shared_post_slug, im.shared_post_title, " +
 		"im.shared_post_description, im.shared_post_image, im.shared_post_categories, " +
 		"im.shared_post_author_username, im.shared_post_author_full_name, " +
-		"im.sticker_pack_id, im.sticker_id, im.created_at, " +
+		"im.sticker_pack_id, im.sticker_id, im.reply_to_message_id, im.created_at, " +
 		"uc.conv_id, uc.conv_kind, uc.conv_title, uc.conv_avatar_url, " +
 		"uc.conv_last_message_preview, uc.conv_last_message_sender_id, " +
 		"uc.conv_last_message_at, uc.conv_created_at, uc.conv_updated_at " +
@@ -2134,6 +2357,7 @@ func InsertMessageAndTouchConversationClient(
 		sharedPostAuthorFullName,
 		stickerPackID,
 		stickerID,
+		replyToMessageID,
 		preview,
 	).Scan(
 		&doc.ID,
@@ -2153,6 +2377,7 @@ func InsertMessageAndTouchConversationClient(
 		&doc.SharedPostAuthorFullName,
 		&doc.StickerPackID,
 		&doc.StickerID,
+		&doc.ReplyToMessageID,
 		&doc.CreatedAt,
 		&updatedConv.ID,
 		&updatedConv.Kind,
@@ -2166,6 +2391,9 @@ func InsertMessageAndTouchConversationClient(
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil, apperr.StatusMessage(http.StatusNotFound, "Conversation not found")
+	}
+	if isReplyTargetFKError(err) {
+		return nil, nil, apperr.StatusMessage(http.StatusBadRequest, "Quoted message not found in this conversation")
 	}
 	if err != nil {
 		return nil, nil, apperr.Internal(err.Error())
@@ -2187,6 +2415,7 @@ func InsertMessageWithAttachmentsAndTouchConversationClient(
 	conversationID uuid.UUID,
 	sender *ChatUserDirectoryJSON,
 	content, preview string,
+	replyToMessageID *uuid.UUID,
 	attachments []ChatAttachmentInsert,
 ) (*ChatMessageDoc, *ChatConversationDoc, []ChatAttachmentDoc, *apperr.AppError) {
 	msgID := base.GenerateUUID()
@@ -2219,12 +2448,12 @@ func InsertMessageWithAttachmentsAndTouchConversationClient(
 		"id, conversation_id, sender_id, sender_username, sender_full_name, sender_avatar_url, " +
 		"content, shared_post_id, shared_post_slug, shared_post_title, shared_post_description, " +
 		"shared_post_image, shared_post_categories, shared_post_author_username, " +
-		"shared_post_author_full_name, created_at " +
+		"shared_post_author_full_name, reply_to_message_id, created_at " +
 		") VALUES ( " +
 		"$1, $2, $3, $4, $5, $6, " +
 		"$7, $8, $9, $10, $11, " +
 		"$12, $13, $14, " +
-		"$15, " +
+		"$15, $16, " +
 		"GREATEST( " +
 		"clock_timestamp(), " +
 		"COALESCE( " +
@@ -2252,7 +2481,11 @@ func InsertMessageWithAttachmentsAndTouchConversationClient(
 		emptyCategories,
 		noneStr,
 		noneStr,
+		replyToMessageID,
 	))
+	if isReplyTargetFKError(err) {
+		return nil, nil, nil, apperr.StatusMessage(http.StatusBadRequest, "Quoted message not found in this conversation")
+	}
 	if err != nil {
 		return nil, nil, nil, apperr.Internal(err.Error())
 	}
@@ -2345,6 +2578,7 @@ func InsertMessageAndTouchConversation(
 		sender,
 		content,
 		sharedPost,
+		nil,
 		nil,
 		preview,
 	)

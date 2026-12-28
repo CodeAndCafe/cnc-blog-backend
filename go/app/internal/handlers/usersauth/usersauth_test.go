@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,11 +19,14 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/config"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/db"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/mailer"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/presence"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
@@ -109,6 +114,14 @@ func TestRegisterRoutesNoPanic(t *testing.T) {
 	}{
 		{http.MethodPost, "/api/users"},
 		{http.MethodPost, "/api/users/login"},
+		{http.MethodPost, "/api/users/verify-email"},
+		{http.MethodPost, "/api/auth/verify-email"},
+		{http.MethodPost, "/api/users/resend-verification"},
+		{http.MethodPost, "/api/auth/resend-verification"},
+		{http.MethodPost, "/api/users/forgot-password"},
+		{http.MethodPost, "/api/auth/forgot-password"},
+		{http.MethodPost, "/api/users/reset-password"},
+		{http.MethodPost, "/api/auth/reset-password"},
 		{http.MethodGet, "/api/users/profile"},
 		{http.MethodGet, "/auth/rauthy"},
 		{http.MethodGet, "/auth/rauthy/callback"},
@@ -540,7 +553,7 @@ func TestProfileMatchesCases020021022(t *testing.T) {
 		if rec.Header().Get("ETag") == "" {
 			t.Error("expected ETag header")
 		}
-		want := `{"username":"testuser","email":"test@example.com","id":"019450e8-4000-71d4-a716-446655440000"}`
+		want := `{"username":"testuser","email":"test@example.com","id":"019450e8-4000-71d4-a716-446655440000","emailVerified":false}`
 		if got := rec.Body.String(); got != want {
 			t.Errorf("body: got %s, want %s", got, want)
 		}
@@ -891,5 +904,641 @@ func TestLogoutMatchesCase012CookieContractAndProductionFlag(t *testing.T) {
 		if got := rec.Header().Values("Set-Cookie"); !reflect.DeepEqual(got, wantCookies) {
 			t.Errorf("prod cookies: got %#v, want %#v", got, wantCookies)
 		}
+	}
+}
+
+type capturedEmail struct {
+	To             []string
+	Subject        string
+	HTML           string
+	Text           string
+	IdempotencyKey string
+	Category       string
+}
+
+type mockResendServer struct {
+	server  *httptest.Server
+	client  *mailer.Client
+	mu      sync.Mutex
+	sent    []capturedEmail
+	failNow atomic.Bool
+}
+
+func newMockResendServer(t *testing.T) *mockResendServer {
+	t.Helper()
+	m := &mockResendServer{}
+	m.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if m.failNow.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"statusCode":500,"message":"Resend temporary outage"}`))
+			return
+		}
+		var payload struct {
+			To      []string `json:"to"`
+			Subject string   `json:"subject"`
+			HTML    string   `json:"html"`
+			Text    string   `json:"text"`
+			Tags    []struct {
+				Name  string `json:"name"`
+				Value string `json:"value"`
+			} `json:"tags"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		cat := ""
+		for _, tag := range payload.Tags {
+			if tag.Name == "category" {
+				cat = tag.Value
+			}
+		}
+		m.mu.Lock()
+		m.sent = append(m.sent, capturedEmail{
+			To:             payload.To,
+			Subject:        payload.Subject,
+			HTML:           payload.HTML,
+			Text:           payload.Text,
+			IdempotencyKey: r.Header.Get("Idempotency-Key"),
+			Category:       cat,
+		})
+		m.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"re_test_ok"}`))
+	}))
+	t.Cleanup(m.server.Close)
+	m.client = mailer.NewClientWithHTTPClient(config.ResendConfig{
+		APIKey:  "re_test_key",
+		From:    "Code & Cafe <no-reply@codeandcafe.com>",
+		BaseURL: m.server.URL,
+	}, m.server.Client())
+	return m
+}
+
+func (m *mockResendServer) emails() []capturedEmail {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]capturedEmail, len(m.sent))
+	copy(out, m.sent)
+	return out
+}
+
+func (m *mockResendServer) waitForCount(t *testing.T, want int) []capturedEmail {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		got := m.emails()
+		if len(got) >= want {
+			return got
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	return m.emails()
+}
+
+var verifyTokenExtractRegex = regexp.MustCompile(`/verify-email\?token=([A-Za-z0-9_%-]+)`)
+
+func extractActivationTokenFromEmail(t *testing.T, em capturedEmail) string {
+	t.Helper()
+	matches := verifyTokenExtractRegex.FindStringSubmatch(em.Text)
+	if len(matches) < 2 {
+		t.Fatalf("could not extract verify-email token from email text: %q", em.Text)
+	}
+	decoded, err := url.QueryUnescape(matches[1])
+	if err != nil {
+		t.Fatalf("QueryUnescape token: %v", err)
+	}
+	return decoded
+}
+
+func openIsolatedAuthState(t *testing.T, rauthy *config.RauthyConfig, mc *mailer.Client) (*state.AppState, *pgxpool.Pool) {
+	t.Helper()
+	dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
+	if dbURL == "" {
+		dbURL = "postgres://cnc_blog:cnc_blog_pw@127.0.0.1:54329/cnc_blog?connect_timeout=2"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	adminPool, err := db.CreateLazyPool(ctx, dbURL)
+	if err != nil {
+		t.Skipf("skipping live PostgreSQL usersauth test (pool config): %v", err)
+	}
+	conn, err := adminPool.Acquire(ctx)
+	if err != nil {
+		adminPool.Close()
+		t.Skipf("skipping live PostgreSQL usersauth test (DB unreachable): %v", err)
+	}
+
+	tmpSchema := fmt.Sprintf("test_usersauth_%d", time.Now().UnixNano())
+	if _, err := conn.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %s", tmpSchema)); err != nil {
+		conn.Release()
+		adminPool.Close()
+		t.Fatalf("create temp schema: %v", err)
+	}
+	if _, err := conn.Exec(ctx, fmt.Sprintf("SET search_path TO %s", tmpSchema)); err != nil {
+		conn.Release()
+		adminPool.Close()
+		t.Fatalf("set search_path: %v", err)
+	}
+	if err := db.EnsureSchema(ctx, conn); err != nil {
+		conn.Release()
+		adminPool.Close()
+		t.Fatalf("EnsureSchema failed: %v", err)
+	}
+	conn.Release()
+
+	sep := "?"
+	if strings.Contains(dbURL, "?") {
+		sep = "&"
+	}
+	scopedPool, err := db.CreateLazyPool(ctx, dbURL+sep+"search_path="+tmpSchema)
+	if err != nil {
+		adminPool.Close()
+		t.Fatalf("scoped pool failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		scopedPool.Close()
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanCancel()
+		_, _ = adminPool.Exec(cleanCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", tmpSchema))
+		adminPool.Close()
+	})
+
+	sessionSecret := "test-session-secret"
+	cfg := &config.AppConfig{
+		Port:              3001,
+		HostName:          "127.0.0.1",
+		DatabaseURL:       dbURL + sep + "search_path=" + tmpSchema,
+		AccessTokenSecret: recordingSecret,
+		SessionSecret:     sessionSecret,
+		IsProduction:      false,
+		CorsOrigin:        "http://localhost:3000",
+		AppURL:            "https://codeandcafe.com",
+		ImagesDir:         t.TempDir(),
+		Rauthy:            rauthy,
+	}
+	st := &state.AppState{
+		Config:             cfg,
+		DB:                 scopedPool,
+		HTTPClient:         state.BuildOIDCHTTPClient(),
+		CookieSigner:       state.DeriveCookieKey(sessionSecret),
+		StartTime:          time.Now(),
+		ImagesDir:          cfg.ImagesDir,
+		Realtime:           realtime.NewRealtimeHub(),
+		Presence:           presence.NewPresenceHub(),
+		Mailer:             mc,
+		StickerRateLimiter: stickers.NewStickerRateLimiter(),
+	}
+	return st, scopedPool
+}
+
+func postJSON(app http.Handler, path string, payload map[string]any) *httptest.ResponseRecorder {
+	b, _ := json.Marshal(payload)
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(string(b)))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	return rec
+}
+
+func validRegisterPayload(username, email string) map[string]any {
+	return map[string]any{
+		"username":        username,
+		"email":           email,
+		"password":        "StrongPass123!",
+		"confirmPassword": "StrongPass123!",
+		"fullName":        "Alice Developer",
+		"dateOfBirth":     "1998-05-20",
+		"avatarImageUrl":  "https://api.dicebear.com/7.x/avataaars/svg?seed=" + username,
+		"locale":          "en",
+	}
+}
+
+func TestRegistrationValidationRules(t *testing.T) {
+	app := Routes(testState(t, nil, false))
+
+	cases := []struct {
+		name    string
+		mutate  func(p map[string]any)
+		wantMsg string
+	}{
+		{
+			name: "password mismatch",
+			mutate: func(p map[string]any) {
+				p["confirmPassword"] = "DifferentPass123!"
+			},
+			wantMsg: "Passwords do not match",
+		},
+		{
+			name: "short password",
+			mutate: func(p map[string]any) {
+				p["password"] = "12345"
+				p["confirmPassword"] = "12345"
+			},
+			wantMsg: "Password must be at least 6 characters",
+		},
+		{
+			name: "too long password",
+			mutate: func(p map[string]any) {
+				longPW := strings.Repeat("x", 129)
+				p["password"] = longPW
+				p["confirmPassword"] = longPW
+			},
+			wantMsg: "Password is too long",
+		},
+		{
+			name: "invalid email no dot",
+			mutate: func(p map[string]any) {
+				p["email"] = "alice@localhost"
+			},
+			wantMsg: "Please enter a valid email address",
+		},
+		{
+			name: "invalid email display name format",
+			mutate: func(p map[string]any) {
+				p["email"] = "Alice <alice@example.com>"
+			},
+			wantMsg: "Please enter a valid email address",
+		},
+		{
+			name: "reserved username verify-email",
+			mutate: func(p map[string]any) {
+				p["username"] = "verify-email"
+			},
+			wantMsg: "This username is reserved",
+		},
+		{
+			name: "reserved username activate",
+			mutate: func(p map[string]any) {
+				p["username"] = "ACTIVATE"
+			},
+			wantMsg: "This username is reserved",
+		},
+		{
+			name: "reserved username admin",
+			mutate: func(p map[string]any) {
+				p["username"] = "admin"
+			},
+			wantMsg: "This username is reserved",
+		},
+		{
+			name: "invalid username single char",
+			mutate: func(p map[string]any) {
+				p["username"] = "a"
+			},
+			wantMsg: "Username must be 2 to 32 characters",
+		},
+		{
+			name: "invalid username leading dot",
+			mutate: func(p map[string]any) {
+				p["username"] = ".alice"
+			},
+			wantMsg: "Username must be 2 to 32 characters",
+		},
+		{
+			name: "unsafe avatar javascript scheme",
+			mutate: func(p map[string]any) {
+				p["avatarImageUrl"] = "javascript:alert(1)"
+			},
+			wantMsg: "Invalid avatar image URL",
+		},
+		{
+			name: "unsafe avatar protocol relative",
+			mutate: func(p map[string]any) {
+				p["avatarImageUrl"] = "//evil.example/avatar.png"
+			},
+			wantMsg: "Invalid avatar image URL",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := validRegisterPayload("alice_dev", "alice@example.com")
+			tc.mutate(p)
+			rec := postJSON(app, "/api/users", p)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s: status = %d, want 400 (body=%s)", tc.name, rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), tc.wantMsg) {
+				t.Fatalf("%s: body %s missing %q", tc.name, rec.Body.String(), tc.wantMsg)
+			}
+		})
+	}
+
+	if got := maskEmail("alice.smith@example.com"); got != "al***@example.com" {
+		t.Fatalf("maskEmail = %q", got)
+	}
+	if got := maskEmail("a@example.com"); got != "a***@example.com" {
+		t.Fatalf("maskEmail single = %q", got)
+	}
+}
+
+func TestEmailVerificationEndToEndLifecycle(t *testing.T) {
+	mockResend := newMockResendServer(t)
+	st, pool := openIsolatedAuthState(t, nil, mockResend.client)
+	app := Routes(st)
+
+	// 1. Register new local user -> 201 Created, requiresVerification: true, activation email sent (no welcome email yet).
+	regPayload := validRegisterPayload("alice_dev", "Alice.Dev@Example.COM")
+	regRec := postJSON(app, "/api/users", regPayload)
+	if regRec.Code != http.StatusCreated {
+		t.Fatalf("register status = %d, want 201 (body=%s)", regRec.Code, regRec.Body.String())
+	}
+	var regResp registerResponse
+	if err := json.Unmarshal(regRec.Body.Bytes(), &regResp); err != nil {
+		t.Fatalf("decode registerResponse: %v", err)
+	}
+	if !regResp.RequiresVerification || !regResp.VerificationSent || regResp.ExpiresInHours != 24 || regResp.Email != "alice.dev@example.com" {
+		t.Fatalf("unexpected registerResponse: %+v", regResp)
+	}
+
+	emails := mockResend.emails()
+	if len(emails) != 1 || emails[0].Category != "account_activation" || !strings.HasPrefix(emails[0].IdempotencyKey, "verify-") {
+		t.Fatalf("expected 1 account_activation email on register, got %+v", emails)
+	}
+	rawToken1 := extractActivationTokenFromEmail(t, emails[0])
+
+	// Verify DB stores ONLY SHA-256 hash, never plaintext token.
+	var storedHash string
+	if err := pool.QueryRow(context.Background(), `SELECT token_hash FROM email_verification_tokens LIMIT 1`).Scan(&storedHash); err != nil {
+		t.Fatalf("query token_hash: %v", err)
+	}
+	if storedHash == rawToken1 || storedHash != hashResetToken(rawToken1) {
+		t.Fatalf("stored token hash mismatch: got=%q want=%q", storedHash, hashResetToken(rawToken1))
+	}
+
+	// 2. Duplicate registration with same unverified email (<24h) -> 409 EMAIL_NOT_VERIFIED with masked email.
+	dupUnverifiedRec := postJSON(app, "/api/users", validRegisterPayload("alice_alt", "alice.dev@example.com"))
+	if dupUnverifiedRec.Code != http.StatusConflict {
+		t.Fatalf("dup unverified email status = %d, want 409 (body=%s)", dupUnverifiedRec.Code, dupUnverifiedRec.Body.String())
+	}
+	var dupResp verificationRequiredErrorResponse
+	if err := json.Unmarshal(dupUnverifiedRec.Body.Bytes(), &dupResp); err != nil {
+		t.Fatalf("decode 409 response: %v", err)
+	}
+	if dupResp.Code != codeEmailNotVerified || !dupResp.RequiresVerification || dupResp.Email != "al***@example.com" {
+		t.Fatalf("unexpected 409 payload: %+v", dupResp)
+	}
+
+	// Duplicate username (case-insensitive) -> 400 "User already registered!"
+	dupUserRec := postJSON(app, "/api/users", validRegisterPayload("ALICE_DEV", "other.person@example.com"))
+	if dupUserRec.Code != http.StatusBadRequest {
+		t.Fatalf("dup username status = %d, want 400 (body=%s)", dupUserRec.Code, dupUserRec.Body.String())
+	}
+
+	// 3. Login with WRONG password on unverified account -> 401 (NEVER leaks EMAIL_NOT_VERIFIED).
+	wrongPWRec := postJSON(app, "/api/users/login", map[string]any{
+		"username": "alice_dev",
+		"password": "WrongPassword!",
+	})
+	if wrongPWRec.Code != http.StatusUnauthorized || strings.Contains(wrongPWRec.Body.String(), codeEmailNotVerified) {
+		t.Fatalf("wrong password login must return 401 without EMAIL_NOT_VERIFIED, got %d (%s)", wrongPWRec.Code, wrongPWRec.Body.String())
+	}
+
+	// 4. Login with CORRECT password on unverified account -> 403 EMAIL_NOT_VERIFIED with masked email and NO token.
+	unverifiedLoginRec := postJSON(app, "/api/users/login", map[string]any{
+		"username": "alice_dev",
+		"password": "StrongPass123!",
+	})
+	if unverifiedLoginRec.Code != http.StatusForbidden {
+		t.Fatalf("unverified login status = %d, want 403 (body=%s)", unverifiedLoginRec.Code, unverifiedLoginRec.Body.String())
+	}
+	var unverifiedLoginResp verificationRequiredErrorResponse
+	if err := json.Unmarshal(unverifiedLoginRec.Body.Bytes(), &unverifiedLoginResp); err != nil {
+		t.Fatalf("decode 403 response: %v", err)
+	}
+	if unverifiedLoginResp.Status != 403 || unverifiedLoginResp.Code != codeEmailNotVerified || !unverifiedLoginResp.RequiresVerification || unverifiedLoginResp.Email != "al***@example.com" {
+		t.Fatalf("unexpected 403 payload: %+v", unverifiedLoginResp)
+	}
+	if strings.Contains(unverifiedLoginRec.Body.String(), `"token"`) {
+		t.Fatalf("unverified login must never return JWT: %s", unverifiedLoginRec.Body.String())
+	}
+
+	// 5. Resend verification by identifier (username) invalidates token #1 and issues token #2.
+	resendRec := postJSON(app, "/api/auth/resend-verification", map[string]any{
+		"identifier": "alice_dev",
+		"locale":     "vi",
+	})
+	if resendRec.Code != http.StatusOK || !strings.Contains(resendRec.Body.String(), `"sent":true`) {
+		t.Fatalf("resend-verification status = %d (%s)", resendRec.Code, resendRec.Body.String())
+	}
+	emails = mockResend.emails()
+	if len(emails) != 2 || emails[1].Category != "account_activation" {
+		t.Fatalf("expected 2nd account_activation email after resend, got %d emails", len(emails))
+	}
+	rawToken2 := extractActivationTokenFromEmail(t, emails[1])
+
+	// Old token #1 must fail with 400 INVALID_OR_EXPIRED_VERIFICATION_TOKEN.
+	oldVerifyRec := postJSON(app, "/api/auth/verify-email", map[string]any{"token": rawToken1, "locale": "en"})
+	if oldVerifyRec.Code != http.StatusBadRequest || !strings.Contains(oldVerifyRec.Body.String(), codeInvalidOrExpiredVerificationToken) {
+		t.Fatalf("superseded token must fail with 400 INVALID_OR_EXPIRED_VERIFICATION_TOKEN, got %d (%s)", oldVerifyRec.Code, oldVerifyRec.Body.String())
+	}
+
+	// 6. Verify with fresh token #2 -> 200 OK, account activated, async Welcome email sent.
+	verifyRec := postJSON(app, "/api/auth/verify-email", map[string]any{"token": rawToken2, "locale": "en"})
+	if verifyRec.Code != http.StatusOK {
+		t.Fatalf("verify-email status = %d, want 200 (body=%s)", verifyRec.Code, verifyRec.Body.String())
+	}
+	var verifyResp verifyEmailResponse
+	if err := json.Unmarshal(verifyRec.Body.Bytes(), &verifyResp); err != nil {
+		t.Fatalf("decode verify response: %v", err)
+	}
+	if !verifyResp.Verified || verifyResp.Username != "alice_dev" || verifyResp.Email != "alice.dev@example.com" {
+		t.Fatalf("unexpected verifyResp: %+v", verifyResp)
+	}
+
+	// Wait for async welcome email.
+	emails = mockResend.waitForCount(t, 3)
+	if len(emails) != 3 || emails[2].Category != "welcome" {
+		t.Fatalf("expected async welcome email after activation, got %+v", emails)
+	}
+
+	// 7. Single-use token: second verify with rawToken2 returns 400 INVALID_OR_EXPIRED_VERIFICATION_TOKEN.
+	reuseRec := postJSON(app, "/api/users/verify-email", map[string]any{"token": rawToken2})
+	if reuseRec.Code != http.StatusBadRequest || !strings.Contains(reuseRec.Body.String(), codeInvalidOrExpiredVerificationToken) {
+		t.Fatalf("reused token must fail with 400 INVALID_OR_EXPIRED_VERIFICATION_TOKEN, got %d (%s)", reuseRec.Code, reuseRec.Body.String())
+	}
+
+	// 8. Resend verification anti-enumeration: verified user and non-existent user both return 200 and send ZERO emails.
+	for _, body := range []map[string]any{
+		{"email": "alice.dev@example.com"},
+		{"email": "nobody@example.com"},
+		{"username": "ghost_user"},
+	} {
+		rec := postJSON(app, "/api/users/resend-verification", body)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"sent":true`) {
+			t.Fatalf("anti-enumeration resend failed for %v: %d (%s)", body, rec.Code, rec.Body.String())
+		}
+	}
+	if len(mockResend.emails()) != 3 {
+		t.Fatalf("expected no extra emails for verified/missing users, got %d", len(mockResend.emails()))
+	}
+
+	// 9. Duplicate registration with verified email returns 409 (not EMAIL_NOT_VERIFIED).
+	dupVerifiedRec := postJSON(app, "/api/users", validRegisterPayload("alice_other", "alice.dev@example.com"))
+	if dupVerifiedRec.Code != http.StatusConflict || strings.Contains(dupVerifiedRec.Body.String(), codeEmailNotVerified) {
+		t.Fatalf("dup verified email status = %d (%s)", dupVerifiedRec.Code, dupVerifiedRec.Body.String())
+	}
+
+	// 10. Login now succeeds with 200 JWT, and GET /api/users/profile returns emailVerified: true.
+	loginRec := postJSON(app, "/api/users/login", map[string]any{
+		"username": "alice_dev",
+		"password": "StrongPass123!",
+	})
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("verified login status = %d, want 200 (body=%s)", loginRec.Code, loginRec.Body.String())
+	}
+	var loginResp loginResponse
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginResp); err != nil || loginResp.Token == "" {
+		t.Fatalf("decode loginResp: %+v err=%v", loginResp, err)
+	}
+
+	profReq := httptest.NewRequest(http.MethodGet, "/api/users/profile", nil)
+	profReq.Header.Set("Authorization", "Bearer "+loginResp.Token)
+	profRec := httptest.NewRecorder()
+	app.ServeHTTP(profRec, profReq)
+	if profRec.Code != http.StatusOK {
+		t.Fatalf("profile status = %d (%s)", profRec.Code, profRec.Body.String())
+	}
+	var profResp profileResponse
+	if err := json.Unmarshal(profRec.Body.Bytes(), &profResp); err != nil {
+		t.Fatalf("decode profile: %v", err)
+	}
+	if !profResp.EmailVerified || profResp.Username != "alice_dev" {
+		t.Fatalf("expected profile emailVerified=true, got %+v", profResp)
+	}
+}
+
+func TestRegisterRollbackOnResendFailureAndExpiredTokenAndAntiSquatting(t *testing.T) {
+	mockResend := newMockResendServer(t)
+	st, pool := openIsolatedAuthState(t, nil, mockResend.client)
+	app := Routes(st)
+	ctx := context.Background()
+
+	// 1. Fail-closed rollback: when Resend fails, POST /api/users returns 502 and deletes unverified user.
+	mockResend.failNow.Store(true)
+	failRec := postJSON(app, "/api/users", validRegisterPayload("rollback_user", "rollback@example.com"))
+	if failRec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on Resend failure, got %d (%s)", failRec.Code, failRec.Body.String())
+	}
+	if existing, err := user.FindByUsername(ctx, pool, "rollback_user"); err != nil || existing != nil {
+		t.Fatalf("unverified user must be rolled back on Resend failure, got (%+v, %v)", existing, err)
+	}
+	mockResend.failNow.Store(false)
+
+	// 2. Expired verification token rejected with 400 INVALID_OR_EXPIRED_VERIFICATION_TOKEN.
+	regRec := postJSON(app, "/api/users", validRegisterPayload("expire_user", "expire@example.com"))
+	if regRec.Code != http.StatusCreated {
+		t.Fatalf("register expire_user: %d (%s)", regRec.Code, regRec.Body.String())
+	}
+	emails := mockResend.emails()
+	expToken := extractActivationTokenFromEmail(t, emails[len(emails)-1])
+	if _, err := pool.Exec(ctx, `UPDATE email_verification_tokens SET expires_at = NOW() - INTERVAL '1 minute'`); err != nil {
+		t.Fatalf("expire token in DB: %v", err)
+	}
+	expVerifyRec := postJSON(app, "/api/auth/verify-email", map[string]any{"token": expToken})
+	if expVerifyRec.Code != http.StatusBadRequest || !strings.Contains(expVerifyRec.Body.String(), codeInvalidOrExpiredVerificationToken) {
+		t.Fatalf("expired token expected 400 INVALID_OR_EXPIRED_VERIFICATION_TOKEN, got %d (%s)", expVerifyRec.Code, expVerifyRec.Body.String())
+	}
+
+	// 3. Anti-squatting: backdate unverified user >24h -> new registration reclaims username & email cleanly.
+	if _, err := pool.Exec(ctx, `UPDATE users SET created_at = NOW() - INTERVAL '25 hours' WHERE username = 'expire_user'`); err != nil {
+		t.Fatalf("backdate expire_user: %v", err)
+	}
+	reclaimRec := postJSON(app, "/api/users", validRegisterPayload("expire_user", "expire@example.com"))
+	if reclaimRec.Code != http.StatusCreated {
+		t.Fatalf("reclaim expired unverified account expected 201, got %d (%s)", reclaimRec.Code, reclaimRec.Body.String())
+	}
+}
+
+func TestRauthySSOPreAccountTakeoverDefenseClearsUnverifiedLocalPassword(t *testing.T) {
+	mockResend := newMockResendServer(t)
+
+	// Mock OIDC IdP returning a valid ID token for victim@example.com.
+	var mockIDP *httptest.Server
+	mockIDP = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/auth/v1/oidc/token" {
+			http.NotFound(w, r)
+			return
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"iss":   mockIDP.URL + "/auth/v1",
+			"sub":   "rauthy-victim-sub-999",
+			"aud":   "cnc-blog",
+			"exp":   float64(time.Now().Add(1 * time.Hour).Unix()),
+			"iat":   float64(time.Now().Add(-1 * time.Minute).Unix()),
+			"name":  "Real Victim",
+			"email": "victim@example.com",
+		})
+		b64 := base64.RawURLEncoding.EncodeToString(payload)
+		apperr.WriteExpressJSON(w, http.StatusOK, map[string]string{
+			"access_token": "sso-at",
+			"id_token":     "eyJhbGciOiJFZERTQSJ9." + b64 + ".sig",
+		})
+	}))
+	defer mockIDP.Close()
+
+	baseURL := mockIDP.URL + "/auth/v1"
+	rauthyCfg := &config.RauthyConfig{
+		IssuerBase:       baseURL,
+		RawIssuer:        baseURL + "/",
+		AuthorizationURL: baseURL + "/oidc/authorize",
+		TokenURL:         baseURL + "/oidc/token",
+		UserinfoURL:      baseURL + "/oidc/userinfo",
+		LogoutURL:        baseURL + "/oidc/logout",
+		ClientID:         "cnc-blog",
+		ClientSecret:     "cnc-client-secret",
+		CallbackURL:      strPtr("http://localhost:3001/auth/rauthy/callback"),
+	}
+
+	st, pool := openIsolatedAuthState(t, rauthyCfg, mockResend.client)
+	app := Routes(st)
+
+	// Attacker pre-registers unverified local account with victim@example.com and attacker's password.
+	regRec := postJSON(app, "/api/users", validRegisterPayload("victim_handle", "victim@example.com"))
+	if regRec.Code != http.StatusCreated {
+		t.Fatalf("attacker pre-register: %d (%s)", regRec.Code, regRec.Body.String())
+	}
+	attackerToken := extractActivationTokenFromEmail(t, mockResend.emails()[0])
+
+	// Real victim signs in via Rauthy SSO.
+	initReq := httptest.NewRequest(http.MethodGet, "/auth/rauthy", nil)
+	initRec := httptest.NewRecorder()
+	app.ServeHTTP(initRec, initReq)
+	cookiePair, _, _ := strings.Cut(initRec.Header().Get("Set-Cookie"), ";")
+	parsedLoc, _ := url.Parse(initRec.Header().Get("Location"))
+	stateParam := parsedLoc.Query().Get("state")
+
+	cbReq := httptest.NewRequest(http.MethodGet, "/auth/rauthy/callback?code=validcode&state="+url.QueryEscape(stateParam), nil)
+	cbReq.Header.Set("Cookie", cookiePair)
+	cbRec := httptest.NewRecorder()
+	app.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusFound || !strings.Contains(cbRec.Header().Get("Location"), "/auth/sso-callback?token=") {
+		t.Fatalf("expected SSO success redirect, got %d loc=%q body=%s", cbRec.Code, cbRec.Header().Get("Location"), cbRec.Body.String())
+	}
+
+	// Verify DB row: email_verified=true, is_sso_user=true, password IS NULL.
+	upgraded, appErr := user.FindByEmailCaseInsensitive(context.Background(), pool, "victim@example.com")
+	if appErr != nil || upgraded == nil {
+		t.Fatalf("FindByEmailCaseInsensitive: (%+v, %v)", upgraded, appErr)
+	}
+	if !upgraded.EmailVerified || !upgraded.IsSSOUser || upgraded.Password != nil {
+		t.Fatalf("expected verified SSO user with nil password, got %+v", upgraded)
+	}
+
+	// Attacker attempting local password login MUST fail with 401 SSO-only message.
+	attackerLogin := postJSON(app, "/api/users/login", map[string]any{
+		"username": "victim_handle",
+		"password": "StrongPass123!",
+	})
+	if attackerLogin.Code != http.StatusUnauthorized || !strings.Contains(attackerLogin.Body.String(), "SSO login") {
+		t.Fatalf("attacker password login must be blocked after SSO upgrade, got %d (%s)", attackerLogin.Code, attackerLogin.Body.String())
+	}
+
+	// Attacker's old verification token must also be invalidated.
+	verifyOld := postJSON(app, "/api/auth/verify-email", map[string]any{"token": attackerToken})
+	if verifyOld.Code != http.StatusBadRequest {
+		t.Fatalf("old activation token must be invalidated after SSO upgrade, got %d (%s)", verifyOld.Code, verifyOld.Body.String())
 	}
 }

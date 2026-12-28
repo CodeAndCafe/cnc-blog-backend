@@ -11,6 +11,10 @@ BEGIN
     SELECT EXISTS (
         SELECT 1 FROM users WHERE substring(id::text, 15, 1) <> '7'
         UNION ALL
+        SELECT 1 FROM password_reset_tokens WHERE substring(id::text, 15, 1) <> '7'
+        UNION ALL
+        SELECT 1 FROM email_verification_tokens WHERE substring(id::text, 15, 1) <> '7'
+        UNION ALL
         SELECT 1 FROM posts WHERE substring(id::text, 15, 1) <> '7'
         UNION ALL
         SELECT 1 FROM blogs WHERE substring(id::text, 15, 1) <> '7'
@@ -46,6 +50,12 @@ BEGIN
     INSERT INTO _cnc_uuidv7_map (tbl, old_id, new_id)
     SELECT 'users', id, cnc_uuidv4_to_v7('users', id, COALESCE(created_at, NOW()))
     FROM users WHERE substring(id::text, 15, 1) <> '7'
+    UNION ALL
+    SELECT 'password_reset_tokens', id, cnc_uuidv4_to_v7('password_reset_tokens', id, COALESCE(created_at, NOW()))
+    FROM password_reset_tokens WHERE substring(id::text, 15, 1) <> '7'
+    UNION ALL
+    SELECT 'email_verification_tokens', id, cnc_uuidv4_to_v7('email_verification_tokens', id, COALESCE(created_at, NOW()))
+    FROM email_verification_tokens WHERE substring(id::text, 15, 1) <> '7'
     UNION ALL
     SELECT 'posts', id, cnc_uuidv4_to_v7('posts', id, COALESCE(created_at, NOW()))
     FROM posts WHERE substring(id::text, 15, 1) <> '7'
@@ -93,6 +103,8 @@ BEGIN
       AND con.contype = 'f'
       AND c.relname = ANY (ARRAY[
           'users',
+          'password_reset_tokens',
+          'email_verification_tokens',
           'posts',
           'blogs',
           'cvs',
@@ -118,6 +130,40 @@ BEGIN
     SET id = m.new_id
     FROM _cnc_uuidv7_map m
     WHERE m.tbl = 'users' AND m.old_id = u.id;
+
+    -- 1b. password_reset_tokens
+    UPDATE password_reset_tokens AS t
+    SET
+        id = s.new_id,
+        user_id = s.new_user_id
+    FROM (
+        SELECT
+            src.id AS orig_id,
+            COALESCE(m_self.new_id, src.id) AS new_id,
+            COALESCE(m_user.new_id, src.user_id) AS new_user_id
+        FROM password_reset_tokens src
+        LEFT JOIN _cnc_uuidv7_map m_self ON m_self.tbl = 'password_reset_tokens' AND m_self.old_id = src.id
+        LEFT JOIN _cnc_uuidv7_map m_user ON m_user.tbl = 'users' AND m_user.old_id = src.user_id
+        WHERE m_self.new_id IS NOT NULL OR m_user.new_id IS NOT NULL
+    ) AS s
+    WHERE t.id = s.orig_id;
+
+    -- 1c. email_verification_tokens
+    UPDATE email_verification_tokens AS t
+    SET
+        id = s.new_id,
+        user_id = s.new_user_id
+    FROM (
+        SELECT
+            src.id AS orig_id,
+            COALESCE(m_self.new_id, src.id) AS new_id,
+            COALESCE(m_user.new_id, src.user_id) AS new_user_id
+        FROM email_verification_tokens src
+        LEFT JOIN _cnc_uuidv7_map m_self ON m_self.tbl = 'email_verification_tokens' AND m_self.old_id = src.id
+        LEFT JOIN _cnc_uuidv7_map m_user ON m_user.tbl = 'users' AND m_user.old_id = src.user_id
+        WHERE m_self.new_id IS NOT NULL OR m_user.new_id IS NOT NULL
+    ) AS s
+    WHERE t.id = s.orig_id;
 
     -- 2. posts
     UPDATE posts AS p
@@ -354,23 +400,27 @@ BEGIN
         id = s.new_id,
         conversation_id = s.new_conv_id,
         sender_id = s.new_sender_id,
-        shared_post_id = s.new_shared_post_id
+        shared_post_id = s.new_shared_post_id,
+        reply_to_message_id = s.new_reply_to_message_id
     FROM (
         SELECT
             src.id AS orig_id,
             COALESCE(m_self.new_id, src.id) AS new_id,
             COALESCE(m_conv.new_id, src.conversation_id) AS new_conv_id,
             COALESCE(m_sender.new_id, src.sender_id) AS new_sender_id,
-            COALESCE(m_post.new_id, src.shared_post_id) AS new_shared_post_id
+            COALESCE(m_post.new_id, src.shared_post_id) AS new_shared_post_id,
+            COALESCE(m_reply.new_id, src.reply_to_message_id) AS new_reply_to_message_id
         FROM chat_messages src
         LEFT JOIN _cnc_uuidv7_map m_self ON m_self.tbl = 'chat_messages' AND m_self.old_id = src.id
         LEFT JOIN _cnc_uuidv7_map m_conv ON m_conv.tbl = 'chat_conversations' AND m_conv.old_id = src.conversation_id
         LEFT JOIN _cnc_uuidv7_map m_sender ON m_sender.tbl = 'users' AND m_sender.old_id = src.sender_id
         LEFT JOIN _cnc_uuidv7_map m_post ON m_post.tbl = 'posts' AND m_post.old_id = src.shared_post_id
+        LEFT JOIN _cnc_uuidv7_map m_reply ON m_reply.tbl = 'chat_messages' AND m_reply.old_id = src.reply_to_message_id
         WHERE m_self.new_id IS NOT NULL
            OR m_conv.new_id IS NOT NULL
            OR m_sender.new_id IS NOT NULL
            OR m_post.new_id IS NOT NULL
+           OR m_reply.new_id IS NOT NULL
     ) AS s
     WHERE m.id = s.orig_id;
 
@@ -476,6 +526,10 @@ BEGIN
     -- Post-migration check: fail transaction if any non-v7 entity ID remains
     SELECT EXISTS (
         SELECT 1 FROM users WHERE substring(id::text, 15, 1) <> '7'
+        UNION ALL
+        SELECT 1 FROM password_reset_tokens WHERE substring(id::text, 15, 1) <> '7'
+        UNION ALL
+        SELECT 1 FROM email_verification_tokens WHERE substring(id::text, 15, 1) <> '7'
         UNION ALL
         SELECT 1 FROM posts WHERE substring(id::text, 15, 1) <> '7'
         UNION ALL

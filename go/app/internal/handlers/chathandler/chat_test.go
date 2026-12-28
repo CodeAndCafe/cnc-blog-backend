@@ -8,14 +8,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/config"
@@ -377,6 +382,70 @@ func TestDetectChatAttachmentMIMEBlocksSVGAndHTMLSpoofing(t *testing.T) {
 	if svgAsVideo != "image/svg+xml" || chat.ClassifyAttachmentKind(svgAsVideo) != "file" {
 		t.Fatalf("svg as video: mime=%q", svgAsVideo)
 	}
+
+	// Hardened EBML (WebM/MKV), 3GP, HEIC, HEIF magic-byte sniffing and extension fallbacks.
+	ebmlWebM := []byte{0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01, 0x42, 0x82, 0x84, 'w', 'e', 'b', 'm'}
+	if got := detectChatAttachmentMIME(ebmlWebM, strPtr("application/octet-stream"), "clip.bin"); got != "video/webm" || chat.ClassifyAttachmentKind(got) != "video" {
+		t.Fatalf("webm ebml: got %q", got)
+	}
+	ebmlBare := []byte{0x1A, 0x45, 0xDF, 0xA3, 0x00, 0x00, 0x00, 0x00}
+	if got := detectChatAttachmentMIME(ebmlBare, nil, "movie.mkv"); got != "video/x-matroska" || chat.ClassifyAttachmentKind(got) != "video" {
+		t.Fatalf("mkv ext ebml: got %q", got)
+	}
+	ebmlMatroska := append([]byte{0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x82, 0x88}, []byte("matroska")...)
+	if got := detectChatAttachmentMIME(ebmlMatroska, strPtr("application/octet-stream"), "movie.bin"); got != "video/x-matroska" || chat.ClassifyAttachmentKind(got) != "video" {
+		t.Fatalf("matroska doctype ebml: got %q", got)
+	}
+	if got := detectChatAttachmentMIME(ebmlBare, strPtr("audio/webm"), "voice.webm"); got != "audio/webm" || chat.ClassifyAttachmentKind(got) != "audio" {
+		t.Fatalf("audio webm ebml: got %q", got)
+	}
+
+	for _, brand := range []string{"3gp4", "3gp5", "3gp6"} {
+		ftyp3gp := append([]byte{0, 0, 0, 0x14, 'f', 't', 'y', 'p'}, []byte(brand)...)
+		if got := detectChatAttachmentMIME(ftyp3gp, strPtr("application/octet-stream"), "cam.bin"); got != "video/3gpp" || chat.ClassifyAttachmentKind(got) != "video" {
+			t.Fatalf("3gp %s: got %q", brand, got)
+		}
+	}
+
+	for _, brand := range []string{"heic", "heix"} {
+		ftypHeic := append([]byte{0, 0, 0, 0x18, 'f', 't', 'y', 'p'}, []byte(brand)...)
+		if got := detectChatAttachmentMIME(ftypHeic, strPtr("application/octet-stream"), "photo.bin"); got != "image/heic" || chat.ClassifyAttachmentKind(got) != "image" {
+			t.Fatalf("heic %s: got %q", brand, got)
+		}
+	}
+	ftypMif1 := []byte{0, 0, 0, 0x18, 'f', 't', 'y', 'p', 'm', 'i', 'f', '1'}
+	if got := detectChatAttachmentMIME(ftypMif1, strPtr("application/octet-stream"), "photo.bin"); got != "image/heif" || chat.ClassifyAttachmentKind(got) != "image" {
+		t.Fatalf("heif mif1: got %q", got)
+	}
+
+	extCases := []struct {
+		name string
+		mime string
+		kind string
+	}{
+		{"a.mp4", "video/mp4", "video"},
+		{"a.webm", "video/webm", "video"},
+		{"a.mov", "video/quicktime", "video"},
+		{"a.m4v", "video/x-m4v", "video"},
+		{"a.ogv", "video/ogg", "video"},
+		{"a.3gp", "video/3gpp", "video"},
+		{"a.mkv", "video/x-matroska", "video"},
+		{"a.heic", "image/heic", "image"},
+		{"a.heif", "image/heif", "image"},
+	}
+	for _, tc := range extCases {
+		gotMIME := detectChatAttachmentMIME([]byte("non-magic-bytes"), nil, tc.name)
+		gotKind := chat.ClassifyAttachmentKind(gotMIME)
+		if gotMIME != tc.mime || gotKind != tc.kind {
+			t.Fatalf("ext %s: got (%q, %q), want (%q, %q)", tc.name, gotMIME, gotKind, tc.mime, tc.kind)
+		}
+	}
+
+	for _, fakeName := range []string{"spoof.webm", "spoof.mkv", "spoof.3gp", "spoof.heic"} {
+		if got := detectChatAttachmentMIME(svg, strPtr("video/webm"), fakeName); got != "image/svg+xml" || chat.ClassifyAttachmentKind(got) != "file" {
+			t.Fatalf("svg spoof %s: got %q", fakeName, got)
+		}
+	}
 }
 
 func TestByteRangeSpecValidatesFormatsAndResolvesBounds(t *testing.T) {
@@ -464,7 +533,7 @@ func TestAttachmentDownloadResponseEnforcesMIMEDispositionRangeAndCSPSecurityHea
 		t.Fatalf("unexpected image Content-Disposition: %q", imgCD)
 	}
 
-	for _, vm := range []string{"video/mp4", "video/webm", "video/quicktime", "video/ogg", "video/x-m4v"} {
+	for _, vm := range []string{"video/mp4", "video/webm", "video/quicktime", "video/ogg", "video/x-m4v", "video/3gpp", "video/x-matroska"} {
 		vid := render(attachmentDownloadMeta{
 			status: http.StatusPartialContent, rawMIME: vm, rawFileName: "demo clip.mp4",
 			contentLength: u64Ptr(5), contentRange: strPtr("bytes 0-4/100"), inlineRequested: true,
@@ -476,6 +545,18 @@ func TestAttachmentDownloadResponseEnforcesMIMEDispositionRangeAndCSPSecurityHea
 			vid.Header().Get("Content-Security-Policy") != "sandbox" ||
 			!strings.HasPrefix(vid.Header().Get("Content-Disposition"), `inline; filename="demo clip.mp4"`) {
 			t.Fatalf("unexpected video headers for %s: code=%d hdr=%+v", vm, vid.Code, vid.Header())
+		}
+	}
+	for _, im := range []string{"image/heic", "image/heif"} {
+		heicRes := render(attachmentDownloadMeta{
+			status: http.StatusOK, rawMIME: im, rawFileName: "iphone.heic",
+			contentLength: u64Ptr(4), inlineRequested: true,
+		})
+		if heicRes.Code != http.StatusOK ||
+			heicRes.Header().Get("Content-Type") != im ||
+			heicRes.Header().Get("Content-Security-Policy") != "sandbox" ||
+			!strings.HasPrefix(heicRes.Header().Get("Content-Disposition"), `inline; filename="iphone.heic"`) {
+			t.Fatalf("unexpected image headers for %s: code=%d hdr=%+v", im, heicRes.Code, heicRes.Header())
 		}
 	}
 
@@ -1235,5 +1316,581 @@ func TestPresenceSweeperExitsPromptlyOnShutdown(t *testing.T) {
 	case <-d3:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("presence sweeper hung on context cancellation")
+	}
+}
+
+func TestSendMessageRequestReplyToUnmarshalingAndFastValidation(t *testing.T) {
+	replyID := uuidFromU128(0x0194_50e8_4000_71d4, 0xa716_4466_5544_0099)
+
+	var camel sendMessageRequest
+	if err := json.Unmarshal([]byte(fmt.Sprintf(`{"content":"hi","replyToMessageId":"%s"}`, replyID)), &camel); err != nil {
+		t.Fatalf("camel unmarshal: %v", err)
+	}
+	if derefStr(camel.ReplyToMessageID) != replyID.String() {
+		t.Fatalf("unexpected camel replyToMessageId: %+v", camel.ReplyToMessageID)
+	}
+
+	var snake sendMessageRequest
+	if err := json.Unmarshal([]byte(fmt.Sprintf(`{"content":"hi","reply_to_message_id":"%s"}`, replyID)), &snake); err != nil {
+		t.Fatalf("snake unmarshal: %v", err)
+	}
+	if derefStr(snake.ReplyToMessageID) != replyID.String() {
+		t.Fatalf("unexpected snake replyToMessageId: %+v", snake.ReplyToMessageID)
+	}
+
+	var nullField sendMessageRequest
+	if err := json.Unmarshal([]byte(`{"content":"hi","replyToMessageId":null}`), &nullField); err != nil {
+		t.Fatalf("null unmarshal: %v", err)
+	}
+	if nullField.ReplyToMessageID != nil {
+		t.Fatalf("expected nil replyToMessageId for JSON null")
+	}
+
+	var dup sendMessageRequest
+	if err := json.Unmarshal([]byte(fmt.Sprintf(`{"content":"hi","replyToMessageId":"%s","reply_to_message_id":"%s"}`, replyID, replyID)), &dup); err == nil {
+		t.Fatalf("expected duplicate field error")
+	}
+
+	tok := mustSignTestJWT(t, uuidFromU128(0x0194_50e8_4000_71d4, 0xa716_4466_5544_0001), "tester", "tester@example.test")
+	app, _ := buildChatTestAppWithState(t, nil)
+	convID := uuidFromU128(0x550e_8400_e29b_41d4, 0xa716_4466_5544_00aa)
+	hdrs := map[string]string{
+		"Authorization": "Bearer " + tok,
+		"Content-Type":  "application/json",
+	}
+	for _, body := range []string{
+		`{"content":"hello","replyToMessageId":"not-a-uuid"}`,
+		`{"stickerPackId":"capybara","stickerId":"hi","replyToMessageId":"bad-id"}`,
+	} {
+		rec := doReq(app, http.MethodPost, fmt.Sprintf("/api/chat/conversations/%s/messages", convID), hdrs, body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d (%s)", body, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestMessageCreatedSSEBroadcastIncludesHydratedReplyToPreview(t *testing.T) {
+	hub := realtime.NewRealtimeHub()
+	sub := hub.SubscribeChat()
+	defer sub.Close()
+
+	convID := uuidFromLow(0x10)
+	origID := uuidFromLow(0x19)
+	msgID := uuidFromLow(0x20)
+	senderID := uuidFromLow(0x30)
+	peerID := uuidFromLow(0x40)
+	attID := uuidFromLow(0x50)
+	dt := time.UnixMilli(1_764_694_766_000).UTC()
+
+	members := []chat.ChatParticipantJSON{
+		{ID: senderID, Username: "alice", FullName: "Alice", Role: "member", Nickname: strPtr("Lead Alice"), OnlineClients: []string{}},
+		{ID: peerID, Username: "bob", FullName: "Bob", Role: "member", Nickname: strPtr("Dev Bob"), OnlineClients: []string{}},
+	}
+	conv := chat.ChatConversationDoc{
+		ID: convID, Kind: "group", Title: "Team", LastMessagePreview: "Reply text",
+		LastMessageSenderID: &senderID, LastMessageAt: dt, CreatedAt: dt, UpdatedAt: dt,
+	}
+	targetDoc := chat.ChatMessageDoc{
+		ID: origID, ConversationID: convID, SenderID: peerID, SenderUsername: "bob",
+		SenderFullName: "Bob", Content: "Watch this clip", CreatedAt: dt,
+	}
+	targetPreview := targetDoc.ToReplyPreviewJSON(strPtr("Dev Bob"), []chat.ChatAttachmentViewJSON{{
+		ID: attID, FileName: "demo.webm", MimeType: "video/webm", SizeBytes: 512, Kind: "video",
+		DownloadURL: fmt.Sprintf("/api/chat/attachments/%s/download", attID),
+	}}, stickers.DefaultStickerBaseURL)
+
+	replyDoc := chat.ChatMessageDoc{
+		ID: msgID, ConversationID: convID, SenderID: senderID, SenderUsername: "alice",
+		SenderFullName: "Alice", Content: "Reply text", ReplyToMessageID: &origID, CreatedAt: dt,
+	}
+	replyView := replyDoc.ToViewJSONWithReply(strPtr("Lead Alice"), nil, nil, &targetPreview, stickers.DefaultStickerBaseURL)
+	unreadMap := map[uuid.UUID]chat.UnreadCounts{
+		senderID: {Conversation: 0, Total: 0},
+		peerID:   {Conversation: 1, Total: 1},
+	}
+
+	_ = publishConversationEvents(hub, &conv, members, unreadMap, senderID, "message_created", &replyView)
+
+	for range 2 {
+		ev, _, ok := sub.TryRecv()
+		if !ok || ev.Kind != "message_created" {
+			t.Fatalf("expected message_created SSE event, got ok=%v ev=%+v", ok, ev)
+		}
+		raw, err := apperr.MarshalJSONNoEscape(ev)
+		if err != nil {
+			t.Fatalf("marshal SSE event: %v", err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatalf("unmarshal SSE event: %v", err)
+		}
+		msgObj := payload["message"].(map[string]any)
+		if msgObj["replyToMessageId"] != origID.String() {
+			t.Fatalf("missing replyToMessageId in SSE event: %s", string(raw))
+		}
+		rt := msgObj["replyTo"].(map[string]any)
+		if rt["id"] != origID.String() || rt["content"] != "Watch this clip" || rt["attachmentCount"] != float64(1) {
+			t.Fatalf("unexpected replyTo in SSE event: %s", string(raw))
+		}
+		if rt["sender"].(map[string]any)["nickname"] != "Dev Bob" {
+			t.Fatalf("missing quoted sender nickname in SSE event: %s", string(raw))
+		}
+		if rt["firstAttachment"].(map[string]any)["kind"] != "video" {
+			t.Fatalf("missing firstAttachment in SSE event: %s", string(raw))
+		}
+	}
+}
+
+type multipartFileSpec struct {
+	fileName    string
+	contentType string
+	data        []byte
+}
+
+func buildMultipartAttachmentBody(t *testing.T, fields map[string]string, files []multipartFileSpec) (*bytes.Buffer, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for k, v := range fields {
+		if err := mw.WriteField(k, v); err != nil {
+			t.Fatalf("write field %s: %v", k, err)
+		}
+	}
+	for _, f := range files {
+		hdr := make(textproto.MIMEHeader)
+		hdr.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, f.fileName))
+		if f.contentType != "" {
+			hdr.Set("Content-Type", f.contentType)
+		}
+		part, err := mw.CreatePart(hdr)
+		if err != nil {
+			t.Fatalf("create file part %s: %v", f.fileName, err)
+		}
+		if _, err := part.Write(f.data); err != nil {
+			t.Fatalf("write file part %s: %v", f.fileName, err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close multipart writer: %v", err)
+	}
+	return &buf, mw.FormDataContentType()
+}
+
+func countFilesRecursive(t *testing.T, root string) int {
+	t.Helper()
+	count := 0
+	if _, err := os.Stat(root); os.IsNotExist(err) {
+		return 0
+	}
+	err := filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			count++
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	return count
+}
+
+func TestChatQuoteEndToEndRESTMultipartAndSSE(t *testing.T) {
+	dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
+	if dbURL == "" {
+		dbURL = "postgres://cnc_blog:cnc_blog_pw@127.0.0.1:54329/cnc_blog?connect_timeout=2"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	adminPool, err := db.CreateLazyPool(ctx, dbURL)
+	if err != nil {
+		t.Skipf("skipping live PostgreSQL quote integration test (pool config): %v", err)
+	}
+	t.Cleanup(func() { adminPool.Close() })
+
+	adminConn, err := adminPool.Acquire(ctx)
+	if err != nil {
+		t.Skipf("skipping live PostgreSQL quote integration test (DB unreachable): %v", err)
+	}
+	var one int
+	if err := adminConn.QueryRow(ctx, "SELECT 1").Scan(&one); err != nil {
+		adminConn.Release()
+		t.Skipf("skipping live PostgreSQL quote integration test (ping failed): %v", err)
+	}
+
+	tmpSchema := fmt.Sprintf("test_chat_quote_%d", time.Now().UnixNano())
+	if _, err := adminConn.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %s", tmpSchema)); err != nil {
+		adminConn.Release()
+		t.Fatalf("create temp schema: %v", err)
+	}
+	if _, err := adminConn.Exec(ctx, fmt.Sprintf("SET search_path TO %s", tmpSchema)); err != nil {
+		adminConn.Release()
+		t.Fatalf("set search_path: %v", err)
+	}
+	if err := db.EnsureSchema(ctx, adminConn); err != nil {
+		adminConn.Release()
+		t.Fatalf("EnsureSchema failed: %v", err)
+	}
+	adminConn.Release()
+
+	poolCfg, err := db.BuildPoolConfig(dbURL)
+	if err != nil {
+		t.Fatalf("BuildPoolConfig: %v", err)
+	}
+	poolCfg.ConnConfig.RuntimeParams["search_path"] = tmpSchema
+	testPool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	if err != nil {
+		t.Fatalf("pgxpool.NewWithConfig: %v", err)
+	}
+	t.Cleanup(func() {
+		testPool.Close()
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanCancel()
+		if c, aErr := adminPool.Acquire(cleanCtx); aErr == nil {
+			_, _ = c.Exec(cleanCtx, "SET search_path TO public")
+			_, _ = c.Exec(cleanCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", tmpSchema))
+			c.Release()
+		}
+	})
+
+	imagesDir := t.TempDir()
+	cfg := &config.AppConfig{
+		Port:              3001,
+		HostName:          "127.0.0.1",
+		DatabaseURL:       dbURL,
+		AccessTokenSecret: testJWTSecret,
+		SessionSecret:     "quote-test-session",
+		IsProduction:      false,
+		CorsOrigin:        "http://localhost:3000",
+		AppURL:            "http://localhost:3000",
+		ImagesDir:         imagesDir,
+	}
+	st := &state.AppState{
+		Config:             cfg,
+		DB:                 testPool,
+		HTTPClient:         state.BuildOIDCHTTPClient(),
+		CookieSigner:       state.DeriveCookieKey(cfg.SessionSecret),
+		StartTime:          time.Now(),
+		ImagesDir:          imagesDir,
+		Realtime:           realtime.NewRealtimeHub(),
+		Presence:           presence.NewPresenceHub(),
+		S3:                 nil,
+		StickerRateLimiter: stickers.NewStickerRateLimiter(),
+	}
+	mux := http.NewServeMux()
+	RegisterJSONRoutes(mux, st)
+	RegisterSSERoutes(mux, st)
+	RegisterUploadRoutes(mux, st)
+	RegisterDownloadRoutes(mux, st)
+	app := middleware.NewExpressApp(middleware.WrapServeMux(mux), "http://localhost:3000")
+
+	// Seed users, post, and two conversations (convA group + convB direct).
+	aliceID := base.GenerateUUID()
+	bobID := base.GenerateUUID()
+	postID := base.GenerateUUID()
+	convA := base.GenerateUUID()
+	convB := base.GenerateUUID()
+
+	mustExec := func(sqlStmt string, args ...any) {
+		t.Helper()
+		if _, e := testPool.Exec(ctx, sqlStmt, args...); e != nil {
+			t.Fatalf("exec failed (%s): %v", sqlStmt, e)
+		}
+	}
+	mustExec(`INSERT INTO users (id, username, email, full_name, avatar_image_url) VALUES ($1, 'alice', 'alice@quote.test', 'Alice Tran', 'https://cdn.example.test/alice.png'), ($2, 'bob', 'bob@quote.test', 'Bob Le', '')`, aliceID, bobID)
+	mustExec(`INSERT INTO posts (id, user_id, title, content, description, image, categories, slug) VALUES ($1, $2, 'Go Deep Dive', '<p>Hi</p>', 'Desc', 'https://cdn.example.test/p.png', ARRAY['Go'], 'go-deep-dive')`, postID, aliceID)
+	mustExec(`INSERT INTO chat_conversations (id, kind, title, creator_id) VALUES ($1, 'group', 'Quote Lab', $2), ($3, 'direct', '', $2)`, convA, aliceID, convB)
+	mustExec(`INSERT INTO chat_members (conversation_id, user_id, role, nickname) VALUES ($1, $2, 'admin', 'Chef Alice'), ($1, $3, 'member', 'Dev Bob'), ($4, $2, 'member', ''), ($4, $3, 'member', '')`, convA, aliceID, bobID, convB)
+
+	aliceTok := mustSignTestJWT(t, aliceID, "alice", "alice@quote.test")
+	bobTok := mustSignTestJWT(t, bobID, "bob", "bob@quote.test")
+
+	postJSON := func(tok, path, body string) *httptest.ResponseRecorder {
+		return doReq(app, http.MethodPost, path, map[string]string{
+			"Authorization": "Bearer " + tok,
+			"Content-Type":  "application/json",
+		}, body)
+	}
+	postMultipart := func(tok, path string, fields map[string]string, files []multipartFileSpec) *httptest.ResponseRecorder {
+		buf, ct := buildMultipartAttachmentBody(t, fields, files)
+		req := httptest.NewRequest(http.MethodPost, path, buf)
+		req.Host = "localhost:3001"
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", ct)
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, req)
+		return rec
+	}
+
+	chatSub := st.Realtime.SubscribeChat()
+	defer chatSub.Close()
+
+	drainSSEForRecipient := func(recipient uuid.UUID, msgID string) map[string]any {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case ev := <-chatSub.Events():
+				if ev.RecipientUserID != recipient || ev.Kind != "message_created" {
+					continue
+				}
+				raw, err := apperr.MarshalJSONNoEscape(ev)
+				if err != nil {
+					t.Fatalf("marshal sse event: %v", err)
+				}
+				var m map[string]any
+				_ = json.Unmarshal(raw, &m)
+				if msg, ok := m["message"].(map[string]any); ok && msg["id"] == msgID {
+					return msg
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for SSE message_created id=%s for recipient=%s", msgID, recipient)
+			}
+		}
+	}
+
+	// 1. Seed target messages in convA (text, sticker, shared post, HEIC image, WebM+PNG multi-media)
+	// and one target message in convB.
+	recText := postJSON(aliceTok, fmt.Sprintf("/api/chat/conversations/%s/messages", convA), `{"content":"Original text message"}`)
+	if recText.Code != http.StatusCreated {
+		t.Fatalf("seed text: %d %s", recText.Code, recText.Body.String())
+	}
+	var resText map[string]any
+	_ = json.Unmarshal(recText.Body.Bytes(), &resText)
+	mTextID := resText["message"].(map[string]any)["id"].(string)
+
+	recSticker := postJSON(aliceTok, fmt.Sprintf("/api/chat/conversations/%s/messages", convA), `{"stickerPackId":"capybara","stickerId":"coffee"}`)
+	if recSticker.Code != http.StatusCreated {
+		t.Fatalf("seed sticker: %d %s", recSticker.Code, recSticker.Body.String())
+	}
+	var resSticker map[string]any
+	_ = json.Unmarshal(recSticker.Body.Bytes(), &resSticker)
+	mStickerID := resSticker["message"].(map[string]any)["id"].(string)
+
+	recPost := postJSON(aliceTok, fmt.Sprintf("/api/chat/conversations/%s/messages", convA), `{"sharedPostRef":"go-deep-dive"}`)
+	if recPost.Code != http.StatusCreated {
+		t.Fatalf("seed shared post: %d %s", recPost.Code, recPost.Body.String())
+	}
+	var resPost map[string]any
+	_ = json.Unmarshal(recPost.Body.Bytes(), &resPost)
+	mPostID := resPost["message"].(map[string]any)["id"].(string)
+
+	heicData := []byte{0, 0, 0, 0x18, 'f', 't', 'y', 'p', 'h', 'e', 'i', 'c', 0, 0, 0, 0}
+	recImg := postMultipart(aliceTok, fmt.Sprintf("/api/chat/conversations/%s/attachments", convA), nil, []multipartFileSpec{
+		{fileName: "shot.heic", contentType: "application/octet-stream", data: heicData},
+	})
+	if recImg.Code != http.StatusCreated {
+		t.Fatalf("seed heic: %d %s", recImg.Code, recImg.Body.String())
+	}
+	var resImg map[string]any
+	_ = json.Unmarshal(recImg.Body.Bytes(), &resImg)
+	mImgID := resImg["message"].(map[string]any)["id"].(string)
+	imgAtt := resImg["attachments"].([]any)[0].(map[string]any)
+	if imgAtt["mimeType"] != "image/heic" || imgAtt["kind"] != "image" {
+		t.Fatalf("unexpected heic attachment: %+v", imgAtt)
+	}
+
+	webmData := []byte{0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01, 0x42, 0x82, 0x84, 'w', 'e', 'b', 'm'}
+	pngData := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0}
+	recMedia := postMultipart(aliceTok, fmt.Sprintf("/api/chat/conversations/%s/attachments", convA), nil, []multipartFileSpec{
+		{fileName: "demo.webm", contentType: "application/octet-stream", data: webmData},
+		{fileName: "thumb.png", contentType: "image/png", data: pngData},
+	})
+	if recMedia.Code != http.StatusCreated {
+		t.Fatalf("seed multi media: %d %s", recMedia.Code, recMedia.Body.String())
+	}
+	var resMedia map[string]any
+	_ = json.Unmarshal(recMedia.Body.Bytes(), &resMedia)
+	mMediaID := resMedia["message"].(map[string]any)["id"].(string)
+	webmAttID := resMedia["attachments"].([]any)[0].(map[string]any)["id"].(string)
+	if resMedia["conversation"].(map[string]any)["lastMessagePreview"] != "Đã gửi 1 hình ảnh và 1 video" {
+		t.Fatalf("unexpected mixed media preview: %v", resMedia["conversation"].(map[string]any)["lastMessagePreview"])
+	}
+
+	recOther := postJSON(aliceTok, fmt.Sprintf("/api/chat/conversations/%s/messages", convB), `{"content":"Secret in convB"}`)
+	if recOther.Code != http.StatusCreated {
+		t.Fatalf("seed convB msg: %d %s", recOther.Code, recOther.Body.String())
+	}
+	var resOther map[string]any
+	_ = json.Unmarshal(recOther.Body.Bytes(), &resOther)
+	mOtherConvID := resOther["message"].(map[string]any)["id"].(string)
+
+	// 2. Bob sends replies quoting text, sticker, shared post, image, and multi-attachment video.
+	// Text reply quoting text:
+	recReplyText := postJSON(bobTok, fmt.Sprintf("/api/chat/conversations/%s/messages", convA),
+		fmt.Sprintf(`{"content":"Replying to text","replyToMessageId":"%s"}`, mTextID))
+	if recReplyText.Code != http.StatusCreated {
+		t.Fatalf("reply text: %d %s", recReplyText.Code, recReplyText.Body.String())
+	}
+	var resReplyText map[string]any
+	_ = json.Unmarshal(recReplyText.Body.Bytes(), &resReplyText)
+	replyTextMsg := resReplyText["message"].(map[string]any)
+	if replyTextMsg["replyToMessageId"] != mTextID {
+		t.Fatalf("missing replyToMessageId on text reply: %+v", replyTextMsg)
+	}
+	rtText := replyTextMsg["replyTo"].(map[string]any)
+	if rtText["id"] != mTextID || rtText["content"] != "Original text message" || rtText["sender"].(map[string]any)["nickname"] != "Chef Alice" {
+		t.Fatalf("unexpected text replyTo: %+v", rtText)
+	}
+	sseReplyText := drainSSEForRecipient(aliceID, replyTextMsg["id"].(string))
+	if sseReplyText["replyTo"].(map[string]any)["id"] != mTextID ||
+		sseReplyText["replyTo"].(map[string]any)["sender"].(map[string]any)["nickname"] != "Chef Alice" {
+		t.Fatalf("SSE text reply missing hydrated replyTo: %+v", sseReplyText)
+	}
+
+	// Sticker reply quoting sticker:
+	recReplySticker := postJSON(bobTok, fmt.Sprintf("/api/chat/conversations/%s/messages", convA),
+		fmt.Sprintf(`{"stickerPackId":"capybara","stickerId":"party","replyToMessageId":"%s"}`, mStickerID))
+	if recReplySticker.Code != http.StatusCreated {
+		t.Fatalf("reply sticker: %d %s", recReplySticker.Code, recReplySticker.Body.String())
+	}
+	var resReplySticker map[string]any
+	_ = json.Unmarshal(recReplySticker.Body.Bytes(), &resReplySticker)
+	replyStickerMsg := resReplySticker["message"].(map[string]any)
+	if replyStickerMsg["replyTo"].(map[string]any)["sticker"].(map[string]any)["id"] != "coffee" {
+		t.Fatalf("unexpected sticker replyTo: %+v", replyStickerMsg["replyTo"])
+	}
+	sseReplySticker := drainSSEForRecipient(aliceID, replyStickerMsg["id"].(string))
+	if sseReplySticker["replyTo"].(map[string]any)["sticker"].(map[string]any)["id"] != "coffee" {
+		t.Fatalf("SSE sticker reply missing sticker preview: %+v", sseReplySticker)
+	}
+
+	// Text reply quoting shared post:
+	recReplyPost := postJSON(bobTok, fmt.Sprintf("/api/chat/conversations/%s/messages", convA),
+		fmt.Sprintf(`{"content":"Nice article!","replyToMessageId":"%s"}`, mPostID))
+	if recReplyPost.Code != http.StatusCreated {
+		t.Fatalf("reply post: %d %s", recReplyPost.Code, recReplyPost.Body.String())
+	}
+	var resReplyPost map[string]any
+	_ = json.Unmarshal(recReplyPost.Body.Bytes(), &resReplyPost)
+	if resReplyPost["message"].(map[string]any)["replyTo"].(map[string]any)["sharedPostTitle"] != "Go Deep Dive" {
+		t.Fatalf("unexpected post replyTo: %+v", resReplyPost["message"].(map[string]any)["replyTo"])
+	}
+
+	// Text reply quoting single HEIC image:
+	recReplyImg := postJSON(bobTok, fmt.Sprintf("/api/chat/conversations/%s/messages", convA),
+		fmt.Sprintf(`{"content":"Sharp photo","replyToMessageId":"%s"}`, mImgID))
+	if recReplyImg.Code != http.StatusCreated {
+		t.Fatalf("reply img: %d %s", recReplyImg.Code, recReplyImg.Body.String())
+	}
+	var resReplyImg map[string]any
+	_ = json.Unmarshal(recReplyImg.Body.Bytes(), &resReplyImg)
+	rtImg := resReplyImg["message"].(map[string]any)["replyTo"].(map[string]any)
+	if rtImg["attachmentCount"] != float64(1) || rtImg["firstAttachment"].(map[string]any)["mimeType"] != "image/heic" {
+		t.Fatalf("unexpected img replyTo: %+v", rtImg)
+	}
+
+	// Multipart attachment reply (3GP video) quoting multi-attachment WebM+PNG message:
+	ftyp3gp5 := []byte{0, 0, 0, 0x14, 'f', 't', 'y', 'p', '3', 'g', 'p', '5', 0, 0, 0, 0}
+	recReplyAtt := postMultipart(bobTok, fmt.Sprintf("/api/chat/conversations/%s/attachments", convA), map[string]string{
+		"content":          "Here is my clip too",
+		"replyToMessageId": mMediaID,
+	}, []multipartFileSpec{
+		{fileName: "reply.3gp", contentType: "application/octet-stream", data: ftyp3gp5},
+	})
+	if recReplyAtt.Code != http.StatusCreated {
+		t.Fatalf("reply attachment: %d %s", recReplyAtt.Code, recReplyAtt.Body.String())
+	}
+	var resReplyAtt map[string]any
+	_ = json.Unmarshal(recReplyAtt.Body.Bytes(), &resReplyAtt)
+	replyAttMsg := resReplyAtt["message"].(map[string]any)
+	if replyAttMsg["replyToMessageId"] != mMediaID {
+		t.Fatalf("missing replyToMessageId on attachment reply: %+v", replyAttMsg)
+	}
+	rtMedia := replyAttMsg["replyTo"].(map[string]any)
+	if rtMedia["attachmentCount"] != float64(2) ||
+		rtMedia["firstAttachment"].(map[string]any)["mimeType"] != "video/webm" ||
+		rtMedia["firstAttachment"].(map[string]any)["kind"] != "video" ||
+		rtMedia["sender"].(map[string]any)["nickname"] != "Chef Alice" {
+		t.Fatalf("unexpected attachment replyTo: %+v", rtMedia)
+	}
+	uploaded3gp := resReplyAtt["attachments"].([]any)[0].(map[string]any)
+	if uploaded3gp["mimeType"] != "video/3gpp" || uploaded3gp["kind"] != "video" {
+		t.Fatalf("unexpected 3gp attachment: %+v", uploaded3gp)
+	}
+	sseReplyAtt := drainSSEForRecipient(aliceID, replyAttMsg["id"].(string))
+	if sseReplyAtt["replyTo"].(map[string]any)["attachmentCount"] != float64(2) ||
+		sseReplyAtt["replyTo"].(map[string]any)["firstAttachment"].(map[string]any)["mimeType"] != "video/webm" {
+		t.Fatalf("SSE attachment reply missing hydrated replyTo: %+v", sseReplyAtt)
+	}
+
+	// 3. GET /api/chat/conversations/{convA}/messages batch-hydrates all replyTo previews.
+	recList := doReq(app, http.MethodGet, fmt.Sprintf("/api/chat/conversations/%s/messages?limit=50", convA), map[string]string{
+		"Authorization": "Bearer " + aliceTok,
+	}, "")
+	if recList.Code != http.StatusOK {
+		t.Fatalf("list messages: %d %s", recList.Code, recList.Body.String())
+	}
+	var listRes map[string]any
+	_ = json.Unmarshal(recList.Body.Bytes(), &listRes)
+	msgs := listRes["messages"].([]any)
+	if len(msgs) != 10 {
+		t.Fatalf("expected 10 messages in convA, got %d", len(msgs))
+	}
+	byID := make(map[string]map[string]any, len(msgs))
+	for _, item := range msgs {
+		m := item.(map[string]any)
+		byID[m["id"].(string)] = m
+	}
+	if _, has := byID[mTextID]["replyTo"]; has {
+		t.Fatalf("non-reply message must omit replyTo")
+	}
+	if byID[replyTextMsg["id"].(string)]["replyTo"].(map[string]any)["content"] != "Original text message" {
+		t.Fatalf("GET messages did not hydrate text replyTo")
+	}
+	if byID[replyStickerMsg["id"].(string)]["replyTo"].(map[string]any)["sticker"].(map[string]any)["id"] != "coffee" {
+		t.Fatalf("GET messages did not hydrate sticker replyTo")
+	}
+	if byID[replyAttMsg["id"].(string)]["replyTo"].(map[string]any)["attachmentCount"] != float64(2) {
+		t.Fatalf("GET messages did not hydrate attachment replyTo")
+	}
+
+	// 4. Reject cross-conversation and non-existent replyToMessageId with HTTP 400 on BOTH /messages and /attachments,
+	// and confirm ZERO files are written to local disk when /attachments fails validation!
+	for _, badTarget := range []string{mOtherConvID, base.GenerateUUID().String()} {
+		recBad := postJSON(bobTok, fmt.Sprintf("/api/chat/conversations/%s/messages", convA),
+			fmt.Sprintf(`{"content":"cross","replyToMessageId":"%s"}`, badTarget))
+		if recBad.Code != http.StatusBadRequest || !strings.Contains(recBad.Body.String(), "Quoted message not found in this conversation") {
+			t.Fatalf("expected 400 cross-conv on /messages, got %d %s", recBad.Code, recBad.Body.String())
+		}
+	}
+
+	filesBefore := countFilesRecursive(t, imagesDir)
+	for _, tc := range []struct {
+		replyID string
+		wantMsg string
+	}{
+		{"not-a-uuid", "Invalid Message UUID"},
+		{mOtherConvID, "Quoted message not found in this conversation"},
+	} {
+		recBadAtt := postMultipart(bobTok, fmt.Sprintf("/api/chat/conversations/%s/attachments", convA), map[string]string{
+			"replyToMessageId": tc.replyID,
+		}, []multipartFileSpec{
+			{fileName: "should-not-write.png", contentType: "image/png", data: pngData},
+		})
+		if recBadAtt.Code != http.StatusBadRequest || !strings.Contains(recBadAtt.Body.String(), tc.wantMsg) {
+			t.Fatalf("expected 400 %q on /attachments, got %d %s", tc.wantMsg, recBadAtt.Code, recBadAtt.Body.String())
+		}
+	}
+	if filesAfter := countFilesRecursive(t, imagesDir); filesAfter != filesBefore {
+		t.Fatalf("rejected attachment upload wrote files to disk: before=%d after=%d", filesBefore, filesAfter)
+	}
+
+	// 5. Verify inline Range streaming of uploaded WebM attachment.
+	recStream := doReq(app, http.MethodGet, fmt.Sprintf("/api/chat/attachments/%s/download?inline=1", webmAttID), map[string]string{
+		"Authorization": "Bearer " + bobTok,
+		"Range":         "bytes=0-3",
+	}, "")
+	if recStream.Code != http.StatusPartialContent ||
+		recStream.Header().Get("Content-Type") != "video/webm" ||
+		recStream.Header().Get("Content-Range") != fmt.Sprintf("bytes 0-3/%d", len(webmData)) ||
+		recStream.Header().Get("Content-Security-Policy") != "sandbox" ||
+		!strings.HasPrefix(recStream.Header().Get("Content-Disposition"), "inline; ") ||
+		!bytes.Equal(recStream.Body.Bytes(), webmData[:4]) {
+		t.Fatalf("unexpected webm range stream: code=%d hdr=%+v body=%x", recStream.Code, recStream.Header(), recStream.Body.Bytes())
 	}
 }

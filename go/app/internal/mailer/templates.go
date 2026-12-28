@@ -93,6 +93,63 @@ func renderBrandedLayout(lang, preheader, badge, heading, bodyHTML, ctaLabel, ct
 </html>`, escLang, escHeading, escPreheader, escBadge, escHeading, bodyHTML, ctaBlock, escFooter)
 }
 
+// BuildAccountActivationEmail renders a localized account activation email for Code & Cafe.
+func BuildAccountActivationEmail(locale, displayName, activateURL string, expiresHours int) (subject, htmlBody, textBody string) {
+	lang := NormalizeLocale(locale)
+	if expiresHours <= 0 {
+		expiresHours = 24
+	}
+	name := strings.TrimSpace(displayName)
+	if name == "" {
+		switch lang {
+		case "vi":
+			name = "bạn"
+		case "ja":
+			name = "Code & Cafe ユーザー"
+		default:
+			name = "friend"
+		}
+	}
+	escName := html.EscapeString(name)
+
+	switch lang {
+	case "en":
+		subject = "Activate your Code & Cafe account"
+		body := fmt.Sprintf(
+			`<p style="margin:0 0 12px 0;">Hi <strong>%s</strong>,</p>`+
+				`<p style="margin:0 0 12px 0;">Thanks for creating a Code &amp; Cafe account. Click the button below to verify your email address and activate your account.</p>`+
+				`<p style="margin:0 0 8px 0;">This activation link will expire in <strong>%d hours</strong> and can only be used once. If the button does not work, copy and paste the fallback link below into your browser.</p>`,
+			escName, expiresHours,
+		)
+		footer := "If you did not create a Code & Cafe account, you can safely ignore this email."
+		htmlBody = renderBrandedLayout("en", subject, "Verify Email", "Activate your account", body, "Activate Account", activateURL, footer)
+		textBody = fmt.Sprintf("Hi %s,\n\nThanks for signing up for Code & Cafe. Activate your account using the link below (valid for %d hours, single use):\n%s\n\nIf you did not create this account, you can safely ignore this email.\n", name, expiresHours, activateURL)
+	case "ja":
+		subject = "Code & Cafe アカウント有効化のご案内"
+		body := fmt.Sprintf(
+			`<p style="margin:0 0 12px 0;"><strong>%s</strong> さん、こんにちは。</p>`+
+				`<p style="margin:0 0 12px 0;">Code &amp; Cafe へのご登録ありがとうございます。下のボタンをクリックしてメールアドレスを確認し、アカウントを有効化してください。</p>`+
+				`<p style="margin:0 0 8px 0;">この有効化リンクは <strong>%d 時間</strong>有効で、1回のみ使用できます。ボタンが開かない場合は、下のリンクをブラウザにコピーしてアクセスしてください。</p>`,
+			escName, expiresHours,
+		)
+		footer := "この登録に心当たりがない場合は、このメールを無視してください。"
+		htmlBody = renderBrandedLayout("ja", subject, "メール認証", "アカウントを有効化してください", body, "アカウントを有効化する", activateURL, footer)
+		textBody = fmt.Sprintf("%s さん\n\nCode & Cafe へのご登録ありがとうございます。以下のリンクからアカウントを有効化してください (%d時間有効、1回限り):\n%s\n\n心当たりがない場合は、このメールを無視してください。\n", name, expiresHours, activateURL)
+	default:
+		subject = "Kích hoạt tài khoản Code & Cafe của bạn"
+		body := fmt.Sprintf(
+			`<p style="margin:0 0 12px 0;">Chào <strong>%s</strong>,</p>`+
+				`<p style="margin:0 0 12px 0;">Cảm ơn bạn đã đăng ký tài khoản tại Code &amp; Cafe. Nhấn nút bên dưới để xác thực địa chỉ email và kích hoạt tài khoản của bạn.</p>`+
+				`<p style="margin:0 0 8px 0;">Liên kết kích hoạt này có hiệu lực trong <strong>%d giờ</strong> và chỉ dùng được một lần. Nếu nút không hoạt động, hãy sao chép liên kết bên dưới và dán vào trình duyệt.</p>`,
+			escName, expiresHours,
+		)
+		footer := "Nếu bạn không đăng ký tài khoản Code & Cafe, hãy bỏ qua email này."
+		htmlBody = renderBrandedLayout("vi", subject, "Xác thực email", "Kích hoạt tài khoản", body, "Kích hoạt tài khoản", activateURL, footer)
+		textBody = fmt.Sprintf("Chào %s,\n\nCảm ơn bạn đã đăng ký Code & Cafe. Nhấn liên kết sau để kích hoạt tài khoản của bạn (hiệu lực %d giờ, dùng 1 lần):\n%s\n\nNếu bạn không đăng ký tài khoản này, hãy bỏ qua email này.\n", name, expiresHours, activateURL)
+	}
+	return subject, htmlBody, textBody
+}
+
 // BuildPasswordResetEmail renders a localized password reset email for Code & Cafe.
 func BuildPasswordResetEmail(locale, displayName, resetURL string, expiresMinutes int) (subject, htmlBody, textBody string) {
 	lang := NormalizeLocale(locale)

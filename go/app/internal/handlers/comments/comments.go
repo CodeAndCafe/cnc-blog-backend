@@ -564,6 +564,9 @@ func createPostComment(w http.ResponseWriter, r *http.Request, st *state.AppStat
 		}
 		for i := range mentionedUsers {
 			mu := mentionedUsers[i]
+			if !mu.EmailVerified {
+				continue
+			}
 			if _, seen := notified[mu.ID]; !seen {
 				notified[mu.ID] = struct{}{}
 				pending = append(pending, notification.NotificationDoc{

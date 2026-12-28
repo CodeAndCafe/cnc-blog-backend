@@ -32,13 +32,17 @@ func CreatePasswordResetToken(ctx context.Context, q base.DBTX, userID uuid.UUID
 	return nil
 }
 
-// ConsumePasswordResetToken atomically marks a valid, unexpired, unused token as used and returns its userID.
-// Returns (uuid.Nil, nil) if the token does not exist, is already used, or is expired.
+// ConsumePasswordResetToken atomically marks a valid, unexpired, unused token for a verified user as used
+// and returns its userID. Returns (uuid.Nil, nil) if the token does not exist, belongs to an unverified user,
+// is already used, or is expired.
 func ConsumePasswordResetToken(ctx context.Context, q base.DBTX, tokenHash string, now time.Time) (uuid.UUID, *apperr.AppError) {
 	var userID uuid.UUID
 	err := q.QueryRow(
 		ctx,
-		"UPDATE password_reset_tokens SET used_at = $1 WHERE token_hash = $2 AND used_at IS NULL AND expires_at > $1 RETURNING user_id",
+		"UPDATE password_reset_tokens t SET used_at = $1 "+
+			"FROM users u "+
+			"WHERE t.user_id = u.id AND u.email_verified = TRUE AND t.token_hash = $2 AND t.used_at IS NULL AND t.expires_at > $1 "+
+			"RETURNING t.user_id",
 		now.UTC(), tokenHash,
 	).Scan(&userID)
 	if errors.Is(err, pgx.ErrNoRows) {

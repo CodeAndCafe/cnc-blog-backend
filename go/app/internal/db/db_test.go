@@ -83,7 +83,8 @@ func TestCreateLazyPoolValidatesURIsAndConfig(t *testing.T) {
 		t.Fatal("SchemaSQL still contains DEFAULT gen_random_uuid()")
 	}
 	for _, tbl := range []string{
-		"users", "posts", "blogs", "cvs", "interviews", "comments", "notifications",
+		"users", "password_reset_tokens", "email_verification_tokens",
+		"posts", "blogs", "cvs", "interviews", "comments", "notifications",
 		"chat_conversations", "chat_members", "chat_messages", "chat_calls",
 		"chat_call_participants", "chat_attachments", "chat_message_reactions",
 	} {
@@ -92,7 +93,8 @@ func TestCreateLazyPoolValidatesURIsAndConfig(t *testing.T) {
 		}
 	}
 	for _, tbl := range []string{
-		"users", "posts", "blogs", "interviews", "comments", "notifications",
+		"users", "password_reset_tokens", "email_verification_tokens",
+		"posts", "blogs", "interviews", "comments", "notifications",
 		"chat_conversations", "chat_messages", "chat_calls", "chat_attachments",
 	} {
 		wantAlter := fmt.Sprintf("ALTER TABLE %s ALTER COLUMN id SET DEFAULT cnc_uuidv7();", tbl)
@@ -100,11 +102,27 @@ func TestCreateLazyPoolValidatesURIsAndConfig(t *testing.T) {
 			t.Errorf("SchemaSQL missing %q", wantAlter)
 		}
 	}
+	for _, wantFrag := range []string{
+		"ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT TRUE;",
+		"ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMPTZ;",
+		"ALTER TABLE users ALTER COLUMN email_verified SET DEFAULT FALSE;",
+		"idx_email_verification_tokens_user_active",
+	} {
+		if !strings.Contains(SchemaSQL, wantFrag) {
+			t.Errorf("SchemaSQL missing %q", wantFrag)
+		}
+	}
 	if !strings.Contains(SchemaSQL, "CREATE UNIQUE INDEX idx_posts_slug_active ON posts (slug) WHERE deleted = FALSE;") {
 		t.Fatal("SchemaSQL missing UNIQUE idx_posts_slug_active")
 	}
 	if strings.Contains(SchemaSQL, "CREATE INDEX IF NOT EXISTS idx_posts_slug_active") {
 		t.Fatal("SchemaSQL still contains non-unique idx_posts_slug_active")
+	}
+	if !strings.Contains(SchemaSQL, "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS reply_to_message_id UUID REFERENCES chat_messages(id) ON DELETE SET NULL;") {
+		t.Fatal("SchemaSQL missing idempotent reply_to_message_id ALTER TABLE")
+	}
+	if !strings.Contains(SchemaSQL, "CREATE INDEX IF NOT EXISTS idx_chat_messages_reply_to ON chat_messages (reply_to_message_id) WHERE reply_to_message_id IS NOT NULL;") {
+		t.Fatal("SchemaSQL missing partial idx_chat_messages_reply_to index")
 	}
 }
 
@@ -192,8 +210,11 @@ func TestEnsureSchemaMigratesUUIDv4ToV7Idempotently(t *testing.T) {
 	convDM := uuid.MustParse("550e8400-e29b-41d4-a716-446655440061")
 	convGrp := uuid.MustParse("c0c0a111-0001-4000-8000-000000000201")
 	m1 := uuid.MustParse("550e8400-e29b-41d4-a716-446655440071")
+	m2 := uuid.MustParse("550e8400-e29b-41d4-a716-446655440072")
 	call1 := uuid.MustParse("550e8400-e29b-41d4-a716-446655440081")
 	att1 := uuid.MustParse("550e8400-e29b-41d4-a716-446655440091")
+	prt1 := uuid.MustParse("550e8400-e29b-41d4-a716-4466554400a1")
+	evt1 := uuid.MustParse("550e8400-e29b-41d4-a716-4466554400b1")
 
 	tsU1 := time.Date(2025, 11, 1, 10, 0, 0, 123_000_000, time.UTC)
 	tsU2 := time.Date(2025, 11, 1, 11, 0, 0, 456_000_000, time.UTC)
@@ -206,8 +227,11 @@ func TestEnsureSchemaMigratesUUIDv4ToV7Idempotently(t *testing.T) {
 	tsConvDM := time.Date(2025, 11, 6, 14, 0, 0, 666_000_000, time.UTC)
 	tsConvGrp := time.Date(2025, 11, 6, 14, 10, 0, 777_000_000, time.UTC)
 	tsM1 := time.Date(2025, 11, 7, 15, 0, 0, 888_000_000, time.UTC)
+	tsM2 := time.Date(2025, 11, 7, 15, 1, 0, 111_000_000, time.UTC)
 	tsCall1 := time.Date(2025, 11, 8, 16, 0, 0, 999_000_000, time.UTC)
 	tsAtt1 := time.Date(2025, 11, 7, 15, 0, 1, 123_000_000, time.UTC)
+	tsPrt1 := time.Date(2025, 11, 9, 10, 0, 0, 321_000_000, time.UTC)
+	tsEvt1 := time.Date(2025, 11, 9, 11, 0, 0, 654_000_000, time.UTC)
 
 	seedExec := func(sqlStmt string, args ...any) {
 		t.Helper()
@@ -240,6 +264,8 @@ func TestEnsureSchemaMigratesUUIDv4ToV7Idempotently(t *testing.T) {
 		convDM, u1, tsConvDM, u2, convGrp, tsConvGrp)
 	seedExec(`INSERT INTO chat_messages (id, conversation_id, sender_id, sender_username, sender_full_name, sender_avatar_url, content, shared_post_id, created_at) VALUES ($1, $2, $3, 'mig_user_a', 'Old Name', 'https://stale.example/m1.png', 'hello', $4, $5)`,
 		m1, convDM, u1, p1, tsM1)
+	seedExec(`INSERT INTO chat_messages (id, conversation_id, sender_id, sender_username, sender_full_name, sender_avatar_url, content, reply_to_message_id, created_at) VALUES ($1, $2, $3, 'mig_user_b', 'User B', '', 'reply hello', $4, $5)`,
+		m2, convDM, u2, m1, tsM2)
 	seedExec(`INSERT INTO chat_calls (id, conversation_id, room_name, call_type, status, initiator_id, started_at, created_at, updated_at) VALUES ($1, $2, $3, 'video', 'ended', $4, $5, $5, $5)`,
 		call1, convGrp, "cnc-call-"+call1.String(), u1, tsCall1)
 	seedExec(`INSERT INTO chat_call_participants (call_id, user_id, state, joined_at, updated_at) VALUES ($1, $2, 'joined', $3, $3), ($1, $4, 'missed', NULL, $3)`,
@@ -248,6 +274,10 @@ func TestEnsureSchemaMigratesUUIDv4ToV7Idempotently(t *testing.T) {
 		att1, convDM, m1, u1, tsAtt1)
 	seedExec(`INSERT INTO chat_message_reactions (message_id, user_id, emoji, created_at) VALUES ($1, $2, '🔥', $3)`,
 		m1, u2, tsM1)
+	seedExec(`INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at, created_at) VALUES ($1, $2, 'mig_prt_hash', $3, $4)`,
+		prt1, u1, tsPrt1.Add(30*time.Minute), tsPrt1)
+	seedExec(`INSERT INTO email_verification_tokens (id, user_id, token_hash, expires_at, created_at) VALUES ($1, $2, 'mig_evt_hash', $3, $4)`,
+		evt1, u2, tsEvt1.Add(24*time.Hour), tsEvt1)
 
 	// 3. First EnsureSchema pass executes the v4 -> v7 data migration.
 	if err := EnsureSchema(ctx, conn); err != nil {
@@ -348,10 +378,18 @@ func TestEnsureSchemaMigratesUUIDv4ToV7Idempotently(t *testing.T) {
 	}
 
 	var newM1, mConv, mSender, mSharedPost uuid.UUID
-	if err := conn.QueryRow(ctx, `SELECT id, conversation_id, sender_id, shared_post_id, sender_avatar_url FROM chat_messages`).Scan(&newM1, &mConv, &mSender, &mSharedPost, &syncedM1Avatar); err != nil {
-		t.Fatalf("query chat_messages: %v", err)
+	if err := conn.QueryRow(ctx, `SELECT id, conversation_id, sender_id, shared_post_id, sender_avatar_url FROM chat_messages WHERE content = 'hello'`).Scan(&newM1, &mConv, &mSender, &mSharedPost, &syncedM1Avatar); err != nil {
+		t.Fatalf("query chat_messages m1: %v", err)
 	}
 	assertV7("m1", m1, newM1, tsM1)
+	var newM2, m2ReplyTo uuid.UUID
+	if err := conn.QueryRow(ctx, `SELECT id, reply_to_message_id FROM chat_messages WHERE content = 'reply hello'`).Scan(&newM2, &m2ReplyTo); err != nil {
+		t.Fatalf("query chat_messages m2: %v", err)
+	}
+	assertV7("m2", m2, newM2, tsM2)
+	if m2ReplyTo != newM1 {
+		t.Fatalf("m2.reply_to_message_id = %s, want %s", m2ReplyTo, newM1)
+	}
 	if syncedU1Avatar != customAvatarA || syncedIvAvatar != customAvatarA || syncedC1Avatar != customAvatarA || syncedM1Avatar != customAvatarA || syncedC2Avatar != customAvatarB || syncedN1Avatar != customAvatarB {
 		t.Fatalf("avatar backfill mismatch: u1=%q iv=%q c1=%q m1=%q c2=%q n1=%q", syncedU1Avatar, syncedIvAvatar, syncedC1Avatar, syncedM1Avatar, syncedC2Avatar, syncedN1Avatar)
 	}
@@ -417,10 +455,28 @@ func TestEnsureSchemaMigratesUUIDv4ToV7Idempotently(t *testing.T) {
 		t.Fatalf("chat_message_reactions count=%d err=%v", reactionCount, err)
 	}
 
-	// Verify all 30 FKs are restored cleanly in temp schema.
+	var newPrt1, prtUser uuid.UUID
+	if err := conn.QueryRow(ctx, `SELECT id, user_id FROM password_reset_tokens WHERE token_hash = 'mig_prt_hash'`).Scan(&newPrt1, &prtUser); err != nil {
+		t.Fatalf("query password_reset_tokens: %v", err)
+	}
+	assertV7("prt1", prt1, newPrt1, tsPrt1)
+	if prtUser != newU1 {
+		t.Fatalf("password_reset_tokens.user_id = %s, want %s", prtUser, newU1)
+	}
+
+	var newEvt1, evtUser uuid.UUID
+	if err := conn.QueryRow(ctx, `SELECT id, user_id FROM email_verification_tokens WHERE token_hash = 'mig_evt_hash'`).Scan(&newEvt1, &evtUser); err != nil {
+		t.Fatalf("query email_verification_tokens: %v", err)
+	}
+	assertV7("evt1", evt1, newEvt1, tsEvt1)
+	if evtUser != newU2 {
+		t.Fatalf("email_verification_tokens.user_id = %s, want %s", evtUser, newU2)
+	}
+
+	// Verify all 32 FKs are restored cleanly in temp schema.
 	var fkCount int
-	if err := conn.QueryRow(ctx, `SELECT count(*) FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND con.contype = 'f'`).Scan(&fkCount); err != nil || fkCount != 30 {
-		t.Fatalf("FK count = %d (err=%v), want 30", fkCount, err)
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND con.contype = 'f'`).Scan(&fkCount); err != nil || fkCount != 32 {
+		t.Fatalf("FK count = %d (err=%v), want 32", fkCount, err)
 	}
 
 	// Verify column default cnc_uuidv7() produces a v7 UUID when inserting without explicit id.
@@ -455,7 +511,124 @@ func TestEnsureSchemaMigratesUUIDv4ToV7Idempotently(t *testing.T) {
 	checkSame("n1", `SELECT id FROM notifications LIMIT 1`, newN1)
 	checkSame("convDM", `SELECT id FROM chat_conversations WHERE kind = 'direct'`, newConvDM)
 	checkSame("convGrp", `SELECT id FROM chat_conversations WHERE kind = 'group'`, newConvGrp)
-	checkSame("m1", `SELECT id FROM chat_messages LIMIT 1`, newM1)
+	checkSame("m1", `SELECT id FROM chat_messages WHERE content = 'hello'`, newM1)
+	checkSame("m2", `SELECT id FROM chat_messages WHERE content = 'reply hello'`, newM2)
+	checkSame("m2.reply_to_message_id", `SELECT reply_to_message_id FROM chat_messages WHERE content = 'reply hello'`, newM1)
 	checkSame("call1", `SELECT id FROM chat_calls LIMIT 1`, newCall1)
 	checkSame("att1", `SELECT id FROM chat_attachments LIMIT 1`, newAtt1)
+	checkSame("prt1", `SELECT id FROM password_reset_tokens WHERE token_hash = 'mig_prt_hash'`, newPrt1)
+	checkSame("evt1", `SELECT id FROM email_verification_tokens WHERE token_hash = 'mig_evt_hash'`, newEvt1)
+}
+
+func TestEnsureSchemaEmailVerifiedMigrationPreservesExistingUsers(t *testing.T) {
+	dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
+	if dbURL == "" {
+		dbURL = "postgres://cnc_blog:cnc_blog_pw@127.0.0.1:54329/cnc_blog?connect_timeout=2"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	pool, err := CreateLazyPool(ctx, dbURL)
+	if err != nil {
+		t.Skipf("skipping live PostgreSQL migration test (pool config): %v", err)
+	}
+	t.Cleanup(func() { pool.Close() })
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Skipf("skipping live PostgreSQL migration test (DB unreachable): %v", err)
+	}
+
+	var one int
+	if err := conn.QueryRow(ctx, "SELECT 1").Scan(&one); err != nil {
+		conn.Release()
+		t.Skipf("skipping live PostgreSQL migration test (ping failed): %v", err)
+	}
+
+	tmpSchema := fmt.Sprintf("test_email_verified_mig_%d", time.Now().UnixNano())
+	t.Cleanup(func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanCancel()
+		_, _ = conn.Exec(cleanCtx, "SET search_path TO public")
+		_, _ = conn.Exec(cleanCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", tmpSchema))
+		conn.Release()
+	})
+
+	if _, err := conn.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %s", tmpSchema)); err != nil {
+		t.Fatalf("create temp schema: %v", err)
+	}
+	if _, err := conn.Exec(ctx, fmt.Sprintf("SET search_path TO %s", tmpSchema)); err != nil {
+		t.Fatalf("set search_path: %v", err)
+	}
+
+	// Simulate a pre-migration production users table without email_verified columns.
+	legacyCreatedAt := time.Date(2025, 6, 15, 8, 30, 0, 0, time.UTC)
+	legacyUserID := uuid.Must(uuid.NewV7())
+	if _, err := conn.Exec(ctx, `
+		CREATE TABLE users (
+			id UUID PRIMARY KEY,
+			username TEXT NOT NULL,
+			email TEXT UNIQUE NOT NULL,
+			password TEXT,
+			full_name TEXT NOT NULL DEFAULT '',
+			date_of_birth TEXT,
+			avatar_image_url TEXT,
+			auth_provider TEXT DEFAULT 'local',
+			auth_provider_id TEXT,
+			is_sso_user BOOLEAN NOT NULL DEFAULT FALSE,
+			last_seen_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			version INTEGER NOT NULL DEFAULT 0
+		);
+	`); err != nil {
+		t.Fatalf("create legacy users table: %v", err)
+	}
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO users (id, username, email, full_name, created_at, updated_at) VALUES ($1, 'legacy_prod_user', 'legacy@codeandcafe.com', 'Legacy User', $2, $2)`,
+		legacyUserID, legacyCreatedAt,
+	); err != nil {
+		t.Fatalf("seed legacy user: %v", err)
+	}
+
+	// Run EnsureSchema migration #1.
+	if err := EnsureSchema(ctx, conn); err != nil {
+		t.Fatalf("EnsureSchema #1 failed: %v", err)
+	}
+
+	var legacyVerified bool
+	var legacyVerifiedAt *time.Time
+	if err := conn.QueryRow(ctx, `SELECT email_verified, email_verified_at FROM users WHERE id = $1`, legacyUserID).Scan(&legacyVerified, &legacyVerifiedAt); err != nil {
+		t.Fatalf("query legacy user: %v", err)
+	}
+	if !legacyVerified {
+		t.Fatal("existing production user must stay email_verified = TRUE after migration")
+	}
+	if legacyVerifiedAt == nil || !legacyVerifiedAt.UTC().Equal(legacyCreatedAt) {
+		t.Fatalf("expected legacy email_verified_at = %v, got %v", legacyCreatedAt, legacyVerifiedAt)
+	}
+
+	// Inserting a new user omitting email_verified must default to FALSE.
+	var newVerified bool
+	var newVerifiedAt *time.Time
+	if err := conn.QueryRow(ctx,
+		`INSERT INTO users (username, email) VALUES ('fresh_local_user', 'fresh@codeandcafe.com') RETURNING email_verified, email_verified_at`,
+	).Scan(&newVerified, &newVerifiedAt); err != nil {
+		t.Fatalf("insert fresh user: %v", err)
+	}
+	if newVerified || newVerifiedAt != nil {
+		t.Fatalf("new user default expected (false, nil), got (%v, %v)", newVerified, newVerifiedAt)
+	}
+
+	// Re-running EnsureSchema must preserve both legacy verified and fresh unverified rows.
+	if err := EnsureSchema(ctx, conn); err != nil {
+		t.Fatalf("EnsureSchema #2 failed: %v", err)
+	}
+	if err := conn.QueryRow(ctx, `SELECT email_verified FROM users WHERE username = 'legacy_prod_user'`).Scan(&legacyVerified); err != nil || !legacyVerified {
+		t.Fatalf("legacy user after rerun: verified=%v err=%v", legacyVerified, err)
+	}
+	if err := conn.QueryRow(ctx, `SELECT email_verified, email_verified_at FROM users WHERE username = 'fresh_local_user'`).Scan(&newVerified, &newVerifiedAt); err != nil || newVerified || newVerifiedAt != nil {
+		t.Fatalf("fresh user after rerun: verified=%v verifiedAt=%v err=%v", newVerified, newVerifiedAt, err)
+	}
 }

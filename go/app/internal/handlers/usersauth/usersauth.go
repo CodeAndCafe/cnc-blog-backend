@@ -41,7 +41,7 @@ const (
 	connectSIDClearProd = "connect.sid=cleared; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure"
 )
 
-// RegisterRoutes registers all 7 /api/users* and /auth/* routes (normalized to lowercase by ExpressApp)
+// RegisterRoutes registers all /api/users*, /api/auth/*, and /auth/* routes (normalized to lowercase by ExpressApp)
 // onto mux. Go 1.22+ ServeMux automatically dispatches HEAD requests to GET patterns.
 func RegisterRoutes(mux *http.ServeMux, st *state.AppState) {
 	mux.HandleFunc("POST /api/users", func(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +49,18 @@ func RegisterRoutes(mux *http.ServeMux, st *state.AppState) {
 	})
 	mux.HandleFunc("POST /api/users/login", func(w http.ResponseWriter, r *http.Request) {
 		login(w, r, st)
+	})
+	mux.HandleFunc("POST /api/users/verify-email", func(w http.ResponseWriter, r *http.Request) {
+		verifyEmail(w, r, st)
+	})
+	mux.HandleFunc("POST /api/auth/verify-email", func(w http.ResponseWriter, r *http.Request) {
+		verifyEmail(w, r, st)
+	})
+	mux.HandleFunc("POST /api/users/resend-verification", func(w http.ResponseWriter, r *http.Request) {
+		resendVerification(w, r, st)
+	})
+	mux.HandleFunc("POST /api/auth/resend-verification", func(w http.ResponseWriter, r *http.Request) {
+		resendVerification(w, r, st)
 	})
 	mux.HandleFunc("POST /api/users/forgot-password", func(w http.ResponseWriter, r *http.Request) {
 		forgotPassword(w, r, st)
@@ -227,6 +239,11 @@ func register(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 		appErr.WriteResponse(w)
 		return
 	}
+	confirmPassword, okConfirm := rawConfirmPassword.(string)
+	if !okConfirm || confirmPassword != password {
+		apperr.StatusMessage(http.StatusBadRequest, "Passwords do not match").WriteResponse(w)
+		return
+	}
 	fullName, appErr := valueToMongooseString(rawFullName, hasFullName, "fullName")
 	if appErr != nil {
 		appErr.WriteResponse(w)
@@ -243,12 +260,85 @@ func register(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 		return
 	}
 
-	existing, appErr := user.FindByUsername(r.Context(), st.DB, username)
+	username = strings.TrimSpace(username)
+	if !isValidRegistrationUsername(username) {
+		apperr.StatusMessage(http.StatusBadRequest, "Username must be 2 to 32 characters and use only letters, numbers, dots, underscores, or hyphens").WriteResponse(w)
+		return
+	}
+	if isReservedRegistrationUsername(username) {
+		apperr.StatusMessage(http.StatusBadRequest, "This username is reserved and cannot be used").WriteResponse(w)
+		return
+	}
+
+	normalizedEmail, emailOK := normalizeAndValidateEmail(email)
+	if !emailOK {
+		apperr.StatusMessage(http.StatusBadRequest, "Please enter a valid email address").WriteResponse(w)
+		return
+	}
+
+	if len(password) < minPasswordLength {
+		apperr.StatusMessage(http.StatusBadRequest, "Password must be at least 6 characters").WriteResponse(w)
+		return
+	}
+	if len(password) > maxPasswordLength {
+		apperr.StatusMessage(http.StatusBadRequest, "Password is too long").WriteResponse(w)
+		return
+	}
+
+	fullName = strings.TrimSpace(fullName)
+	if fullName == "" || len([]rune(fullName)) > 120 {
+		apperr.StatusMessage(http.StatusBadRequest, "Full name must be between 1 and 120 characters").WriteResponse(w)
+		return
+	}
+	dateOfBirth = strings.TrimSpace(dateOfBirth)
+	if dateOfBirth == "" || len(dateOfBirth) > 64 {
+		apperr.StatusMessage(http.StatusBadRequest, "Invalid date of birth").WriteResponse(w)
+		return
+	}
+	cleanAvatarURL := user.SanitizeImageURL(avatarImageURL)
+	if cleanAvatarURL == "" {
+		apperr.StatusMessage(http.StatusBadRequest, "Invalid avatar image URL").WriteResponse(w)
+		return
+	}
+
+	if st == nil || st.DB == nil {
+		apperr.Internal("Database is not initialized").WriteResponse(w)
+		return
+	}
+
+	// Clean up expired (>24h) unverified accounts holding this username or email (anti-squatting).
+	cutoff := time.Now().UTC().Add(-emailVerificationTTL)
+	if _, cleanupErr := user.DeleteExpiredUnverifiedUserByUsernameOrEmail(r.Context(), st.DB, username, normalizedEmail, cutoff); cleanupErr != nil {
+		cleanupErr.WriteResponse(w)
+		return
+	}
+
+	existingByEmail, appErr := user.FindByEmailCaseInsensitive(r.Context(), st.DB, normalizedEmail)
 	if appErr != nil {
 		appErr.WriteResponse(w)
 		return
 	}
-	if existing != nil {
+	if existingByEmail != nil {
+		if !existingByEmail.EmailVerified {
+			apperr.WriteExpressJSON(w, http.StatusConflict, verificationRequiredErrorResponse{
+				Status:               http.StatusConflict,
+				Code:                 codeEmailNotVerified,
+				RequiresVerification: true,
+				Email:                maskEmail(existingByEmail.Email),
+				Message:              "This email is already registered and waiting for activation. Please check your inbox or resend the activation email.",
+			})
+			return
+		}
+		apperr.StatusMessage(http.StatusConflict, "Email is already registered!").WriteResponse(w)
+		return
+	}
+
+	existingByUsername, appErr := user.FindByUsernameCaseInsensitive(r.Context(), st.DB, username)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	if existingByUsername != nil {
 		apperr.StatusMessage(http.StatusBadRequest, "User already registered!").WriteResponse(w)
 		return
 	}
@@ -262,20 +352,22 @@ func register(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 	now := time.Now().UTC()
 	localProvider := "local"
 	userDoc := user.UserDoc{
-		ID:             base.GenerateUUID(),
-		Username:       username,
-		Email:          email,
-		Password:       &hashedPassword,
-		FullName:       fullName,
-		DateOfBirth:    &dateOfBirth,
-		AvatarImageURL: &avatarImageURL,
-		AuthProvider:   &localProvider,
-		AuthProviderID: nil,
-		IsSSOUser:      false,
-		LastSeenAt:     nil,
-		CreatedAt:      now,
-		UpdatedAt:      now,
-		Version:        0,
+		ID:              base.GenerateUUID(),
+		Username:        username,
+		Email:           normalizedEmail,
+		Password:        &hashedPassword,
+		FullName:        fullName,
+		DateOfBirth:     &dateOfBirth,
+		AvatarImageURL:  &cleanAvatarURL,
+		AuthProvider:    &localProvider,
+		AuthProviderID:  nil,
+		IsSSOUser:       false,
+		EmailVerified:   false,
+		EmailVerifiedAt: nil,
+		LastSeenAt:      nil,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+		Version:         0,
 	}
 
 	if appErr := userDoc.Insert(r.Context(), st.DB); appErr != nil {
@@ -283,10 +375,23 @@ func register(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 		return
 	}
 
-	sendWelcomeEmailAsync(st, resolveRequestLocale(body, r), userDoc.Email, userDoc.FullName, userDoc.Username)
+	verificationSent, sendErr := issueAndSendActivationEmail(r.Context(), st, &userDoc, resolveRequestLocale(body, r))
+	if sendErr != nil {
+		rollbackCtx, rollbackCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if rbErr := user.DeleteUnverifiedByID(rollbackCtx, st.DB, userDoc.ID); rbErr != nil {
+			slog.Error("Failed to roll back unverified user after activation email error", "userId", userDoc.ID.String(), "error", rbErr)
+		}
+		rollbackCancel()
+		sendErr.WriteResponse(w)
+		return
+	}
 
-	apperr.WriteExpressJSON(w, http.StatusCreated, messageResponse{
-		Message: "User registered successfully",
+	apperr.WriteExpressJSON(w, http.StatusCreated, registerResponse{
+		Message:              "Registration successful. Please check your email to activate your account.",
+		RequiresVerification: true,
+		Email:                userDoc.Email,
+		VerificationSent:     verificationSent,
+		ExpiresInHours:       emailVerificationTTLHours,
 	})
 }
 
@@ -323,7 +428,7 @@ func login(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 		return
 	}
 
-	u, appErr := user.FindByUsername(r.Context(), st.DB, username)
+	u, appErr := user.FindByUsernameCaseInsensitive(r.Context(), st.DB, strings.TrimSpace(username))
 	if appErr != nil {
 		appErr.WriteResponse(w)
 		return
@@ -338,27 +443,38 @@ func login(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 		return
 	}
 
-	if middleware.VerifyPassword(password, *u.Password) {
-		token, appErr := middleware.SignJWT(middleware.JwtUser{
-			Username: u.Username,
-			Email:    u.Email,
-			ID:       u.ID,
-		}, st.Config.AccessTokenSecret)
-		if appErr != nil {
-			appErr.WriteResponse(w)
-			return
-		}
-		if st != nil {
-			redisclient.Delete(r.Context(), st.Redis, redisclient.KeyRateLimit("login:acct", normUser))
-		}
-		apperr.WriteExpressJSON(w, http.StatusOK, loginResponse{
-			Token:  token,
-			UserID: u.ID,
+	if !middleware.VerifyPassword(password, *u.Password) {
+		apperr.StatusMessage(http.StatusUnauthorized, "Username or password is not valid").WriteResponse(w)
+		return
+	}
+
+	if !u.EmailVerified {
+		apperr.WriteExpressJSON(w, http.StatusForbidden, verificationRequiredErrorResponse{
+			Status:               http.StatusForbidden,
+			Code:                 codeEmailNotVerified,
+			RequiresVerification: true,
+			Email:                maskEmail(u.Email),
+			Message:              "Please activate your account via the link sent to your email before signing in.",
 		})
 		return
 	}
 
-	apperr.StatusMessage(http.StatusUnauthorized, "Username or password is not valid").WriteResponse(w)
+	token, appErr := middleware.SignJWT(middleware.JwtUser{
+		Username: u.Username,
+		Email:    u.Email,
+		ID:       u.ID,
+	}, st.Config.AccessTokenSecret)
+	if appErr != nil {
+		appErr.WriteResponse(w)
+		return
+	}
+	if st != nil {
+		redisclient.Delete(r.Context(), st.Redis, redisclient.KeyRateLimit("login:acct", normUser))
+	}
+	apperr.WriteExpressJSON(w, http.StatusOK, loginResponse{
+		Token:  token,
+		UserID: u.ID,
+	})
 }
 
 type profileResponse struct {
@@ -367,6 +483,7 @@ type profileResponse struct {
 	ID             uuid.UUID `json:"id"`
 	FullName       string    `json:"fullName,omitempty"`
 	AvatarImageURL string    `json:"avatarImageUrl,omitempty"`
+	EmailVerified  bool      `json:"emailVerified"`
 }
 
 // GET /api/Users/Profile (validateTokenHandler + UserController.profile).
@@ -377,17 +494,19 @@ func profile(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 		return
 	}
 	resp := profileResponse{
-		Username: authUser.Username,
-		Email:    authUser.Email,
-		ID:       authUser.ID,
+		Username:      authUser.Username,
+		Email:         authUser.Email,
+		ID:            authUser.ID,
+		EmailVerified: false,
 	}
 	if st != nil && st.DB != nil {
 		ctx := r.Context()
-		if cached, ok := redisclient.GetJSON[redisclient.CachedUserProfile](ctx, st.Redis, redisclient.KeyUserProfile(authUser.ID)); ok {
+		if cached, ok := redisclient.GetJSON[redisclient.CachedUserProfile](ctx, st.Redis, redisclient.KeyUserProfile(authUser.ID)); ok && cached.EmailVerified != nil {
 			resp.Username = cached.Username
 			resp.Email = cached.Email
 			resp.FullName = strings.TrimSpace(cached.FullName)
 			resp.AvatarImageURL = user.SanitizeImageURL(cached.AvatarImageURL)
+			resp.EmailVerified = *cached.EmailVerified
 		} else if u, findErr := user.FindByID(ctx, st.DB, authUser.ID); findErr == nil && u != nil {
 			resp.Username = u.Username
 			resp.Email = u.Email
@@ -395,12 +514,15 @@ func profile(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 			if u.AvatarImageURL != nil {
 				resp.AvatarImageURL = user.SanitizeImageURL(*u.AvatarImageURL)
 			}
+			resp.EmailVerified = u.EmailVerified
+			verified := u.EmailVerified
 			redisclient.SetJSON(ctx, st.Redis, redisclient.KeyUserProfile(u.ID), redisclient.CachedUserProfile{
 				ID:             u.ID,
 				Username:       u.Username,
 				Email:          u.Email,
 				FullName:       resp.FullName,
 				AvatarImageURL: resp.AvatarImageURL,
+				EmailVerified:  &verified,
 			}, redisclient.TTLUserProfile)
 		}
 	}
@@ -1163,7 +1285,9 @@ func rauthyCallback(w http.ResponseWriter, r *http.Request, st *state.AppState) 
 	var jwtUser middleware.JwtUser
 	if existing == nil {
 		finalUsername := prof.username
-		if found, err := user.FindByUsername(r.Context(), st.DB, finalUsername); err == nil && found != nil {
+		if isReservedRegistrationUsername(finalUsername) {
+			finalUsername = "user_" + base.UUIDRandomSuffix(base.GenerateUUID(), 6)
+		} else if found, err := user.FindByUsernameCaseInsensitive(r.Context(), st.DB, finalUsername); err == nil && found != nil {
 			finalUsername = finalUsername + "_" + base.UUIDRandomSuffix(base.GenerateUUID(), 6)
 		}
 
@@ -1179,25 +1303,28 @@ func rauthyCallback(w http.ResponseWriter, r *http.Request, st *state.AppState) 
 		}
 
 		now := time.Now().UTC()
+		verifiedAt := now
 		dob := "2000-01-01"
 		avatarURL := "https://api.dicebear.com/7.x/avataaars/svg?seed=" + finalUsername
 		provider := "rauthy"
 		providerID := prof.profileID
 		newUser := user.UserDoc{
-			ID:             base.GenerateUUID(),
-			Username:       finalUsername,
-			Email:          prof.email,
-			Password:       &hashedPassword,
-			FullName:       prof.fullName,
-			DateOfBirth:    &dob,
-			AvatarImageURL: &avatarURL,
-			AuthProvider:   &provider,
-			AuthProviderID: &providerID,
-			IsSSOUser:      true,
-			LastSeenAt:     nil,
-			CreatedAt:      now,
-			UpdatedAt:      now,
-			Version:        0,
+			ID:              base.GenerateUUID(),
+			Username:        finalUsername,
+			Email:           strings.ToLower(strings.TrimSpace(prof.email)),
+			Password:        &hashedPassword,
+			FullName:        prof.fullName,
+			DateOfBirth:     &dob,
+			AvatarImageURL:  &avatarURL,
+			AuthProvider:    &provider,
+			AuthProviderID:  &providerID,
+			IsSSOUser:       true,
+			EmailVerified:   true,
+			EmailVerifiedAt: &verifiedAt,
+			LastSeenAt:      nil,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+			Version:         0,
 		}
 
 		if appErr := newUser.Insert(r.Context(), st.DB); appErr != nil {
@@ -1214,21 +1341,32 @@ func rauthyCallback(w http.ResponseWriter, r *http.Request, st *state.AppState) 
 			ID:       newUser.ID,
 		}
 	} else {
-		shouldLinkRauthy := existing.AuthProvider == nil ||
-			*existing.AuthProvider == "" ||
-			*existing.AuthProvider == "authentik" ||
-			*existing.AuthProvider == "local"
-		var setProvider *user.SSOProviderLink
-		if shouldLinkRauthy {
-			setProvider = &user.SSOProviderLink{
-				Provider:   "rauthy",
-				ProviderID: prof.profileID,
+		if !existing.EmailVerified {
+			// Pre-account-takeover defense: clear any unverified local password and pending tokens
+			// before promoting this account to verified SSO ownership.
+			if appErr := user.UpgradeUnverifiedUserToSSO(r.Context(), st.DB, existing.ID, prof.fullName, "rauthy", prof.profileID); appErr != nil {
+				slog.Error("Rauthy SSO unverified account upgrade failed", "error", appErr)
+				respondClearedErr(appErr)
+				return
 			}
-		}
-		if appErr := user.UpdateSSOLogin(r.Context(), st.DB, existing.ID, prof.fullName, setProvider); appErr != nil {
-			slog.Error("Rauthy SSO user update failed", "error", appErr)
-			respondClearedErr(appErr)
-			return
+			sendWelcomeEmailAsync(st, resolveRequestLocale(nil, r), existing.Email, prof.fullName, existing.Username)
+		} else {
+			shouldLinkRauthy := existing.AuthProvider == nil ||
+				*existing.AuthProvider == "" ||
+				*existing.AuthProvider == "authentik" ||
+				*existing.AuthProvider == "local"
+			var setProvider *user.SSOProviderLink
+			if shouldLinkRauthy {
+				setProvider = &user.SSOProviderLink{
+					Provider:   "rauthy",
+					ProviderID: prof.profileID,
+				}
+			}
+			if appErr := user.UpdateSSOLogin(r.Context(), st.DB, existing.ID, prof.fullName, setProvider); appErr != nil {
+				slog.Error("Rauthy SSO user update failed", "error", appErr)
+				respondClearedErr(appErr)
+				return
+			}
 		}
 		if st.Redis != nil {
 			redisclient.Delete(

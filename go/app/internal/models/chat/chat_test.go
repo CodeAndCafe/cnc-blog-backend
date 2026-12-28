@@ -1,8 +1,10 @@
 package chat
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
@@ -343,14 +346,17 @@ func TestSanitizeAttachmentFilenameAndClassifyKindEnforceSafety(t *testing.T) {
 		{"image/jpeg", "image"},
 		{"IMAGE/PNG; charset=binary", "image"},
 		{"image/avif", "image"},
+		{"image/heic", "image"},
+		{"image/heif", "image"},
 		{"image/svg+xml", "file"},
 		{"video/mp4", "video"},
 		{`VIDEO/WEBM; codecs="vp9"`, "video"},
 		{"video/quicktime", "video"},
 		{"video/ogg", "video"},
 		{"video/x-m4v", "video"},
+		{"video/3gpp", "video"},
+		{"video/x-matroska", "video"},
 		{"video/x-msvideo", "file"},
-		{"video/x-matroska", "file"},
 		{"audio/mpeg", "audio"},
 		{"audio/wav", "audio"},
 		{"application/pdf", "file"},
@@ -428,9 +434,12 @@ func TestAttachmentMessagePreviewUsesVietnameseWithoutEmOrEnDashes(t *testing.T)
 		{MakeAttachmentMessagePreview("", []ChatAttachmentInsert{img("a.png"), img("b.png")}), "Đã gửi 2 hình ảnh"},
 		{MakeAttachmentMessagePreview("", []ChatAttachmentInsert{vid("demo.mp4")}), "Đã gửi một video"},
 		{MakeAttachmentMessagePreview("", []ChatAttachmentInsert{vid("clip1.mp4"), vid("clip2.webm")}), "Đã gửi 2 video"},
+		{MakeAttachmentMessagePreview("", []ChatAttachmentInsert{img("a.png"), vid("clip1.mp4")}), "Đã gửi 1 hình ảnh và 1 video"},
+		{MakeAttachmentMessagePreview("", []ChatAttachmentInsert{img("a.png"), img("b.heic"), vid("clip1.mkv")}), "Đã gửi 2 hình ảnh và 1 video"},
 		{MakeAttachmentMessagePreview("Xem clip này nhé", []ChatAttachmentInsert{vid("demo.mp4")}), "Xem clip này nhé"},
 		{MakeAttachmentMessagePreview("", []ChatAttachmentInsert{pdf("spec.pdf")}), "Đã gửi tệp: spec.pdf"},
 		{MakeAttachmentMessagePreview("", []ChatAttachmentInsert{img("a.png"), pdf("spec.pdf")}), "Đã gửi 2 tệp"},
+		{MakeAttachmentMessagePreview("", []ChatAttachmentInsert{img("a.png"), vid("clip.mp4"), pdf("spec.pdf")}), "Đã gửi 3 tệp"},
 		{MakeAttachmentMessagePreview("Xem file này nhé", []ChatAttachmentInsert{pdf("spec.pdf")}), "Xem file này nhé"},
 	}
 	for _, tc := range cases {
@@ -745,5 +754,392 @@ func TestJSONKeyOrderNonNilSlicesAndNoHTMLEscaping(t *testing.T) {
 	}
 	if !strings.Contains(string(rxRaw), `"userIds":[]`) {
 		t.Fatalf("unexpected reaction json: %s", string(rxRaw))
+	}
+}
+
+func TestReplyPreviewAndMessageViewReplySerialization(t *testing.T) {
+	dt := time.UnixMilli(1_764_694_766_000).UTC()
+	convID := uuidFromLow(10)
+	senderID := uuidFromLow(1)
+	replyTargetID := uuidFromLow(500)
+	replyMsgID := uuidFromLow(501)
+	att1ID := uuidFromLow(601)
+	att2ID := uuidFromLow(602)
+
+	// Plain message omits replyToMessageId and replyTo.
+	plainDoc := ChatMessageDoc{
+		ID:                   replyMsgID,
+		ConversationID:       convID,
+		SenderID:             senderID,
+		SenderUsername:       "hieulm",
+		SenderFullName:       "Hiếu Lương Minh",
+		Content:              "Plain msg",
+		SharedPostCategories: []string{},
+		CreatedAt:            dt,
+	}
+	plainJSON := mustMarshalMap(t, plainDoc.ToViewJSON())
+	if _, exists := plainJSON["replyToMessageId"]; exists {
+		t.Fatalf("expected replyToMessageId omitted when nil")
+	}
+	if _, exists := plainJSON["replyTo"]; exists {
+		t.Fatalf("expected replyTo omitted when nil")
+	}
+
+	// Text + multi-attachment quoted target.
+	mediaTarget := ChatMessageDoc{
+		ID:                   replyTargetID,
+		ConversationID:       convID,
+		SenderID:             senderID,
+		SenderUsername:       "hieulm",
+		SenderFullName:       "Hiếu Lương Minh",
+		SenderAvatarURL:      "javascript:alert(1)",
+		Content:              "Check this demo",
+		SharedPostCategories: []string{},
+		CreatedAt:            dt,
+	}
+	atts := []ChatAttachmentViewJSON{
+		{
+			ID:          att1ID,
+			FileName:    "demo.webm",
+			MimeType:    "video/webm",
+			SizeBytes:   2048,
+			Kind:        "video",
+			DownloadURL: fmt.Sprintf("/api/chat/attachments/%s/download", att1ID),
+		},
+		{
+			ID:          att2ID,
+			FileName:    "shot.heic",
+			MimeType:    "image/heic",
+			SizeBytes:   1024,
+			Kind:        "image",
+			DownloadURL: fmt.Sprintf("/api/chat/attachments/%s/download", att2ID),
+		},
+	}
+	preview := mediaTarget.ToReplyPreviewJSON(strPtr("Sếp Hiếu"), atts, "https://cdn.test/bucket")
+	previewMap := mustMarshalMap(t, preview)
+	if previewMap["id"] != replyTargetID.String() ||
+		previewMap["content"] != "Check this demo" ||
+		previewMap["createdAt"] != base.FormatJSISO(dt) ||
+		previewMap["attachmentCount"] != float64(2) {
+		t.Fatalf("unexpected media reply preview: %+v", previewMap)
+	}
+	if _, exists := previewMap["sticker"]; exists {
+		t.Fatalf("expected sticker omitted on media preview")
+	}
+	if _, exists := previewMap["sharedPostTitle"]; exists {
+		t.Fatalf("expected sharedPostTitle omitted on media preview")
+	}
+	pSender := previewMap["sender"].(map[string]any)
+	if pSender["nickname"] != "Sếp Hiếu" || pSender["avatarUrl"] != "" {
+		t.Fatalf("unexpected preview sender: %+v", pSender)
+	}
+	fa := previewMap["firstAttachment"].(map[string]any)
+	if fa["id"] != att1ID.String() || fa["fileName"] != "demo.webm" || fa["mimeType"] != "video/webm" ||
+		fa["kind"] != "video" || fa["downloadUrl"] != fmt.Sprintf("/api/chat/attachments/%s/download", att1ID) {
+		t.Fatalf("unexpected firstAttachment: %+v", fa)
+	}
+
+	// Sticker quoted target.
+	stickerTarget := ChatMessageDoc{
+		ID:                   uuidFromLow(502),
+		ConversationID:       convID,
+		SenderID:             senderID,
+		SenderUsername:       "hieulm",
+		SenderFullName:       "",
+		Content:              "",
+		SharedPostCategories: []string{},
+		StickerPackID:        strPtr("capybara"),
+		StickerID:            strPtr("coffee"),
+		CreatedAt:            dt,
+	}
+	stickerPreview := mustMarshalMap(t, stickerTarget.ToReplyPreviewJSON(nil, nil, "https://cdn.test/bucket"))
+	if stickerPreview["sender"].(map[string]any)["fullName"] != "hieulm" {
+		t.Fatalf("expected username fallback for blank fullName")
+	}
+	if _, exists := stickerPreview["attachmentCount"]; exists {
+		t.Fatalf("expected attachmentCount omitted when 0")
+	}
+	if _, exists := stickerPreview["firstAttachment"]; exists {
+		t.Fatalf("expected firstAttachment omitted when nil")
+	}
+	if stickerPreview["sticker"].(map[string]any)["url"] != "https://cdn.test/bucket/stickers/capybara/coffee.webp" {
+		t.Fatalf("unexpected sticker preview url: %+v", stickerPreview["sticker"])
+	}
+
+	// Shared post quoted target.
+	postTarget := ChatMessageDoc{
+		ID:                   uuidFromLow(503),
+		ConversationID:       convID,
+		SenderID:             senderID,
+		SenderUsername:       "hieulm",
+		SenderFullName:       "Hiếu Lương Minh",
+		Content:              "",
+		SharedPostTitle:      strPtr("  Go Concurrency Patterns  "),
+		SharedPostCategories: []string{},
+		CreatedAt:            dt,
+	}
+	postPreview := mustMarshalMap(t, postTarget.ToReplyPreviewJSON(nil, nil, stickers.DefaultStickerBaseURL))
+	if postPreview["sharedPostTitle"] != "Go Concurrency Patterns" {
+		t.Fatalf("unexpected sharedPostTitle: %v", postPreview["sharedPostTitle"])
+	}
+
+	// Message with replyToMessageId and replyTo deep-clones nested pointers.
+	replyDoc := plainDoc
+	replyDoc.ReplyToMessageID = uuidPtr(replyTargetID)
+	view := replyDoc.ToViewJSONWithReply(strPtr("Member"), nil, nil, &preview, "https://cdn.test/bucket")
+	preview.FirstAttachment.FileName = "mutated.bin"
+	if view.ReplyTo == nil || view.ReplyTo.FirstAttachment == nil || view.ReplyTo.FirstAttachment.FileName != "demo.webm" {
+		t.Fatalf("expected deep-cloned replyTo, got %+v", view.ReplyTo)
+	}
+	viewMap := mustMarshalMap(t, view)
+	if viewMap["replyToMessageId"] != replyTargetID.String() {
+		t.Fatalf("unexpected replyToMessageId: %v", viewMap["replyToMessageId"])
+	}
+	if viewMap["replyTo"].(map[string]any)["id"] != replyTargetID.String() {
+		t.Fatalf("unexpected replyTo in view: %+v", viewMap["replyTo"])
+	}
+}
+
+type mockRow struct {
+	vals []any
+	err  error
+}
+
+func (r *mockRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	if len(dest) != len(r.vals) {
+		return fmt.Errorf("scan dest len %d != vals len %d", len(dest), len(r.vals))
+	}
+	for i := range dest {
+		switch d := dest[i].(type) {
+		case *uuid.UUID:
+			*d = r.vals[i].(uuid.UUID)
+		case **uuid.UUID:
+			if r.vals[i] == nil {
+				*d = nil
+			} else {
+				*d = r.vals[i].(*uuid.UUID)
+			}
+		case *string:
+			*d = r.vals[i].(string)
+		case **string:
+			if r.vals[i] == nil {
+				*d = nil
+			} else {
+				*d = r.vals[i].(*string)
+			}
+		case *[]string:
+			*d = r.vals[i].([]string)
+		case *int64:
+			*d = r.vals[i].(int64)
+		case *time.Time:
+			*d = r.vals[i].(time.Time)
+		default:
+			return fmt.Errorf("unsupported scan dest %T", dest[i])
+		}
+	}
+	return nil
+}
+
+type mockRows struct {
+	pgx.Rows
+	rows [][]any
+	idx  int
+	err  error
+}
+
+func (r *mockRows) Close()                                       {}
+func (r *mockRows) Err() error                                   { return r.err }
+func (r *mockRows) CommandTag() pgconn.CommandTag                { return pgconn.CommandTag{} }
+func (r *mockRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (r *mockRows) RawValues() [][]byte                          { return nil }
+func (r *mockRows) Conn() *pgx.Conn                              { return nil }
+func (r *mockRows) Values() ([]any, error)                       { return nil, nil }
+func (r *mockRows) Next() bool {
+	if r.idx >= len(r.rows) {
+		return false
+	}
+	r.idx++
+	return true
+}
+func (r *mockRows) Scan(dest ...any) error {
+	mr := &mockRow{vals: r.rows[r.idx-1]}
+	return mr.Scan(dest...)
+}
+
+type mockReplyDB struct {
+	queryCalls    int
+	queryRowCalls int
+	messages      map[uuid.UUID]ChatMessageDoc
+	attachments   map[uuid.UUID][]ChatAttachmentDoc
+}
+
+func (db *mockReplyDB) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, nil
+}
+
+func messageRowVals(m ChatMessageDoc) []any {
+	return []any{
+		m.ID, m.ConversationID, m.SenderID, m.SenderUsername, m.SenderFullName, m.SenderAvatarURL,
+		m.Content, m.SharedPostID, m.SharedPostSlug, m.SharedPostTitle, m.SharedPostDescription,
+		m.SharedPostImage, m.SharedPostCategories, m.SharedPostAuthorUsername, m.SharedPostAuthorFullName,
+		m.StickerPackID, m.StickerID, m.ReplyToMessageID, m.CreatedAt,
+	}
+}
+
+func attachmentRowVals(a ChatAttachmentDoc) []any {
+	return []any{
+		a.ID, a.ConversationID, a.MessageID, a.UploaderID,
+		a.StorageBackend, a.StorageBucket, a.StorageKey,
+		a.FileName, a.MimeType, a.SizeBytes, a.Kind, a.CreatedAt,
+	}
+}
+
+func (db *mockReplyDB) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
+	db.queryRowCalls++
+	if strings.Contains(sql, "FROM chat_messages") && strings.Contains(sql, "WHERE m.id = $1 AND m.conversation_id = $2") {
+		msgID := args[0].(uuid.UUID)
+		convID := args[1].(uuid.UUID)
+		if m, ok := db.messages[msgID]; ok && m.ConversationID == convID {
+			return &mockRow{vals: messageRowVals(m)}
+		}
+		return &mockRow{err: pgx.ErrNoRows}
+	}
+	return &mockRow{err: pgx.ErrNoRows}
+}
+
+func (db *mockReplyDB) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	db.queryCalls++
+	if strings.Contains(sql, "FROM chat_messages") && strings.Contains(sql, "WHERE m.conversation_id = $1 AND m.id = ANY($2)") {
+		convID := args[0].(uuid.UUID)
+		ids := args[1].([]uuid.UUID)
+		var out [][]any
+		for _, id := range ids {
+			if m, ok := db.messages[id]; ok && m.ConversationID == convID {
+				out = append(out, messageRowVals(m))
+			}
+		}
+		return &mockRows{rows: out}, nil
+	}
+	if strings.Contains(sql, "FROM chat_attachments") && strings.Contains(sql, "WHERE message_id = ANY($1)") {
+		ids := args[0].([]uuid.UUID)
+		var out [][]any
+		for _, id := range ids {
+			for _, att := range db.attachments[id] {
+				out = append(out, attachmentRowVals(att))
+			}
+		}
+		return &mockRows{rows: out}, nil
+	}
+	return &mockRows{}, nil
+}
+
+func TestListReplyPreviewsAndResolveReplyTargetEnforceConversationScopingAndO1Queries(t *testing.T) {
+	ctx := context.Background()
+	dt := time.UnixMilli(1_764_694_766_000).UTC()
+	convA := uuidFromLow(100)
+	convB := uuidFromLow(200)
+	u1 := uuidFromLow(1)
+	u2 := uuidFromLow(2)
+
+	msgTextID := uuidFromLow(1001)
+	msgMediaID := uuidFromLow(1002)
+	msgOtherConvID := uuidFromLow(2001)
+	attID := uuidFromLow(3001)
+
+	mdb := &mockReplyDB{
+		messages: map[uuid.UUID]ChatMessageDoc{
+			msgTextID: {
+				ID: msgTextID, ConversationID: convA, SenderID: u1,
+				SenderUsername: "hieulm", SenderFullName: "Hiếu Lương Minh",
+				Content: "Original question", SharedPostCategories: []string{}, CreatedAt: dt,
+			},
+			msgMediaID: {
+				ID: msgMediaID, ConversationID: convA, SenderID: u2,
+				SenderUsername: "minhnguyen", SenderFullName: "Minh Nguyễn",
+				Content: "", SharedPostCategories: []string{}, CreatedAt: dt,
+			},
+			msgOtherConvID: {
+				ID: msgOtherConvID, ConversationID: convB, SenderID: u1,
+				SenderUsername: "hieulm", SenderFullName: "Hiếu Lương Minh",
+				Content: "Secret in other conv", SharedPostCategories: []string{}, CreatedAt: dt,
+			},
+		},
+		attachments: map[uuid.UUID][]ChatAttachmentDoc{
+			msgMediaID: {
+				{
+					ID: attID, ConversationID: convA, MessageID: msgMediaID, UploaderID: u2,
+					StorageBackend: "s3", StorageBucket: "cnc-blog-chat", StorageKey: "chat/a/1/video.mp4",
+					FileName: "clip.mp4", MimeType: "video/mp4", SizeBytes: 4096, Kind: "video", CreatedAt: dt,
+				},
+			},
+		},
+	}
+
+	// Empty or nil-only replyIDs must execute 0 SQL queries.
+	emptyMap, appErr := ListReplyPreviewsForMessagesClient(ctx, mdb, convA, []uuid.UUID{uuid.Nil}, nil, stickers.DefaultStickerBaseURL)
+	if appErr != nil || len(emptyMap) != 0 || mdb.queryCalls != 0 {
+		t.Fatalf("empty lookup: map=%v err=%v queries=%d", emptyMap, appErr, mdb.queryCalls)
+	}
+
+	// Batched lookup across 3 IDs (including duplicate + cross-conv ID) executes strictly 2 queries (O(1))
+	// and never leaks the cross-conversation message.
+	nicks := map[uuid.UUID]string{u1: "Sếp Hiếu"}
+	previews, appErr := ListReplyPreviewsForMessagesClient(
+		ctx, mdb, convA,
+		[]uuid.UUID{msgTextID, msgMediaID, msgTextID, msgOtherConvID},
+		nicks,
+		stickers.DefaultStickerBaseURL,
+	)
+	if appErr != nil {
+		t.Fatalf("batch lookup failed: %v", appErr)
+	}
+	if mdb.queryCalls != 2 {
+		t.Fatalf("expected exactly 2 queries (O(1)), got %d", mdb.queryCalls)
+	}
+	if _, leaked := previews[msgOtherConvID]; leaked {
+		t.Fatalf("cross-conversation message leaked into reply previews")
+	}
+	if len(previews) != 2 {
+		t.Fatalf("expected 2 previews, got %d", len(previews))
+	}
+	if derefOrEmpty(previews[msgTextID].Sender.Nickname) != "Sếp Hiếu" || previews[msgTextID].Content != "Original question" {
+		t.Fatalf("unexpected text preview: %+v", previews[msgTextID])
+	}
+	if previews[msgMediaID].AttachmentCount != 1 || previews[msgMediaID].FirstAttachment == nil || previews[msgMediaID].FirstAttachment.Kind != "video" {
+		t.Fatalf("unexpected media preview: %+v", previews[msgMediaID])
+	}
+
+	// ResolveReplyTargetClient rejects uuid.Nil with 400 and 0 DB calls.
+	prevRowCalls := mdb.queryRowCalls
+	if _, _, err := ResolveReplyTargetClient(ctx, mdb, convA, uuid.Nil); err == nil ||
+		err.StatusCode() != http.StatusBadRequest ||
+		err.Message != "Quoted message not found in this conversation" ||
+		mdb.queryRowCalls != prevRowCalls {
+		t.Fatalf("uuid.Nil resolve: got err=%v calls=%d", err, mdb.queryRowCalls-prevRowCalls)
+	}
+
+	// ResolveReplyTargetClient rejects cross-conversation message with HTTP 400.
+	if _, _, err := ResolveReplyTargetClient(ctx, mdb, convA, msgOtherConvID); err == nil ||
+		err.StatusCode() != http.StatusBadRequest ||
+		err.Message != "Quoted message not found in this conversation" {
+		t.Fatalf("cross-conv resolve: got err=%v", err)
+	}
+
+	// ResolveReplyTargetClient returns doc + attachments for valid same-conversation target.
+	doc, atts, appErr := ResolveReplyTargetClient(ctx, mdb, convA, msgMediaID)
+	if appErr != nil || doc == nil || doc.ID != msgMediaID || len(atts) != 1 || atts[0].FileName != "clip.mp4" {
+		t.Fatalf("valid resolve: doc=%+v atts=%+v err=%v", doc, atts, appErr)
+	}
+
+	// FK violation mapper recognizes PG 23503 on reply_to_message_id.
+	fkErr := &pgconn.PgError{Code: "23503", ConstraintName: "chat_messages_reply_to_message_id_fkey"}
+	if !isReplyTargetFKError(fkErr) {
+		t.Fatalf("expected isReplyTargetFKError to match 23503 reply_to_message_id FK")
+	}
+	if isReplyTargetFKError(&pgconn.PgError{Code: "23503", ConstraintName: "chat_messages_sender_id_fkey"}) {
+		t.Fatalf("unexpected isReplyTargetFKError match on sender_id FK")
 	}
 }

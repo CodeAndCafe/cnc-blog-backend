@@ -105,6 +105,8 @@ CREATE TABLE IF NOT EXISTS users (
     auth_provider TEXT DEFAULT 'local',
     auth_provider_id TEXT,
     is_sso_user BOOLEAN NOT NULL DEFAULT FALSE,
+    email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+    email_verified_at TIMESTAMPTZ,
     last_seen_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -112,6 +114,10 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMPTZ;
+UPDATE users SET email_verified_at = COALESCE(email_verified_at, created_at) WHERE email_verified = TRUE AND email_verified_at IS NULL;
+ALTER TABLE users ALTER COLUMN email_verified SET DEFAULT FALSE;
 
 CREATE INDEX IF NOT EXISTS idx_users_username ON users (username);
 CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username));
@@ -129,6 +135,18 @@ CREATE TABLE IF NOT EXISTS password_reset_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_user_active
     ON password_reset_tokens (user_id, expires_at) WHERE used_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS email_verification_tokens (
+    id UUID PRIMARY KEY DEFAULT cnc_uuidv7(),
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT UNIQUE NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_verification_tokens_user_active
+    ON email_verification_tokens (user_id, expires_at) WHERE used_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS posts (
     id UUID PRIMARY KEY DEFAULT cnc_uuidv7(),
@@ -398,13 +416,16 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     shared_post_author_full_name TEXT,
     sticker_pack_id TEXT,
     sticker_id TEXT,
+    reply_to_message_id UUID REFERENCES chat_messages(id) ON DELETE SET NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS sticker_pack_id TEXT;
 ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS sticker_id TEXT;
+ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS reply_to_message_id UUID REFERENCES chat_messages(id) ON DELETE SET NULL;
 
 CREATE INDEX IF NOT EXISTS idx_chat_messages_conversation_created ON chat_messages (conversation_id, created_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_reply_to ON chat_messages (reply_to_message_id) WHERE reply_to_message_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS chat_calls (
     id UUID PRIMARY KEY DEFAULT cnc_uuidv7(),
@@ -487,6 +508,8 @@ WHERE user_id IS NULL
   );
 
 ALTER TABLE users ALTER COLUMN id SET DEFAULT cnc_uuidv7();
+ALTER TABLE password_reset_tokens ALTER COLUMN id SET DEFAULT cnc_uuidv7();
+ALTER TABLE email_verification_tokens ALTER COLUMN id SET DEFAULT cnc_uuidv7();
 ALTER TABLE posts ALTER COLUMN id SET DEFAULT cnc_uuidv7();
 ALTER TABLE blogs ALTER COLUMN id SET DEFAULT cnc_uuidv7();
 ALTER TABLE interviews ALTER COLUMN id SET DEFAULT cnc_uuidv7();

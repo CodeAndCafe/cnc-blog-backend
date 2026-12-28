@@ -170,6 +170,21 @@ func isValidMIMEToken(s string) bool {
 	return true
 }
 
+func fileExtensionLower(fileName string) string {
+	if dot := strings.LastIndexByte(fileName, '.'); dot >= 0 {
+		return toASCIILower(fileName[dot+1:])
+	}
+	return ""
+}
+
+func normalizedDeclaredMIME(declared *string) string {
+	if declared == nil {
+		return ""
+	}
+	baseCT, _, _ := strings.Cut(*declared, ";")
+	return toASCIILower(strings.TrimSpace(baseCT))
+}
+
 // detectChatAttachmentMIME detects a safe MIME type using markup sniffing, magic bytes,
 // declared MIME, and filename extension fallback.
 func detectChatAttachmentMIME(data []byte, declared *string, fileName string) string {
@@ -188,25 +203,41 @@ func detectChatAttachmentMIME(data []byte, declared *string, fileName string) st
 	if len(data) >= 12 && bytes.Equal(data[0:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")) {
 		return "image/webp"
 	}
+	ext := fileExtensionLower(fileName)
+	declaredBase := normalizedDeclaredMIME(declared)
+	if bytes.HasPrefix(data, []byte{0x1A, 0x45, 0xDF, 0xA3}) {
+		if ext == "mkv" || declaredBase == "video/x-matroska" {
+			return "video/x-matroska"
+		}
+		if declaredBase == "audio/webm" || ext == "weba" {
+			return "audio/webm"
+		}
+		headerEnd := len(data)
+		if headerEnd > 64 {
+			headerEnd = 64
+		}
+		if ext != "webm" && bytes.Contains(data[:headerEnd], []byte("matroska")) {
+			return "video/x-matroska"
+		}
+		return "video/webm"
+	}
 	if len(data) >= 12 && bytes.Equal(data[4:8], []byte("ftyp")) {
 		switch string(data[8:12]) {
 		case "avif", "avis":
 			return "image/avif"
+		case "heic", "heix", "hevc", "hevx":
+			return "image/heic"
+		case "mif1", "msf1", "heif":
+			return "image/heif"
 		case "qt  ":
 			return "video/quicktime"
 		case "M4V ":
 			return "video/x-m4v"
-		case "isom", "iso2", "mp41", "mp42", "avc1", "mp4v":
-			declaredIsAudio := false
-			if declared != nil {
-				baseCT, _, _ := strings.Cut(*declared, ";")
-				declaredIsAudio = strings.HasPrefix(toASCIILower(strings.TrimSpace(baseCT)), "audio/")
-			}
-			extIsM4A := false
-			if dot := strings.LastIndexByte(fileName, '.'); dot >= 0 {
-				extIsM4A = strings.EqualFold(fileName[dot+1:], "m4a")
-			}
-			if !declaredIsAudio && !extIsM4A {
+		case "3gp4", "3gp5", "3gp6", "3gp7", "3gp8", "3gp9", "3g2a", "3g2b", "3g2c":
+			return "video/3gpp"
+		case "isom", "iso2", "mp41", "mp42", "avc1", "mp4v", "f4v ", "dash":
+			declaredIsAudio := strings.HasPrefix(declaredBase, "audio/")
+			if !declaredIsAudio && ext != "m4a" {
 				return "video/mp4"
 			}
 		}
@@ -223,10 +254,6 @@ func detectChatAttachmentMIME(data []byte, declared *string, fileName string) st
 		}
 	}
 
-	var ext string
-	if dot := strings.LastIndexByte(fileName, '.'); dot >= 0 {
-		ext = toASCIILower(fileName[dot+1:])
-	}
 	switch ext {
 	case "jpg", "jpeg":
 		return "image/jpeg"
@@ -238,6 +265,10 @@ func detectChatAttachmentMIME(data []byte, declared *string, fileName string) st
 		return "image/webp"
 	case "avif":
 		return "image/avif"
+	case "heic":
+		return "image/heic"
+	case "heif":
+		return "image/heif"
 	case "svg":
 		return "image/svg+xml"
 	case "mp4":
@@ -250,6 +281,10 @@ func detectChatAttachmentMIME(data []byte, declared *string, fileName string) st
 		return "video/ogg"
 	case "m4v":
 		return "video/x-m4v"
+	case "3gp", "3gpp":
+		return "video/3gpp"
+	case "mkv":
+		return "video/x-matroska"
 	case "mp3":
 		return "audio/mpeg"
 	case "m4a":
@@ -304,6 +339,8 @@ func isInlineAllowedMIME(baseMIME string) bool {
 		"image/gif",
 		"image/webp",
 		"image/avif",
+		"image/heic",
+		"image/heif",
 		"audio/mpeg",
 		"audio/mp4",
 		"audio/ogg",
@@ -314,6 +351,8 @@ func isInlineAllowedMIME(baseMIME string) bool {
 		"video/quicktime",
 		"video/ogg",
 		"video/x-m4v",
+		"video/3gpp",
+		"video/x-matroska",
 		"application/pdf":
 		return true
 	default:
@@ -787,7 +826,7 @@ func uploadGroupAvatar(w http.ResponseWriter, r *http.Request, st *state.AppStat
 	return nil
 }
 
-// POST /api/chat/conversations/{id}/attachments - atomic upload & send (1..=5 "file" parts + optional "content").
+// POST /api/chat/conversations/{id}/attachments - atomic upload & send (1..=5 "file" parts + optional "content" and "replyToMessageId").
 func uploadChatAttachments(w http.ResponseWriter, r *http.Request, st *state.AppState) *apperr.AppError {
 	authUser, appErr := authenticateBearer(r, st)
 	if appErr != nil {
@@ -824,9 +863,10 @@ func uploadChatAttachments(w http.ResponseWriter, r *http.Request, st *state.App
 	}
 
 	var (
-		content    string
-		staged     []stagedChatFile
-		totalBytes int64
+		content          string
+		replyToMessageID *uuid.UUID
+		staged           []stagedChatFile
+		totalBytes       int64
 	)
 	chunk := make([]byte, multipartReadChunkBytes)
 	for {
@@ -865,6 +905,40 @@ func uploadChatAttachments(w http.ResponseWriter, r *http.Request, st *state.App
 			_ = part.Close()
 			if utf8.Valid(textBuf.Bytes()) {
 				content = chat.SanitizeMessageContent(textBuf.String())
+			}
+			continue
+		}
+
+		if (fieldName == "replyToMessageId" || fieldName == "reply_to_message_id") && !hasFileName {
+			var idBuf bytes.Buffer
+			for {
+				n, rErr := part.Read(chunk)
+				if n > 0 {
+					if idBuf.Len()+n > maxChatReplyIDBytes {
+						_ = part.Close()
+						return apperr.StatusMessage(http.StatusBadRequest, "Invalid Message UUID")
+					}
+					_, _ = idBuf.Write(chunk[:n])
+				}
+				if rErr == io.EOF {
+					break
+				}
+				if rErr != nil {
+					_ = part.Close()
+					return multipartPartError(rErr)
+				}
+			}
+			_ = part.Close()
+			if !utf8.Valid(idBuf.Bytes()) {
+				return apperr.StatusMessage(http.StatusBadRequest, "Invalid Message UUID")
+			}
+			rawReplyID := strings.TrimSpace(idBuf.String())
+			if rawReplyID != "" {
+				parsedReplyID, parseErr := base.ParseUUIDID(rawReplyID, "Message")
+				if parseErr != nil {
+					return parseErr
+				}
+				replyToMessageID = &parsedReplyID
 			}
 			continue
 		}
@@ -928,6 +1002,23 @@ func uploadChatAttachments(w http.ResponseWriter, r *http.Request, st *state.App
 		return apperr.StatusMessage(http.StatusBadRequest, "At least one file is required")
 	}
 
+	// Validate quoted message ownership BEFORE uploading objects to S3 or local disk.
+	var (
+		replyTargetDoc         *chat.ChatMessageDoc
+		replyTargetAttachments []chat.ChatAttachmentViewJSON
+	)
+	if replyToMessageID != nil {
+		validateConn, valErr := acquireConn(ctx, st)
+		if valErr != nil {
+			return valErr
+		}
+		replyTargetDoc, replyTargetAttachments, appErr = chat.ResolveReplyTargetClient(ctx, validateConn, convID, *replyToMessageID)
+		validateConn.Release()
+		if appErr != nil {
+			return appErr
+		}
+	}
+
 	uploadedTargets := make([]uploadedObjectTarget, 0, len(staged))
 	inserts := make([]chat.ChatAttachmentInsert, 0, len(staged))
 
@@ -987,7 +1078,7 @@ func uploadChatAttachments(w http.ResponseWriter, r *http.Request, st *state.App
 	defer conn.Release()
 
 	msgDoc, updatedConv, attDocs, appErr := chat.InsertMessageWithAttachmentsAndTouchConversationClient(
-		ctx, conn, convID, &sender, content, preview, inserts,
+		ctx, conn, convID, &sender, content, preview, replyToMessageID, inserts,
 	)
 	if appErr != nil {
 		rollbackUploadedTargets(ctx, st, uploadedTargets)
@@ -1000,9 +1091,26 @@ func uploadChatAttachments(w http.ResponseWriter, r *http.Request, st *state.App
 	}
 	senderNickname, _ := chat.GetMemberNicknameClient(ctx, conn, convID, authUser.ID)
 	stickerBaseURL := st.Config.StickerBaseURL()
+	var replyPreview *chat.ChatReplyPreviewJSON
+	if replyTargetDoc != nil {
+		var replyTargetNickname *string
+		if replyTargetDoc.SenderID == authUser.ID {
+			replyTargetNickname = senderNickname
+		} else {
+			replyTargetNickname, _ = chat.GetMemberNicknameClient(ctx, conn, convID, replyTargetDoc.SenderID)
+		}
+		p := replyTargetDoc.ToReplyPreviewJSON(replyTargetNickname, replyTargetAttachments, stickerBaseURL)
+		replyPreview = &p
+	}
 	msgAttachments := make([]chat.ChatAttachmentViewJSON, len(attachments))
 	copy(msgAttachments, attachments)
-	msgView := msgDoc.ToViewJSONFull(senderNickname, msgAttachments, []chat.ChatReactionSummaryJSON{}, stickerBaseURL)
+	msgView := msgDoc.ToViewJSONWithReply(
+		senderNickname,
+		msgAttachments,
+		[]chat.ChatReactionSummaryJSON{},
+		replyPreview,
+		stickerBaseURL,
+	)
 
 	conversation, bErr := BroadcastAndLoadConversationWithClient(ctx, st, conn, updatedConv, authUser.ID, "message_created", &msgView)
 	if bErr != nil {

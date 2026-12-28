@@ -141,4 +141,32 @@ func TestTemplatesEscapeHTMLAndLocalize(t *testing.T) {
 	if cSubj == "" || !strings.Contains(cHTML, "https://codeandcafe.com/login") || !strings.Contains(cText, "https://codeandcafe.com/login") {
 		t.Fatalf("unexpected password-changed template: %q", cSubj)
 	}
+
+	for _, loc := range []string{"vi", "en", "ja"} {
+		aSubj, aHTML, aText := BuildAccountActivationEmail(loc, `<img src=x onerror=alert(1)>`, "https://codeandcafe.com/verify-email?token=tok123", 24)
+		if aSubj == "" || aHTML == "" || aText == "" {
+			t.Fatalf("empty activation template output for locale %s", loc)
+		}
+		if strings.Contains(aHTML, "<img src=x") {
+			t.Fatalf("activation HTML did not escape displayName for locale %s", loc)
+		}
+		if !strings.Contains(aHTML, "https://codeandcafe.com/verify-email?token=tok123") {
+			t.Fatalf("activation URL missing in HTML for locale %s", loc)
+		}
+		if !strings.Contains(aText, "https://codeandcafe.com/verify-email?token=tok123") {
+			t.Fatalf("activation URL missing in text for locale %s", loc)
+		}
+		if !strings.Contains(aHTML, "24") || !strings.Contains(aText, "24") {
+			t.Fatalf("24-hour expiry note missing for locale %s", loc)
+		}
+		if strings.ContainsAny(aSubj+aHTML+aText, "\u2014\u2013") {
+			t.Fatalf("em/en dash found in activation template for locale %s", loc)
+		}
+	}
+
+	// Default expiry hours fallback when <= 0 and blank displayName fallback.
+	fbSubj, fbHTML, fbText := BuildAccountActivationEmail("en", "   ", "https://codeandcafe.com/verify-email?token=fb", 0)
+	if fbSubj == "" || !strings.Contains(fbHTML, "24") || !strings.Contains(fbText, "24") {
+		t.Fatalf("activation fallback template failed: subj=%q", fbSubj)
+	}
 }

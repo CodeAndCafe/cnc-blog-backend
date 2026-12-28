@@ -3,15 +3,20 @@ package cvhandler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/config"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/db"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/cv"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/presence"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
@@ -112,5 +117,136 @@ func TestShouldIncludePosts(t *testing.T) {
 		if shouldIncludePosts(f, true) {
 			t.Errorf("expected false for %q", f)
 		}
+	}
+}
+
+func TestPublicCVExcludesUnverifiedAccounts(t *testing.T) {
+	dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
+	if dbURL == "" {
+		dbURL = "postgres://cnc_blog:cnc_blog_pw@127.0.0.1:54329/cnc_blog?connect_timeout=2"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	adminPool, err := db.CreateLazyPool(ctx, dbURL)
+	if err != nil {
+		t.Skipf("skipping live PostgreSQL cvhandler test: %v", err)
+	}
+	conn, err := adminPool.Acquire(ctx)
+	if err != nil {
+		adminPool.Close()
+		t.Skipf("skipping live PostgreSQL cvhandler test (DB unreachable): %v", err)
+	}
+
+	tmpSchema := fmt.Sprintf("test_cv_verified_%d", time.Now().UnixNano())
+	if _, err := conn.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %s", tmpSchema)); err != nil {
+		conn.Release()
+		adminPool.Close()
+		t.Fatalf("create temp schema: %v", err)
+	}
+	if _, err := conn.Exec(ctx, fmt.Sprintf("SET search_path TO %s", tmpSchema)); err != nil {
+		conn.Release()
+		adminPool.Close()
+		t.Fatalf("set search_path: %v", err)
+	}
+	if err := db.EnsureSchema(ctx, conn); err != nil {
+		conn.Release()
+		adminPool.Close()
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+	conn.Release()
+
+	sep := "?"
+	if strings.Contains(dbURL, "?") {
+		sep = "&"
+	}
+	pool, err := db.CreateLazyPool(ctx, dbURL+sep+"search_path="+tmpSchema)
+	if err != nil {
+		adminPool.Close()
+		t.Fatalf("scoped pool: %v", err)
+	}
+	t.Cleanup(func() {
+		pool.Close()
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanCancel()
+		_, _ = adminPool.Exec(cleanCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", tmpSchema))
+		adminPool.Close()
+	})
+
+	now := time.Now().UTC()
+	verifiedAt := now
+	unverifiedUser := user.UserDoc{
+		ID:            base.GenerateUUID(),
+		Username:      "hidden_unverified",
+		Email:         "hidden@example.com",
+		FullName:      "Hidden Unverified",
+		EmailVerified: false,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	verifiedUser := user.UserDoc{
+		ID:              base.GenerateUUID(),
+		Username:        "public_verified",
+		Email:           "public@example.com",
+		FullName:        "Public Verified",
+		EmailVerified:   true,
+		EmailVerifiedAt: &verifiedAt,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	if appErr := unverifiedUser.Insert(ctx, pool); appErr != nil {
+		t.Fatalf("insert unverifiedUser: %v", appErr)
+	}
+	if appErr := verifiedUser.Insert(ctx, pool); appErr != nil {
+		t.Fatalf("insert verifiedUser: %v", appErr)
+	}
+
+	st := &state.AppState{
+		Config: &config.AppConfig{
+			Port:              3001,
+			HostName:          "127.0.0.1",
+			AccessTokenSecret: "cv-handler-test-secret",
+			SessionSecret:     "cv-handler-test-session",
+			CorsOrigin:        "http://localhost:3000",
+			AppURL:            "http://localhost:3000",
+			ImagesDir:         t.TempDir(),
+		},
+		DB:                 pool,
+		HTTPClient:         state.BuildOIDCHTTPClient(),
+		CookieSigner:       middleware.DeriveCookieKey("cv-handler-test-session"),
+		StartTime:          time.Now(),
+		Realtime:           realtime.NewRealtimeHub(),
+		Presence:           presence.NewPresenceHub(),
+		StickerRateLimiter: stickers.NewStickerRateLimiter(),
+	}
+
+	mux := http.NewServeMux()
+	RegisterRoutes(mux, st)
+
+	// Unverified user CV must return 404.
+	recHidden := httptest.NewRecorder()
+	mux.ServeHTTP(recHidden, httptest.NewRequest(http.MethodGet, "/api/cv/hidden_unverified", nil))
+	if recHidden.Code != http.StatusNotFound {
+		t.Fatalf("GET /api/cv/hidden_unverified = %d, want 404 (body=%s)", recHidden.Code, recHidden.Body.String())
+	}
+
+	// Verified user CV must return 200.
+	recPublic := httptest.NewRecorder()
+	mux.ServeHTTP(recPublic, httptest.NewRequest(http.MethodGet, "/api/cv/public_verified", nil))
+	if recPublic.Code != http.StatusOK {
+		t.Fatalf("GET /api/cv/public_verified = %d, want 200 (body=%s)", recPublic.Code, recPublic.Body.String())
+	}
+
+	// Public CV index must include only verified users.
+	recIndex := httptest.NewRecorder()
+	mux.ServeHTTP(recIndex, httptest.NewRequest(http.MethodGet, "/api/cv", nil))
+	if recIndex.Code != http.StatusOK {
+		t.Fatalf("GET /api/cv = %d, want 200 (body=%s)", recIndex.Code, recIndex.Body.String())
+	}
+	if strings.Contains(recIndex.Body.String(), "hidden_unverified") {
+		t.Fatalf("GET /api/cv leaked unverified user: %s", recIndex.Body.String())
+	}
+	if !strings.Contains(recIndex.Body.String(), "public_verified") {
+		t.Fatalf("GET /api/cv missing verified user: %s", recIndex.Body.String())
 	}
 }

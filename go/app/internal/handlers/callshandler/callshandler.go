@@ -378,6 +378,7 @@ func finalizeAndBroadcastCall(
 			summaryText,
 			nil,
 			nil,
+			nil,
 			preview,
 		)
 		if insertErr != nil {

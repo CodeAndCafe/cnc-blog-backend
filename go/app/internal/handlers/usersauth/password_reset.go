@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"log/slog"
 	"net/http"
-	"net/mail"
 	"net/url"
 	"strings"
 	"time"
@@ -124,13 +123,11 @@ func forgotPassword(w http.ResponseWriter, r *http.Request, st *state.AppState) 
 		appErr.WriteResponse(w)
 		return
 	}
-	emailStr = strings.TrimSpace(emailStr)
-	parsedAddr, parseErr := mail.ParseAddress(emailStr)
-	if parseErr != nil || !strings.Contains(parsedAddr.Address, "@") {
+	normalizedEmail, validEmail := normalizeAndValidateEmail(emailStr)
+	if !validEmail {
 		apperr.StatusMessage(http.StatusBadRequest, "Please enter a valid email address").WriteResponse(w)
 		return
 	}
-	normalizedEmail := strings.ToLower(strings.TrimSpace(parsedAddr.Address))
 
 	if st != nil && !redisclient.EnforceRateLimit(w, r, st.Redis, "forgot:email", normalizedEmail, 5, 15*time.Minute) {
 		return
@@ -147,6 +144,20 @@ func forgotPassword(w http.ResponseWriter, r *http.Request, st *state.AppState) 
 			return
 		}
 		if existing != nil {
+			// Guard against bypassing mandatory email activation via password reset:
+			// resend an activation email instead of issuing a password reset token.
+			if !existing.EmailVerified {
+				if _, sendErr := issueAndSendActivationEmail(r.Context(), st, existing, locale); sendErr != nil {
+					sendErr.WriteResponse(w)
+					return
+				}
+				apperr.WriteExpressJSON(w, http.StatusOK, forgotPasswordResponse{
+					Message: ackMsg,
+					Sent:    true,
+				})
+				return
+			}
+
 			rawToken, tokenHash, genErr := generateResetToken()
 			if genErr != nil {
 				apperr.Internal("Failed to generate password reset token").WriteResponse(w)

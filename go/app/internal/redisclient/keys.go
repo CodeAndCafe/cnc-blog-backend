@@ -76,6 +76,7 @@ type CachedUserProfile struct {
 	Email          string    `json:"email"`
 	FullName       string    `json:"fullName"`
 	AvatarImageURL string    `json:"avatarImageUrl"`
+	EmailVerified  *bool     `json:"emailVerified,omitempty"`
 }
 
 func hashSegment(s string) string {

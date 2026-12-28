@@ -46,6 +46,7 @@ const (
 	maxChatAttachmentFileBytes           = 50 * 1024 * 1024
 	maxChatAttachmentTotalBytes          = 100 * 1024 * 1024
 	maxChatAttachmentContentBytes        = 32 * 1024
+	maxChatReplyIDBytes                  = 256
 	maxGroupAvatarBytes                  = 5 * 1024 * 1024
 	localStreamChunkBytes                = 64 * 1024
 	multipartReadChunkBytes              = 32 * 1024
@@ -836,10 +837,11 @@ type updateNicknameRequest struct {
 }
 
 type sendMessageRequest struct {
-	Content       *string
-	SharedPostRef *string
-	StickerPackID *string
-	StickerID     *string
+	Content          *string
+	SharedPostRef    *string
+	StickerPackID    *string
+	StickerID        *string
+	ReplyToMessageID *string
 }
 
 func (r *sendMessageRequest) UnmarshalJSON(data []byte) error {
@@ -897,6 +899,25 @@ func (r *sendMessageRequest) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		r.StickerID = &s
+	}
+
+	replyCamel, hasReplyCamel := raw["replyToMessageId"]
+	replySnake, hasReplySnake := raw["reply_to_message_id"]
+	if hasReplyCamel && hasReplySnake {
+		return fmt.Errorf("duplicate field `replyToMessageId`")
+	}
+	if hasReplyCamel && string(replyCamel) != "null" {
+		var s string
+		if err := json.Unmarshal(replyCamel, &s); err != nil {
+			return err
+		}
+		r.ReplyToMessageID = &s
+	} else if hasReplySnake && string(replySnake) != "null" {
+		var s string
+		if err := json.Unmarshal(replySnake, &s); err != nil {
+			return err
+		}
+		r.ReplyToMessageID = &s
 	}
 	return nil
 }

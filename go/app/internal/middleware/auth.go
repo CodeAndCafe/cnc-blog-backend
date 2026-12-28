@@ -226,6 +226,10 @@ func ExtractCookieToken(r *http.Request, cookieName string) (string, bool) {
 
 // HashPassword hashes a plaintext password with bcrypt cost 10 ($2b$10$... prefix normalized for Node/Rust parity).
 func HashPassword(password string) (string, *apperr.AppError) {
+	if len(password) > 72 {
+		// bcrypt truncates at 72 bytes in Node/Rust; Go returns ErrPasswordTooLong unless truncated.
+		password = password[:72]
+	}
 	hashed, err := bcrypt.GenerateFromPassword([]byte(password), BcryptCost)
 	if err != nil {
 		return "", apperr.Internal(fmt.Sprintf("bcrypt hash error: %v", err))

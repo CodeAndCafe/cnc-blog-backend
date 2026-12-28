@@ -2,12 +2,17 @@ package usersauth
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/config"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 )
 
@@ -95,5 +100,103 @@ func TestGenerateAndHashResetToken(t *testing.T) {
 	}
 	if hashResetToken(" "+raw1+" ") != hash1 {
 		t.Fatal("hashResetToken mismatch")
+	}
+}
+
+var resetTokenExtractRegex = regexp.MustCompile(`/reset-password\?token=([A-Za-z0-9_%-]+)`)
+
+func TestForgotPasswordBlocksUnverifiedBypassAndWorksForVerifiedUsers(t *testing.T) {
+	mockResend := newMockResendServer(t)
+	st, pool := openIsolatedAuthState(t, nil, mockResend.client)
+	app := Routes(st)
+	ctx := context.Background()
+
+	// 1. Register unverified user.
+	regRec := postJSON(app, "/api/users", validRegisterPayload("unverified_pw", "unverified.pw@example.com"))
+	if regRec.Code != http.StatusCreated {
+		t.Fatalf("register failed: %d (%s)", regRec.Code, regRec.Body.String())
+	}
+	u, appErr := user.FindByEmailCaseInsensitive(ctx, pool, "unverified.pw@example.com")
+	if appErr != nil || u == nil {
+		t.Fatalf("FindByEmailCaseInsensitive: (%+v, %v)", u, appErr)
+	}
+
+	// 2. Request forgot-password for unverified user -> returns generic 200 OK, sends account_activation (NOT password_reset),
+	//    and creates ZERO password_reset_tokens rows.
+	fpRec := postJSON(app, "/api/auth/forgot-password", map[string]any{
+		"email":  "unverified.pw@example.com",
+		"locale": "en",
+	})
+	if fpRec.Code != http.StatusOK || !strings.Contains(fpRec.Body.String(), `"sent":true`) {
+		t.Fatalf("forgot-password unverified expected 200 anti-enumeration, got %d (%s)", fpRec.Code, fpRec.Body.String())
+	}
+	emails := mockResend.emails()
+	if len(emails) != 2 || emails[1].Category != "account_activation" {
+		t.Fatalf("expected account_activation email on forgot-password for unverified user, got %+v", emails)
+	}
+	var resetRowCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM password_reset_tokens WHERE user_id = $1`, u.ID).Scan(&resetRowCount); err != nil || resetRowCount != 0 {
+		t.Fatalf("expected 0 password_reset_tokens for unverified user, got %d err=%v", resetRowCount, err)
+	}
+
+	// 3. Even if a password_reset_tokens row existed for an unverified user, reset-password rejects it.
+	rawBypassTok, hashBypassTok, err := generateResetToken()
+	if err != nil {
+		t.Fatalf("generateResetToken: %v", err)
+	}
+	if saveErr := user.CreatePasswordResetToken(ctx, pool, u.ID, hashBypassTok, time.Now().UTC().Add(30*time.Minute)); saveErr != nil {
+		t.Fatalf("CreatePasswordResetToken: %v", saveErr)
+	}
+	rpBlocked := postJSON(app, "/api/auth/reset-password", map[string]any{
+		"token":           rawBypassTok,
+		"password":        "BypassPass123!",
+		"confirmPassword": "BypassPass123!",
+	})
+	if rpBlocked.Code != http.StatusBadRequest {
+		t.Fatalf("reset-password for unverified user must fail with 400, got %d (%s)", rpBlocked.Code, rpBlocked.Body.String())
+	}
+
+	// 4. Activate the account using the activation link sent by forgot-password, then forgot-password -> reset-password works!
+	actToken := extractActivationTokenFromEmail(t, emails[1])
+	vRec := postJSON(app, "/api/auth/verify-email", map[string]any{"token": actToken})
+	if vRec.Code != http.StatusOK {
+		t.Fatalf("verify-email failed: %d (%s)", vRec.Code, vRec.Body.String())
+	}
+	_ = mockResend.waitForCount(t, 3) // wait for async welcome email
+
+	fpVerified := postJSON(app, "/api/auth/forgot-password", map[string]any{
+		"email":  "unverified.pw@example.com",
+		"locale": "en",
+	})
+	if fpVerified.Code != http.StatusOK {
+		t.Fatalf("forgot-password verified failed: %d (%s)", fpVerified.Code, fpVerified.Body.String())
+	}
+	emails = mockResend.emails()
+	last := emails[len(emails)-1]
+	if last.Category != "password_reset" {
+		t.Fatalf("expected password_reset email for verified user, got %+v", last)
+	}
+	m := resetTokenExtractRegex.FindStringSubmatch(last.Text)
+	if len(m) < 2 {
+		t.Fatalf("missing reset token in email text: %q", last.Text)
+	}
+	resetTok, _ := url.QueryUnescape(m[1])
+
+	rpOK := postJSON(app, "/api/auth/reset-password", map[string]any{
+		"token":           resetTok,
+		"password":        "NewVerifiedPass123!",
+		"confirmPassword": "NewVerifiedPass123!",
+	})
+	if rpOK.Code != http.StatusOK {
+		t.Fatalf("reset-password verified failed: %d (%s)", rpOK.Code, rpOK.Body.String())
+	}
+
+	// Login with new password succeeds.
+	loginOK := postJSON(app, "/api/users/login", map[string]any{
+		"username": "unverified_pw",
+		"password": "NewVerifiedPass123!",
+	})
+	if loginOK.Code != http.StatusOK {
+		t.Fatalf("login with reset password failed: %d (%s)", loginOK.Code, loginOK.Body.String())
 	}
 }
