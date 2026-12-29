@@ -306,6 +306,18 @@ func (g *GameState) resumeAfterSubPhase() {
 		g.Phase = PhaseAuction
 		return
 	}
+	if g.PendingCard != nil {
+		g.Phase = PhaseCardReveal
+		return
+	}
+	if g.PendingJailEntry != nil {
+		g.Phase = PhaseJailEntryGOOJF
+		return
+	}
+	if g.PendingTaxChoice != nil {
+		g.Phase = PhaseTaxChoice
+		return
+	}
 	if g.AdvanceTurnAfterResolution {
 		g.AdvanceTurnAfterResolution = false
 		g.ResumePhase = ""
@@ -324,8 +336,23 @@ func (g *GameState) resumeAfterSubPhase() {
 				g.Phase = resumed
 				return
 			}
+		case PhaseCardReveal:
+			if g.PendingCard != nil {
+				g.Phase = resumed
+				return
+			}
 		case PhaseUtilityCardRoll:
 			if g.PendingUtilityTileID != nil {
+				g.Phase = resumed
+				return
+			}
+		case PhaseJailEntryGOOJF:
+			if g.PendingJailEntry != nil {
+				g.Phase = resumed
+				return
+			}
+		case PhaseTaxChoice:
+			if g.PendingTaxChoice != nil {
 				g.Phase = resumed
 				return
 			}
@@ -362,9 +389,24 @@ func (g *GameState) ApplyAction(actorID string, payload ActionPayload) (*GameEve
 		return g.RollDice(actorID)
 	case ActionRollUtilityDice:
 		return g.RollUtilityDice(actorID)
+	case ActionAcknowledgeCard:
+		return g.AcknowledgeCard(actorID)
+	case ActionConfirmJailUseGOOJF:
+		return g.ConfirmJailUseGOOJF(actorID)
+	case ActionConfirmJailEnter:
+		return g.ConfirmJailEnter(actorID)
+	case ActionChooseIncomeTax:
+		choice := payload.TaxChoice
+		if choice == "" {
+			choice = payload.Choice
+		}
+		return g.ChooseIncomeTax(actorID, choice)
 	case ActionPayBail:
 		return g.PayBail(actorID)
 	case ActionUseGOOJF:
+		if g.Phase == PhaseJailEntryGOOJF {
+			return g.ConfirmJailUseGOOJF(actorID)
+		}
 		return g.UseGOOJF(actorID)
 	case ActionBuyProperty:
 		return g.BuyProperty(actorID)
@@ -484,7 +526,15 @@ func (g *GameState) RollDice(playerID string) (*GameEvent, error) {
 		return nil, ErrNotYourTurn
 	}
 
+	if g.PendingCard != nil && g.PendingCard.Card.Effect == CardEffectGOOJF {
+		g.returnGOOJFToOriginDeck(GOOJFCard{CardID: g.PendingCard.Card.ID, Deck: g.PendingCard.Card.Deck})
+	}
 	g.LastCard = nil
+	g.LastCardPlayerID = ""
+	g.LastCardTileIndex = nil
+	g.PendingCard = nil
+	g.PendingJailEntry = nil
+	g.PendingTaxChoice = nil
 	g.PendingBuyTileID = nil
 	g.PendingUtilityTileID = nil
 	d1, d2 := g.rollDicePair()
@@ -570,7 +620,7 @@ func (g *GameState) RollDice(playerID string) (*GameEvent, error) {
 		g.ConsecutiveDoubles++
 		// Official rule: 3rd consecutive doubles -> instant Jail BEFORE moving (NO GO salary!).
 		if g.ConsecutiveDoubles >= 3 {
-			g.sendToJail(p, fmt.Sprintf("%s tung đôi 3 lần liên tiếp [%d, %d]! Vào Tù ngay lập tức (không nhận lương Bắt Đầu)", p.DisplayName, d1, d2))
+			g.sendToJail(p, "three_doubles", fmt.Sprintf("%s tung đôi 3 lần liên tiếp [%d, %d]! Vào Tù ngay lập tức (không nhận lương Bắt Đầu)", p.DisplayName, d1, d2), "")
 			return &g.Events[len(g.Events)-1], nil
 		}
 		g.HasExtraRoll = true
@@ -621,6 +671,17 @@ func (g *GameState) RollUtilityDice(playerID string) (*GameEvent, error) {
 	}
 
 	owner, _ := g.findPlayer(prop.OwnerID)
+	if g.Rules.NoRentInJail && owner != nil && owner.InJail {
+		ev := g.appendEvent(GameEvent{
+			Type:    "no_rent_owner_in_jail",
+			ActorID: p.ID,
+			TileID:  &tid,
+			Dice:    []int{d1, d2},
+			Message: fmt.Sprintf("%s đến %s nhưng chủ sở hữu %s đang ở trong Tù (miễn tiền thuê 0K)", p.DisplayName, tile.Name, owner.DisplayName),
+		})
+		g.Phase = g.afterLandingPhase()
+		return ev, nil
+	}
 	ev := g.appendEvent(GameEvent{
 		Type:    "utility_card_rent",
 		ActorID: p.ID,
@@ -658,16 +719,19 @@ func (g *GameState) BuyProperty(playerID string) (*GameEvent, error) {
 	g.PendingBuyTileID = nil
 	g.Phase = g.afterLandingPhase()
 	tid := tileID
-	return g.appendEvent(GameEvent{
+	ev := g.appendEvent(GameEvent{
 		Type:    "property_bought",
 		ActorID: p.ID,
 		TileID:  &tid,
 		Amount:  tile.Price,
 		Message: fmt.Sprintf("%s mua %s với giá %dK", p.DisplayName, tile.Name, tile.Price),
-	}), nil
+	})
+	g.checkVietnamQuickWin(p.ID)
+	return ev, nil
 }
 
-// DeclineProperty declines purchase at list price and immediately triggers a Mandatory Auction.
+// DeclineProperty declines purchase at list price and triggers a Mandatory Auction
+// (or skips directly to the next turn phase when SkipAuctionOnDecline is enabled).
 func (g *GameState) DeclineProperty(playerID string) (*GameEvent, error) {
 	if g.Phase != PhaseBuyOrAuction || g.PendingBuyTileID == nil {
 		return nil, ErrInvalidPhase
@@ -680,6 +744,15 @@ func (g *GameState) DeclineProperty(playerID string) (*GameEvent, error) {
 	g.PendingBuyTileID = nil
 	tile := VietnamBoard[tileID]
 	tid := tileID
+	if g.Rules.SkipAuctionOnDecline {
+		g.Phase = g.afterLandingPhase()
+		return g.appendEvent(GameEvent{
+			Type:    "property_declined",
+			ActorID: p.ID,
+			TileID:  &tid,
+			Message: fmt.Sprintf("%s không mua %s (bỏ qua đấu giá)", p.DisplayName, tile.Name),
+		}), nil
+	}
 	g.appendEvent(GameEvent{
 		Type:    "property_declined",
 		ActorID: p.ID,
@@ -738,13 +811,29 @@ func (g *GameState) advanceToNextPlayer() {
 	g.TurnNumber++
 	g.ConsecutiveDoubles = 0
 	g.HasExtraRoll = false
+	if g.PendingCard != nil && g.PendingCard.Card.Effect == CardEffectGOOJF {
+		g.returnGOOJFToOriginDeck(GOOJFCard{CardID: g.PendingCard.Card.ID, Deck: g.PendingCard.Card.Deck})
+	}
 	g.LastCard = nil
+	g.LastCardPlayerID = ""
+	g.LastCardTileIndex = nil
+	g.PendingCard = nil
+	g.PendingJailEntry = nil
+	g.PendingTaxChoice = nil
 	g.PendingBuyTileID = nil
 	g.PendingUtilityTileID = nil
 	g.Phase = PhasePreRoll
 }
 
+func (g *GameState) finishGameWithForcedWinner(reason, winnerID string) {
+	g.WinnerID = winnerID
+	g.finishGame(reason)
+}
+
 func (g *GameState) finishGame(reason string) {
+	if g.PendingCard != nil && g.PendingCard.Card.Effect == CardEffectGOOJF {
+		g.returnGOOJFToOriginDeck(GOOJFCard{CardID: g.PendingCard.Card.ID, Deck: g.PendingCard.Card.Deck})
+	}
 	g.Phase = PhaseGameOver
 	g.EndReason = reason
 	g.Auction = nil
@@ -752,6 +841,9 @@ func (g *GameState) finishGame(reason string) {
 	g.PendingDebt = nil
 	g.DebtQueue = nil
 	g.PendingMortgageTransfers = nil
+	g.PendingCard = nil
+	g.PendingJailEntry = nil
+	g.PendingTaxChoice = nil
 	g.PendingBuyTileID = nil
 	g.PendingUtilityTileID = nil
 

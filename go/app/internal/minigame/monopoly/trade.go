@@ -70,9 +70,24 @@ func (g *GameState) validateTradeItems(from, to *PlayerState, offerCash, reqCash
 	return nil
 }
 
+func isTradeBlockedPhase(phase GamePhase) bool {
+	switch phase {
+	case PhaseGameOver,
+		PhaseAuction,
+		PhaseCardReveal,
+		PhaseUtilityCardRoll,
+		PhaseJailEntryGOOJF,
+		PhaseTaxChoice,
+		PhaseMortgageTransfer:
+		return true
+	default:
+		return false
+	}
+}
+
 // ProposeTrade creates an atomic player-to-player trade proposal.
 func (g *GameState) ProposeTrade(fromPlayerID string, payload ActionPayload) (*GameEvent, error) {
-	if g.Phase == PhaseGameOver || g.Phase == PhaseAuction || g.Phase == PhaseMortgageTransfer || g.Phase == PhaseUtilityCardRoll {
+	if isTradeBlockedPhase(g.Phase) {
 		return nil, ErrInvalidPhase
 	}
 	if g.PendingTrade != nil {
@@ -116,7 +131,7 @@ func (g *GameState) ProposeTrade(fromPlayerID string, payload ActionPayload) (*G
 // AcceptTrade executes the active TradeOffer atomically and triggers 10% mortgage transfer
 // resolution for any mortgaged properties that changed hands.
 func (g *GameState) AcceptTrade(playerID string) (*GameEvent, error) {
-	if g.Phase == PhaseGameOver || g.Phase == PhaseAuction || g.Phase == PhaseMortgageTransfer || g.Phase == PhaseUtilityCardRoll || g.PendingTrade == nil {
+	if isTradeBlockedPhase(g.Phase) || g.PendingTrade == nil {
 		return nil, ErrInvalidPhase
 	}
 	tr := g.PendingTrade
@@ -190,6 +205,14 @@ func (g *GameState) AcceptTrade(playerID string) (*GameEvent, error) {
 		ActorID: to.ID,
 		Message: fmt.Sprintf("%s đồng ý giao dịch với %s", to.DisplayName, from.DisplayName),
 	})
+
+	firstCheck, secondCheck := from.ID, to.ID
+	if cur := g.currentPlayer(); cur != nil && cur.ID == to.ID {
+		firstCheck, secondCheck = to.ID, from.ID
+	}
+	if g.checkVietnamQuickWin(firstCheck, secondCheck) {
+		return ev, nil
+	}
 
 	if len(newTransfers) > 0 {
 		// Only save base turn phases in ResumePhase; subphases like PhaseDebtResolution

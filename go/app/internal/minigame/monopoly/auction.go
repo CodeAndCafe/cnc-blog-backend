@@ -192,6 +192,7 @@ func (g *GameState) finishCurrentAuction() *GameEvent {
 	nextPhase := a.NextPhaseAfterAuction
 
 	var ev *GameEvent
+	winnerID := ""
 	if a.HighestBidderID != "" && a.HighestBid > 0 {
 		winner, _ := g.findPlayer(a.HighestBidderID)
 		if winner != nil && !winner.Bankrupt && winner.Cash >= a.HighestBid {
@@ -200,6 +201,7 @@ func (g *GameState) finishCurrentAuction() *GameEvent {
 			prop.OwnerID = winner.ID
 			prop.Mortgaged = false
 			prop.Houses = 0
+			winnerID = winner.ID
 			ev = g.appendEvent(GameEvent{
 				Type:    "auction_won",
 				ActorID: winner.ID,
@@ -218,6 +220,9 @@ func (g *GameState) finishCurrentAuction() *GameEvent {
 	}
 
 	g.Auction = nil
+	if winnerID != "" && g.checkVietnamQuickWin(winnerID) {
+		return ev
+	}
 	if len(queueRest) > 0 && g.activePlayerCount() > 1 {
 		nextTile := queueRest[0]
 		rest := queueRest[1:]

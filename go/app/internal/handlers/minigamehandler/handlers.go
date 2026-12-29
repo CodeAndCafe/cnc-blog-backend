@@ -62,12 +62,17 @@ func RegisterJSONRoutes(mux *http.ServeMux, st *state.AppState) {
 	mux.HandleFunc("GET /api/minigames/monopoly/history", func(w http.ResponseWriter, r *http.Request) {
 		getHistory(w, r, st)
 	})
+
+	registerGunnyJSONRoutes(mux, st)
 }
 
-// RegisterSSERoutes mounts the uncompressed Monopoly SSE stream route on sseMux.
+// RegisterSSERoutes mounts uncompressed Mini Game SSE stream routes on sseMux.
 func RegisterSSERoutes(mux *http.ServeMux, st *state.AppState) {
 	mux.HandleFunc("GET /api/minigames/monopoly/rooms/{id}/stream", func(w http.ResponseWriter, r *http.Request) {
 		streamRoom(w, r, st)
+	})
+	mux.HandleFunc("GET /api/minigames/gunny/rooms/{id}/stream", func(w http.ResponseWriter, r *http.Request) {
+		streamGunnyRoom(w, r, st)
 	})
 }
 
@@ -165,8 +170,9 @@ func createRoom(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 
 	var rules monopoly.GameRulesConfig
 	if body.Rules != nil {
-		rules = body.Rules.Normalize()
+		rules = *body.Rules
 	}
+	rules = rules.Normalize()
 
 	diff := monopoly.BotDifficulty(strings.ToLower(strings.TrimSpace(body.BotDifficulty)))
 	if diff != monopoly.BotEasy && diff != monopoly.BotMedium && diff != monopoly.BotHard {

@@ -68,6 +68,15 @@ const (
 	DeckCommunityChest CardDeckType = "community_chest"
 )
 
+// CardSentiment classifies the emotional/gameplay impact of a drawn Chance or Community Chest card.
+type CardSentiment string
+
+const (
+	SentimentPositive CardSentiment = "positive"
+	SentimentNegative CardSentiment = "negative"
+	SentimentNeutral  CardSentiment = "neutral"
+)
+
 // TokenID identifies the 6 Vietnamese collectible game tokens.
 type TokenID string
 
@@ -121,7 +130,10 @@ const (
 	PhasePreRoll          GamePhase = "pre_roll"
 	PhaseBuyOrAuction     GamePhase = "buy_or_auction"
 	PhaseAuction          GamePhase = "auction"
+	PhaseCardReveal       GamePhase = "card_reveal"
 	PhaseUtilityCardRoll  GamePhase = "utility_card_roll"
+	PhaseJailEntryGOOJF   GamePhase = "jail_entry_confirm"
+	PhaseTaxChoice        GamePhase = "tax_choice"
 	PhaseMortgageTransfer GamePhase = "mortgage_transfer"
 	PhaseDebtResolution   GamePhase = "debt_resolution"
 	PhasePostRoll         GamePhase = "post_roll"
@@ -134,6 +146,10 @@ type ActionType string
 const (
 	ActionRollDice                ActionType = "roll_dice"
 	ActionRollUtilityDice         ActionType = "roll_utility_dice"
+	ActionAcknowledgeCard         ActionType = "acknowledge_card"
+	ActionConfirmJailUseGOOJF     ActionType = "confirm_jail_use_goojf"
+	ActionConfirmJailEnter        ActionType = "confirm_jail_enter"
+	ActionChooseIncomeTax         ActionType = "choose_income_tax"
 	ActionBuyProperty             ActionType = "buy_property"
 	ActionDeclineProperty         ActionType = "decline_property"
 	ActionAuctionBid              ActionType = "auction_bid"
@@ -217,10 +233,38 @@ type MonopolyCardSpec struct {
 	Title       string         `json:"title"`
 	Description string         `json:"description"`
 	Effect      CardEffectKind `json:"effect"`
+	Sentiment   CardSentiment  `json:"sentiment"`
 	Amount      int            `json:"amount,omitempty"`
 	TargetTile  int            `json:"targetTile,omitempty"`
 	PerHouse    int            `json:"perHouse,omitempty"`
 	PerHotel    int            `json:"perHotel,omitempty"`
+}
+
+// PendingCardState holds a drawn Chance or Community Chest card awaiting client reveal acknowledgement.
+type PendingCardState struct {
+	Card      MonopolyCardSpec `json:"card"`
+	PlayerID  string           `json:"playerId"`
+	TileIndex int              `json:"tileIndex"`
+	DiceSum   int              `json:"diceSum"`
+	Sentiment CardSentiment    `json:"sentiment"`
+}
+
+// PendingJailEntryState pauses jail entry when a player holds one or more GOOJF cards
+// so they can explicitly choose to use a card or keep it and enter Jail.
+type PendingJailEntryState struct {
+	PlayerID   string `json:"playerId"`
+	Source     string `json:"source"` // "go_to_jail_tile" | "card" | "three_doubles"
+	ReasonVi   string `json:"reasonVi"`
+	CardID     string `json:"cardId,omitempty"`
+	GoojfCount int    `json:"goojfCount"`
+}
+
+// PendingTaxChoiceState holds the classic Vietnamese Income Tax choice at tile 4 (2,000K vs 10% net worth).
+type PendingTaxChoiceState struct {
+	PlayerID      string `json:"playerId"`
+	TileIndex     int    `json:"tileIndex"`
+	FixedAmount   int    `json:"fixedAmount"`
+	PercentAmount int    `json:"percentAmount"`
 }
 
 // TokenSpec describes one collectible Vietnamese token.
@@ -234,30 +278,42 @@ type TokenSpec struct {
 
 // GameRulesConfig configures optional lobby house rules (all default OFF = Official mode).
 type GameRulesConfig struct {
-	FreeParkingPot bool `json:"freeParkingPot"`
-	DoubleGoSalary bool `json:"doubleGoSalary"`
-	TurnLimit      int  `json:"turnLimit"` // 0 (unlimited), 60, or 100
+	FreeParkingPot       bool `json:"freeParkingPot"`
+	DoubleGoSalary       bool `json:"doubleGoSalary"`
+	TurnLimit            int  `json:"turnLimit"` // 0 (unlimited), 35, 60, or 100
+	IncomeTaxChoice      bool `json:"incomeTaxChoice"`
+	NoRentInJail         bool `json:"noRentInJail"`
+	SkipAuctionOnDecline bool `json:"skipAuctionOnDecline"`
+	VietnamQuickWin      bool `json:"vietnamQuickWin"`
 }
 
 // RuleMode computes "official" when all house rules are off, else "house".
 func (r GameRulesConfig) RuleMode() RuleMode {
-	if !r.FreeParkingPot && !r.DoubleGoSalary && r.TurnLimit == 0 {
+	if !r.FreeParkingPot &&
+		!r.DoubleGoSalary &&
+		r.TurnLimit == 0 &&
+		!r.IncomeTaxChoice &&
+		!r.NoRentInJail &&
+		!r.SkipAuctionOnDecline &&
+		!r.VietnamQuickWin {
 		return RuleOfficial
 	}
 	return RuleHouse
 }
 
-// Normalize clamps turnLimit to valid presets (0, 60, 100).
+// Normalize clamps turnLimit to valid presets (0, 35, 60, 100).
 func (r GameRulesConfig) Normalize() GameRulesConfig {
 	switch r.TurnLimit {
-	case 0, 60, 100:
+	case 0, 35, 60, 100:
 	default:
-		if r.TurnLimit > 0 && r.TurnLimit <= 60 {
-			r.TurnLimit = 60
-		} else if r.TurnLimit > 60 {
-			r.TurnLimit = 100
-		} else {
+		if r.TurnLimit <= 0 {
 			r.TurnLimit = 0
+		} else if r.TurnLimit <= 35 {
+			r.TurnLimit = 35
+		} else if r.TurnLimit <= 60 {
+			r.TurnLimit = 60
+		} else {
+			r.TurnLimit = 100
 		}
 	}
 	return r
@@ -382,16 +438,17 @@ type RollOffRound struct {
 
 // GameEvent is a structured audit/feed log entry displayed in the UI.
 type GameEvent struct {
-	Seq       int64  `json:"seq"`
-	Type      string `json:"type"`
-	ActorID   string `json:"actorId,omitempty"`
-	Message   string `json:"message"`
-	TileID    *int   `json:"tileId,omitempty"`
-	Amount    int    `json:"amount,omitempty"`
-	Dice      []int  `json:"dice,omitempty"`
-	CardID    string `json:"cardId,omitempty"`
-	CardDeck  string `json:"cardDeck,omitempty"`
-	CardTitle string `json:"cardTitle,omitempty"`
+	Seq       int64         `json:"seq"`
+	Type      string        `json:"type"`
+	ActorID   string        `json:"actorId,omitempty"`
+	Message   string        `json:"message"`
+	TileID    *int          `json:"tileId,omitempty"`
+	Amount    int           `json:"amount,omitempty"`
+	Dice      []int         `json:"dice,omitempty"`
+	CardID    string        `json:"cardId,omitempty"`
+	CardDeck  string        `json:"cardDeck,omitempty"`
+	CardTitle string        `json:"cardTitle,omitempty"`
+	Sentiment CardSentiment `json:"sentiment,omitempty"`
 }
 
 // PlayerStanding is the authoritative end-of-match summary used for leaderboard persistence.
@@ -422,7 +479,8 @@ type ActionPayload struct {
 	Type           ActionType `json:"type"`
 	TileID         *int       `json:"tileId,omitempty"`
 	Amount         int        `json:"amount,omitempty"`
-	Choice         string     `json:"choice,omitempty"` // "keep_mortgaged" | "unmortgage_now"
+	Choice         string     `json:"choice,omitempty"`    // "keep_mortgaged" | "unmortgage_now"
+	TaxChoice      string     `json:"taxChoice,omitempty"` // "fixed" | "percent"
 	ToPlayerID     string     `json:"toPlayerId,omitempty"`
 	OfferCash      int        `json:"offerCash,omitempty"`
 	RequestCash    int        `json:"requestCash,omitempty"`
@@ -452,6 +510,11 @@ type GameState struct {
 	LastDice                   [2]int                    `json:"lastDice"`
 	LastUtilityDice            [2]int                    `json:"lastUtilityDice,omitempty"`
 	LastCard                   *MonopolyCardSpec         `json:"lastCard,omitempty"`
+	LastCardPlayerID           string                    `json:"-"`
+	LastCardTileIndex          *int                      `json:"-"`
+	PendingCard                *PendingCardState         `json:"pendingCard,omitempty"`
+	PendingJailEntry           *PendingJailEntryState    `json:"pendingJailEntry,omitempty"`
+	PendingTaxChoice           *PendingTaxChoiceState    `json:"pendingTaxChoice,omitempty"`
 	PendingBuyTileID           *int                      `json:"pendingBuyTileId,omitempty"`
 	PendingUtilityTileID       *int                      `json:"pendingUtilityTileId,omitempty"`
 	BankHouses                 int                       `json:"bankHouses"`

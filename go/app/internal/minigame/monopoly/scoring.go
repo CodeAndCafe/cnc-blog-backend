@@ -3,6 +3,7 @@ package monopoly
 import (
 	"math"
 	"sort"
+	"strings"
 )
 
 const (
@@ -81,11 +82,24 @@ func ComputeFinalStandings(g *GameState) []PlayerStanding {
 	}
 
 	// Ranking:
+	// 0. If Vietnam Quick Win triggered, the quick-win player ranks #1 unconditionally.
 	// 1. Non-bankrupt ahead of bankrupt.
 	// 2. Among non-bankrupt: higher NetWorth, then Cash, then Properties, then SeatIndex.
 	// 3. Among bankrupt: later EliminationOrder ranks higher (survived longer).
+	forcedQuickWinner := ""
+	if g.WinnerID != "" && strings.HasPrefix(g.EndReason, "vietnam_quick_win") {
+		forcedQuickWinner = g.WinnerID
+	}
 	sort.SliceStable(rows, func(i, j int) bool {
 		a, b := rows[i], rows[j]
+		if forcedQuickWinner != "" {
+			if a.p.ID == forcedQuickWinner && b.p.ID != forcedQuickWinner {
+				return true
+			}
+			if b.p.ID == forcedQuickWinner && a.p.ID != forcedQuickWinner {
+				return false
+			}
+		}
 		if a.p.Bankrupt != b.p.Bankrupt {
 			return !a.p.Bankrupt
 		}

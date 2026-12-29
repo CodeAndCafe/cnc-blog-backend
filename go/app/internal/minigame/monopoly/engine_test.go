@@ -94,6 +94,19 @@ func assertInvariants(t *testing.T, g *GameState) {
 			cc05Count++
 		}
 	}
+	if g.PendingCard != nil && g.PendingCard.Card.Effect == CardEffectGOOJF {
+		if g.PendingCard.Card.ID == "CH10" && g.PendingCard.Card.Deck == DeckChance {
+			ch10Count++
+		}
+		if g.PendingCard.Card.ID == "CC05" && g.PendingCard.Card.Deck == DeckCommunityChest {
+			cc05Count++
+		}
+	}
+	if g.Phase == PhaseGameOver {
+		if g.PendingCard != nil || g.PendingJailEntry != nil || g.PendingTaxChoice != nil {
+			t.Fatalf("game_over still has pending states: card=%+v jail=%+v tax=%+v", g.PendingCard, g.PendingJailEntry, g.PendingTaxChoice)
+		}
+	}
 	for _, p := range g.Players {
 		if p.Cash < 0 {
 			t.Fatalf("player %s has negative cash %d", p.ID, p.Cash)
@@ -289,12 +302,21 @@ func TestRule05ExactRentMonopolyMortgagedSiblingRRUtilityAndChanceCards(t *testi
 		t.Fatalf("2 Utilities (1 mortgaged) rent = %d, want 800", got)
 	}
 
-	// 4. CH06 Nearest RR from tile 36 -> tile 5 passes GO (+2000K) and charges 2x RR rent (4000K)!
+	// 4. CH06 Nearest RR from tile 36 -> deferred card_reveal -> acknowledge -> tile 5 passes GO (+2000K) and charges 2x RR rent (4000K)!
 	g.Players[0].Position = 36
 	g.Players[0].Cash = 10000
 	g.Players[1].Cash = 10000
 	g.ChanceDeck = []string{"CH06"}
 	g.resolveTileLanding(&g.Players[0], 36, 7, 1, false)
+	if g.Phase != PhaseCardReveal || g.PendingCard == nil || g.PendingCard.Card.ID != "CH06" || g.Players[0].Position != 36 {
+		t.Fatalf("CH06 expected deferred PhaseCardReveal at 36, got phase=%s pos=%d pending=%+v", g.Phase, g.Players[0].Position, g.PendingCard)
+	}
+	if g.PendingCard.Sentiment != SentimentNegative {
+		t.Fatalf("CH06 landing on opponent RR should have negative sentiment, got %q", g.PendingCard.Sentiment)
+	}
+	if _, err := g.ApplyAction("p1", ActionPayload{Type: ActionAcknowledgeCard}); err != nil {
+		t.Fatalf("acknowledge CH06 failed: %v", err)
+	}
 	if g.Players[0].Position != 5 {
 		t.Fatalf("CH06 from 36 should land on tile 5, got %d", g.Players[0].Position)
 	}
@@ -303,8 +325,8 @@ func TestRule05ExactRentMonopolyMortgagedSiblingRRUtilityAndChanceCards(t *testi
 		t.Fatalf("CH06 cash mismatch: p1=%d p2=%d, want 8000/14000", g.Players[0].Cash, g.Players[1].Cash)
 	}
 
-	// 5. CH08 Nearest Utility from tile 36 -> tile 12 passes GO (+2000K), requires fresh 2d6 * 100K,
-	//    and rolling DOUBLES on that utility dice must NOT grant an extra turn!
+	// 5. CH08 Nearest Utility from tile 36 -> deferred card_reveal -> acknowledge -> tile 12 passes GO (+2000K),
+	//    requires fresh 2d6 * 100K, and rolling DOUBLES on that utility dice must NOT grant an extra turn!
 	g.Players[0].Position = 36
 	g.Players[0].Cash = 10000
 	g.Players[1].Cash = 10000
@@ -312,6 +334,12 @@ func TestRule05ExactRentMonopolyMortgagedSiblingRRUtilityAndChanceCards(t *testi
 	g.ConsecutiveDoubles = 0
 	g.ChanceDeck = []string{"CH08"}
 	g.resolveTileLanding(&g.Players[0], 36, 5, 1, false)
+	if g.Phase != PhaseCardReveal || g.PendingCard == nil || g.PendingCard.Card.ID != "CH08" {
+		t.Fatalf("CH08 expected PhaseCardReveal first, got phase=%s", g.Phase)
+	}
+	if _, err := g.ApplyAction("p1", ActionPayload{Type: ActionAcknowledgeCard}); err != nil {
+		t.Fatalf("acknowledge CH08 failed: %v", err)
+	}
 	if g.Phase != PhaseUtilityCardRoll || g.Players[0].Position != 12 {
 		t.Fatalf("CH08 expected PhaseUtilityCardRoll at 12, got phase=%s pos=%d", g.Phase, g.Players[0].Position)
 	}
@@ -545,6 +573,12 @@ func TestRule08JailThreeWaysOutForcedBailAndFullRightsInJail(t *testing.T) {
 	if _, err := g.ApplyAction("p1", ActionPayload{Type: ActionPayDebt}); err != nil {
 		t.Fatalf("PayDebt forced bail failed: %v", err)
 	}
+	if g.Phase != PhaseCardReveal || g.Players[0].InJail || g.Players[0].Position != 17 || g.Players[0].Cash != 200 {
+		t.Fatalf("expected PhaseCardReveal at 17 before ack: phase=%s inJail=%v pos=%d cash=%d", g.Phase, g.Players[0].InJail, g.Players[0].Position, g.Players[0].Cash)
+	}
+	if _, err := g.ApplyAction("p1", ActionPayload{Type: ActionAcknowledgeCard}); err != nil {
+		t.Fatalf("acknowledge CC08 after forced bail failed: %v", err)
+	}
 	if g.Players[0].InJail || g.Players[0].Position != 17 || g.Players[0].Cash != 400 {
 		// 100 + 300 + 300 - 500 + 200 = 400
 		t.Fatalf("after forced bail move: inJail=%v pos=%d cash=%d", g.Players[0].InJail, g.Players[0].Position, g.Players[0].Cash)
@@ -559,11 +593,23 @@ func TestRule09CH11GoBack3Tile36To33ChainDraw(t *testing.T) {
 	g.CommunityDeck = []string{"CC02"} // +2000K!
 
 	g.resolveTileLanding(&g.Players[0], 36, 6, 1, false)
-	if g.Players[0].Position != 33 {
-		t.Fatalf("expected position 33 after CH11 from 36, got %d", g.Players[0].Position)
+	if g.Phase != PhaseCardReveal || g.PendingCard == nil || g.PendingCard.Card.ID != "CH11" || g.Players[0].Position != 36 {
+		t.Fatalf("expected 1st PhaseCardReveal for CH11 at 36, got phase=%s pos=%d", g.Phase, g.Players[0].Position)
 	}
-	if g.Players[0].Cash != cashBefore+2000 {
-		t.Fatalf("expected Khi Van chain draw CC02 +2000K, cash=%d want=%d", g.Players[0].Cash, cashBefore+2000)
+	if _, err := g.ApplyAction("p1", ActionPayload{Type: ActionAcknowledgeCard}); err != nil {
+		t.Fatalf("acknowledge CH11 failed: %v", err)
+	}
+	if g.Players[0].Position != 33 || g.Phase != PhaseCardReveal || g.PendingCard == nil || g.PendingCard.Card.ID != "CC02" || g.PendingCard.TileIndex != 33 {
+		t.Fatalf("expected 2nd PhaseCardReveal for CC02 at 33, got pos=%d phase=%s pending=%+v", g.Players[0].Position, g.Phase, g.PendingCard)
+	}
+	if g.Players[0].Cash != cashBefore {
+		t.Fatalf("CC02 cash must NOT apply before 2nd acknowledge_card: cash=%d want=%d", g.Players[0].Cash, cashBefore)
+	}
+	if _, err := g.ApplyAction("p1", ActionPayload{Type: ActionAcknowledgeCard}); err != nil {
+		t.Fatalf("acknowledge CC02 failed: %v", err)
+	}
+	if g.Players[0].Cash != cashBefore+2000 || g.Phase != PhasePostRoll {
+		t.Fatalf("expected Khi Van chain draw CC02 +2000K, cash=%d want=%d phase=%s", g.Players[0].Cash, cashBefore+2000, g.Phase)
 	}
 }
 
@@ -579,11 +625,21 @@ func TestRule10CH13AndCC14RepairsLockedAtCardDraw(t *testing.T) {
 
 	g.CommunityDeck = []string{"CC14"}
 	g.resolveTileLanding(&g.Players[0], 2, 4, 1, false)
+	if g.Phase != PhaseCardReveal {
+		t.Fatalf("expected PhaseCardReveal for CC14, got %s", g.Phase)
+	}
+	// Selling houses during PhaseCardReveal must be blocked so player cannot dodge repair debt!
+	t1 := 1
+	if _, err := g.ApplyAction("p1", ActionPayload{Type: ActionSellHouse, TileID: &t1}); !errors.Is(err, ErrInvalidPhase) {
+		t.Fatalf("expected ErrInvalidPhase for SellHouse during PhaseCardReveal, got %v", err)
+	}
+	if _, err := g.ApplyAction("p1", ActionPayload{Type: ActionAcknowledgeCard}); err != nil {
+		t.Fatalf("acknowledge CC14 failed: %v", err)
+	}
 	if g.Phase != PhaseDebtResolution || g.PendingDebt == nil || g.PendingDebt.Amount != 2750 {
 		t.Fatalf("expected locked CC14 debt 2750K, got %+v", g.PendingDebt)
 	}
 	// Selling a house MUST NOT decrease the locked repair debt!
-	t1 := 1
 	if _, err := g.ApplyAction("p1", ActionPayload{Type: ActionSellHouse, TileID: &t1}); err != nil {
 		t.Fatalf("SellHouse during repair debt failed: %v", err)
 	}
@@ -601,6 +657,12 @@ func TestRule11CH15MultiCreditorBankruptcyAndBankBankruptcySequentialAuctions(t 
 	g.ChanceDeck = append([]string{"CH15"}, g.ChanceDeck...)
 
 	g.resolveTileLanding(&g.Players[0], 7, 7, 1, false)
+	if g.Phase != PhaseCardReveal {
+		t.Fatalf("expected PhaseCardReveal for CH15, got %s", g.Phase)
+	}
+	if _, err := g.ApplyAction("p1", ActionPayload{Type: ActionAcknowledgeCard}); err != nil {
+		t.Fatalf("acknowledge CH15 failed: %v", err)
+	}
 	if g.Phase != PhaseDebtResolution || g.PendingDebt.CreditorID != "multi" || g.PendingDebt.Amount != 1500 {
 		t.Fatalf("expected multi-creditor debt 1500K, got %+v", g.PendingDebt)
 	}
@@ -776,6 +838,12 @@ func TestEdgeCaseCC09MultiDebtorAndJailedFullRights(t *testing.T) {
 	g.CommunityDeck = append([]string{"CC09"}, g.CommunityDeck...)
 
 	g.resolveTileLanding(&g.Players[0], 2, 2, 1, false)
+	if g.Phase != PhaseCardReveal {
+		t.Fatalf("expected PhaseCardReveal for CC09, got %s", g.Phase)
+	}
+	if _, err := g.ApplyAction("p1", ActionPayload{Type: ActionAcknowledgeCard}); err != nil {
+		t.Fatalf("acknowledge CC09 failed: %v", err)
+	}
 	if g.Players[0].Cash != 1100 || g.Players[1].Cash != 400 {
 		t.Fatalf("CC09 immediate collection failed: p1=%d p2=%d", g.Players[0].Cash, g.Players[1].Cash)
 	}
@@ -906,16 +974,48 @@ func TestStress500FullAIGames(t *testing.T) {
 		playerCount := 2 + (gameIdx % 3) // 2, 3, or 4 players
 		diff := difficulties[gameIdx%len(difficulties)]
 		rules := GameRulesConfig{}
-		switch gameIdx % 4 {
+		switch gameIdx % 7 {
 		case 0:
-			// Official rules with generous safety cap only if natural marathon exceeds 350 turns
+			// Official rules with generous safety cap only if natural marathon exceeds 400 turns
 			rules = GameRulesConfig{TurnLimit: 0}
 		case 1:
 			rules = GameRulesConfig{FreeParkingPot: true, TurnLimit: 100}
 		case 2:
 			rules = GameRulesConfig{DoubleGoSalary: true, TurnLimit: 60}
 		case 3:
-			rules = GameRulesConfig{FreeParkingPot: true, DoubleGoSalary: true, TurnLimit: 100}
+			// Classic Vietnamese Sato/Phuong Nga preset
+			rules = GameRulesConfig{
+				FreeParkingPot:  true,
+				DoubleGoSalary:  true,
+				IncomeTaxChoice: true,
+				NoRentInJail:    true,
+				TurnLimit:       100,
+			}
+		case 4:
+			// Vietnamese ZingPlay Quick Win preset (35 turns)
+			rules = GameRulesConfig{
+				DoubleGoSalary:  true,
+				VietnamQuickWin: true,
+				TurnLimit:       35,
+			}
+		case 5:
+			// Traditional VN family rule: skip auction on decline
+			rules = GameRulesConfig{
+				SkipAuctionOnDecline: true,
+				NoRentInJail:         true,
+				TurnLimit:            60,
+			}
+		case 6:
+			// All Vietnamese rules enabled together
+			rules = GameRulesConfig{
+				FreeParkingPot:       true,
+				DoubleGoSalary:       true,
+				IncomeTaxChoice:      true,
+				NoRentInJail:         true,
+				SkipAuctionOnDecline: true,
+				VietnamQuickWin:      true,
+				TurnLimit:            100,
+			}
 		}
 
 		cfgs := make([]PlayerConfig, playerCount)

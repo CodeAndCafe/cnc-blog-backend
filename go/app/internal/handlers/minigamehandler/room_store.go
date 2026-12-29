@@ -231,12 +231,14 @@ func (m *RoomManager) sweepExpired(now time.Time) {
 	}
 }
 
-// SpawnRoomSweeper starts a shutdown-aware goroutine that prunes expired in-memory Monopoly rooms.
+// SpawnRoomSweeper starts a shutdown-aware goroutine that prunes expired in-memory
+// Monopoly and Gunny rooms.
 func SpawnRoomSweeper(ctx context.Context, st *state.AppState) {
 	if st == nil {
 		return
 	}
 	mgr := managerForState(st)
+	gunnyMgr := gunnyManagerForState(st)
 	var shutdownCh <-chan struct{}
 	if st.Realtime != nil {
 		shutdownCh = st.Realtime.ShutdownChan()
@@ -251,7 +253,9 @@ func SpawnRoomSweeper(ctx context.Context, st *state.AppState) {
 			case <-shutdownCh:
 				return
 			case now := <-ticker.C:
-				mgr.sweepExpired(now.UTC())
+				nowUTC := now.UTC()
+				mgr.sweepExpired(nowUTC)
+				gunnyMgr.sweepExpired(nowUTC)
 			}
 		}
 	}()

@@ -80,8 +80,11 @@ const (
 	// TTLMinigameLeaderboard caps cached public minigame leaderboard query pages.
 	TTLMinigameLeaderboard = 60 * time.Second
 
-	// KeyMinigameLeaderboardVersion tracks minigame leaderboard cache epoch.
+	// KeyMinigameLeaderboardVersion tracks Monopoly leaderboard cache epoch.
 	KeyMinigameLeaderboardVersion = "cnc:v1:minigame:lb:ver"
+
+	// KeyMinigameGunnyLeaderboardVersion tracks Gunny II leaderboard cache epoch.
+	KeyMinigameGunnyLeaderboardVersion = "cnc:v1:minigame:gunny:lb:ver"
 )
 
 // CachedUserProfile stores non-sensitive user profile and avatar fields in Valkey (never password hashes).
@@ -192,4 +195,9 @@ func KeyMediaVariant(variantID string) string {
 // KeyMinigameLeaderboard builds the versioned cache key for Monopoly leaderboard queries.
 func KeyMinigameLeaderboard(ver uint64, querySignature string) string {
 	return fmt.Sprintf("cnc:v1:minigame:lb:v%d:%s", ver, hashSegment(querySignature))
+}
+
+// KeyMinigameGunnyLeaderboard builds the versioned cache key for Gunny II leaderboard queries.
+func KeyMinigameGunnyLeaderboard(ver uint64, querySignature string) string {
+	return fmt.Sprintf("cnc:v1:minigame:gunny:lb:v%d:%s", ver, hashSegment(querySignature))
 }

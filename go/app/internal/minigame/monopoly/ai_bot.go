@@ -23,8 +23,8 @@ func (g *GameState) NextAIActor() (string, bool) {
 	if g == nil || g.Phase == PhaseGameOver {
 		return "", false
 	}
-	// 1. Incoming trade addressed to a bot.
-	if g.PendingTrade != nil {
+	// 1. Incoming trade addressed to a bot (only during phases where trades can be accepted).
+	if g.PendingTrade != nil && !isTradeBlockedPhase(g.Phase) {
 		if target, _ := g.findPlayer(g.PendingTrade.ToPlayerID); target != nil && !target.Bankrupt && target.PlayerType == PlayerTypeBot {
 			return target.ID, true
 		}
@@ -37,21 +37,42 @@ func (g *GameState) NextAIActor() (string, bool) {
 		}
 		return "", false
 	}
-	// 3. Pending 10% mortgage transfer waiting on a bot owner.
+	// 3. Deferred card reveal waiting on a bot acknowledgement.
+	if g.Phase == PhaseCardReveal && g.PendingCard != nil {
+		if actor, _ := g.findPlayer(g.PendingCard.PlayerID); actor != nil && !actor.Bankrupt && actor.PlayerType == PlayerTypeBot {
+			return actor.ID, true
+		}
+		return "", false
+	}
+	// 4. Jail-entry GOOJF confirmation waiting on a bot decision.
+	if g.Phase == PhaseJailEntryGOOJF && g.PendingJailEntry != nil {
+		if actor, _ := g.findPlayer(g.PendingJailEntry.PlayerID); actor != nil && !actor.Bankrupt && actor.PlayerType == PlayerTypeBot {
+			return actor.ID, true
+		}
+		return "", false
+	}
+	// 5. Vietnamese Income Tax choice waiting on a bot decision.
+	if g.Phase == PhaseTaxChoice && g.PendingTaxChoice != nil {
+		if actor, _ := g.findPlayer(g.PendingTaxChoice.PlayerID); actor != nil && !actor.Bankrupt && actor.PlayerType == PlayerTypeBot {
+			return actor.ID, true
+		}
+		return "", false
+	}
+	// 6. Pending 10% mortgage transfer waiting on a bot owner.
 	if g.Phase == PhaseMortgageTransfer && len(g.PendingMortgageTransfers) > 0 {
 		if owner, _ := g.findPlayer(g.PendingMortgageTransfers[0].OwnerID); owner != nil && !owner.Bankrupt && owner.PlayerType == PlayerTypeBot {
 			return owner.ID, true
 		}
 		return "", false
 	}
-	// 4. Debt resolution waiting on a bot debtor.
+	// 7. Debt resolution waiting on a bot debtor.
 	if g.Phase == PhaseDebtResolution && g.PendingDebt != nil {
 		if debtor, _ := g.findPlayer(g.PendingDebt.DebtorID); debtor != nil && !debtor.Bankrupt && debtor.PlayerType == PlayerTypeBot {
 			return debtor.ID, true
 		}
 		return "", false
 	}
-	// 5. Current turn player is a bot.
+	// 8. Current turn player is a bot.
 	if cur := g.currentPlayer(); cur != nil && !cur.Bankrupt && cur.PlayerType == PlayerTypeBot {
 		return cur.ID, true
 	}
@@ -83,8 +104,8 @@ func (g *GameState) DecideBotAction() (string, ActionPayload, bool) {
 		return "", ActionPayload{}, false
 	}
 
-	// 1. Evaluate incoming TradeOffer.
-	if g.PendingTrade != nil && g.PendingTrade.ToPlayerID == bot.ID {
+	// 1. Evaluate incoming TradeOffer when trades are permitted.
+	if g.PendingTrade != nil && !isTradeBlockedPhase(g.Phase) && g.PendingTrade.ToPlayerID == bot.ID {
 		if g.botShouldAcceptTrade(bot, g.PendingTrade) {
 			return bot.ID, ActionPayload{Type: ActionAcceptTrade}, true
 		}
@@ -95,8 +116,17 @@ func (g *GameState) DecideBotAction() (string, ActionPayload, bool) {
 	case PhaseAuction:
 		return bot.ID, g.botDecideAuction(bot), true
 
+	case PhaseCardReveal:
+		return bot.ID, ActionPayload{Type: ActionAcknowledgeCard}, true
+
 	case PhaseUtilityCardRoll:
 		return bot.ID, ActionPayload{Type: ActionRollUtilityDice}, true
+
+	case PhaseJailEntryGOOJF:
+		return bot.ID, g.botDecideJailEntry(bot), true
+
+	case PhaseTaxChoice:
+		return bot.ID, g.botDecideTaxChoice(), true
 
 	case PhaseMortgageTransfer:
 		return bot.ID, g.botDecideMortgageTransfer(bot), true
@@ -114,6 +144,25 @@ func (g *GameState) DecideBotAction() (string, ActionPayload, bool) {
 		return bot.ID, g.botDecidePostRoll(bot), true
 	}
 	return "", ActionPayload{}, false
+}
+
+func (g *GameState) botDecideJailEntry(bot *PlayerState) ActionPayload {
+	if len(bot.GOOJFCards) == 0 {
+		return ActionPayload{Type: ActionConfirmJailEnter}
+	}
+	unowned := g.countUnownedProperties()
+	dangerousBoard := g.opponentHasBuiltMonopoly(bot.ID)
+	if unowned >= 6 || !dangerousBoard {
+		return ActionPayload{Type: ActionConfirmJailUseGOOJF}
+	}
+	return ActionPayload{Type: ActionConfirmJailEnter}
+}
+
+func (g *GameState) botDecideTaxChoice() ActionPayload {
+	if g.PendingTaxChoice != nil && g.PendingTaxChoice.PercentAmount < g.PendingTaxChoice.FixedAmount {
+		return ActionPayload{Type: ActionChooseIncomeTax, TaxChoice: "percent"}
+	}
+	return ActionPayload{Type: ActionChooseIncomeTax, TaxChoice: "fixed"}
 }
 
 func (g *GameState) botCashReserve(diff BotDifficulty) int {

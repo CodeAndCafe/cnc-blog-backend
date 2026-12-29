@@ -115,22 +115,26 @@ type PendingMortgageTransferDTO struct {
 
 // DrawnCardDisplayDTO matches web/mobile DrawnCardDisplay.
 type DrawnCardDisplayDTO struct {
-	Card     monopoly.MonopolyCardSpec `json:"card"`
-	PlayerID string                    `json:"playerId"`
+	Card      monopoly.MonopolyCardSpec `json:"card"`
+	PlayerID  string                    `json:"playerId"`
+	TileIndex *int                      `json:"tileIndex,omitempty"`
+	DiceSum   int                       `json:"diceSum,omitempty"`
+	Sentiment monopoly.CardSentiment    `json:"sentiment"`
 }
 
 // GameEventDTO matches web/mobile GameEvent.
 type GameEventDTO struct {
-	Seq       int64   `json:"seq"`
-	Type      string  `json:"type"`
-	ActorID   *string `json:"actorId"`
-	TileIndex *int    `json:"tileIndex,omitempty"`
-	Amount    *int    `json:"amount,omitempty"`
-	Dice      []int   `json:"dice,omitempty"`
-	CardID    string  `json:"cardId,omitempty"`
-	MessageVi string  `json:"messageVi"`
-	MessageEn string  `json:"messageEn"`
-	Timestamp string  `json:"timestamp"`
+	Seq       int64                  `json:"seq"`
+	Type      string                 `json:"type"`
+	ActorID   *string                `json:"actorId"`
+	TileIndex *int                   `json:"tileIndex,omitempty"`
+	Amount    *int                   `json:"amount,omitempty"`
+	Dice      []int                  `json:"dice,omitempty"`
+	CardID    string                 `json:"cardId,omitempty"`
+	Sentiment monopoly.CardSentiment `json:"sentiment,omitempty"`
+	MessageVi string                 `json:"messageVi"`
+	MessageEn string                 `json:"messageEn"`
+	Timestamp string                 `json:"timestamp"`
 }
 
 // FinalStandingDTO matches web/mobile FinalStanding.
@@ -174,9 +178,12 @@ type MonopolyGameStateDTO struct {
 	ActiveAuction            *AuctionStateDTO             `json:"activeAuction"`
 	ActiveTrade              *TradeOfferDTO               `json:"activeTrade"`
 	PendingDebt              *PendingDebtDTO              `json:"pendingDebt"`
-	PendingMortgageTransfers []PendingMortgageTransferDTO `json:"pendingMortgageTransfers"`
-	LastDrawnCard            *DrawnCardDisplayDTO         `json:"lastDrawnCard"`
-	Events                   []GameEventDTO               `json:"events"`
+	PendingMortgageTransfers []PendingMortgageTransferDTO    `json:"pendingMortgageTransfers"`
+	LastDrawnCard            *DrawnCardDisplayDTO            `json:"lastDrawnCard"`
+	PendingJailEntry         *monopoly.PendingJailEntryState `json:"pendingJailEntry"`
+	PendingTaxChoice         *monopoly.PendingTaxChoiceState `json:"pendingTaxChoice"`
+	PendingUtilityRoll       bool                            `json:"pendingUtilityRoll"`
+	Events                   []GameEventDTO                  `json:"events"`
 	NextEventSeq             int64                        `json:"nextEventSeq"`
 	WinnerID                 *string                      `json:"winnerId"`
 	Standings                []FinalStandingDTO           `json:"standings"`
@@ -220,6 +227,8 @@ func mapWireEventType(raw string) string {
 		return "passed_go"
 	case "rent_charged", "utility_card_rent":
 		return "rent_paid"
+	case "no_rent_owner_in_jail":
+		return "rent_waived"
 	case "tax_due":
 		return "tax_paid"
 	case "free_parking_pot":
@@ -251,7 +260,10 @@ func mapWirePhase(g *monopoly.GameState) string {
 	if g.Phase == monopoly.PhaseGameOver {
 		return "game_over"
 	}
-	if g.PendingTrade != nil {
+	if g.PendingTrade != nil && (g.Phase == monopoly.PhasePreRoll ||
+		g.Phase == monopoly.PhaseBuyOrAuction ||
+		g.Phase == monopoly.PhasePostRoll ||
+		g.Phase == monopoly.PhaseDebtResolution) {
 		return "trade_pending"
 	}
 	switch g.Phase {
@@ -264,8 +276,14 @@ func mapWirePhase(g *monopoly.GameState) string {
 		return "buy_decision"
 	case monopoly.PhaseAuction:
 		return "auction"
-	case monopoly.PhaseUtilityCardRoll:
+	case monopoly.PhaseCardReveal:
 		return "card_reveal"
+	case monopoly.PhaseUtilityCardRoll:
+		return "utility_card_roll"
+	case monopoly.PhaseJailEntryGOOJF:
+		return "jail_entry_confirm"
+	case monopoly.PhaseTaxChoice:
+		return "tax_choice"
 	case monopoly.PhaseDebtResolution:
 		return "debt_resolution"
 	case monopoly.PhaseMortgageTransfer:
@@ -449,15 +467,58 @@ func buildGameStateDTO(room *monopolyRoom, g *monopoly.GameState) *MonopolyGameS
 	}
 
 	var drawnCard *DrawnCardDisplayDTO
-	if g.LastCard != nil {
-		actorID := ""
-		if len(g.Players) > 0 && g.CurrentPlayerIdx >= 0 && g.CurrentPlayerIdx < len(g.Players) {
-			actorID = g.Players[g.CurrentPlayerIdx].ID
+	if g.PendingCard != nil {
+		ti := g.PendingCard.TileIndex
+		sent := g.PendingCard.Sentiment
+		if sent == "" {
+			sent = monopoly.SentimentNeutral
+		}
+		cardCopy := g.PendingCard.Card
+		if cardCopy.Sentiment == "" {
+			cardCopy.Sentiment = sent
 		}
 		drawnCard = &DrawnCardDisplayDTO{
-			Card:     *g.LastCard,
-			PlayerID: actorID,
+			Card:      cardCopy,
+			PlayerID:  g.PendingCard.PlayerID,
+			TileIndex: &ti,
+			DiceSum:   g.PendingCard.DiceSum,
+			Sentiment: sent,
 		}
+	} else if g.LastCard != nil {
+		actorID := g.LastCardPlayerID
+		if actorID == "" && len(g.Players) > 0 && g.CurrentPlayerIdx >= 0 && g.CurrentPlayerIdx < len(g.Players) {
+			actorID = g.Players[g.CurrentPlayerIdx].ID
+		}
+		var tileIdxPtr *int
+		if g.LastCardTileIndex != nil {
+			ti := *g.LastCardTileIndex
+			tileIdxPtr = &ti
+		}
+		sent := g.LastCard.Sentiment
+		if sent == "" {
+			sent = monopoly.SentimentNeutral
+		}
+		cardCopy := *g.LastCard
+		if cardCopy.Sentiment == "" {
+			cardCopy.Sentiment = sent
+		}
+		drawnCard = &DrawnCardDisplayDTO{
+			Card:      cardCopy,
+			PlayerID:  actorID,
+			TileIndex: tileIdxPtr,
+			Sentiment: sent,
+		}
+	}
+
+	var pendingJailEntry *monopoly.PendingJailEntryState
+	if g.PendingJailEntry != nil {
+		cp := *g.PendingJailEntry
+		pendingJailEntry = &cp
+	}
+	var pendingTaxChoice *monopoly.PendingTaxChoiceState
+	if g.PendingTaxChoice != nil {
+		cp := *g.PendingTaxChoice
+		pendingTaxChoice = &cp
 	}
 
 	events := make([]GameEventDTO, len(g.Events))
@@ -475,6 +536,7 @@ func buildGameStateDTO(room *monopolyRoom, g *monopoly.GameState) *MonopolyGameS
 			Amount:    amtPtr,
 			Dice:      ev.Dice,
 			CardID:    ev.CardID,
+			Sentiment: ev.Sentiment,
 			MessageVi: ev.Message,
 			MessageEn: ev.Message,
 			Timestamp: nowISO,
@@ -529,13 +591,16 @@ func buildGameStateDTO(room *monopolyRoom, g *monopoly.GameState) *MonopolyGameS
 		LastDice:                 lastDice,
 		LastDiceWasDoubles:       lastDoubles,
 		CanRollAgain:             g.HasExtraRoll,
-		HasRolledThisTurn:        wirePhase == "turn_end" || wirePhase == "buy_decision",
+		HasRolledThisTurn:        wirePhase == "turn_end" || wirePhase == "buy_decision" || wirePhase == "card_reveal" || wirePhase == "utility_card_roll" || wirePhase == "jail_entry_confirm" || wirePhase == "tax_choice",
 		PendingBuyTileIndex:      g.PendingBuyTileID,
 		ActiveAuction:            activeAuction,
 		ActiveTrade:              activeTrade,
 		PendingDebt:              pendingDebt,
 		PendingMortgageTransfers: transfers,
 		LastDrawnCard:            drawnCard,
+		PendingJailEntry:         pendingJailEntry,
+		PendingTaxChoice:         pendingTaxChoice,
+		PendingUtilityRoll:       g.Phase == monopoly.PhaseUtilityCardRoll,
 		Events:                   events,
 		NextEventSeq:             g.EventSeq + 1,
 		WinnerID:                 optStringPtr(g.WinnerID),
@@ -554,6 +619,7 @@ type wireActionRequest struct {
 	TileIndex      *int   `json:"tileIndex,omitempty"`
 	Amount         int    `json:"amount,omitempty"`
 	Choice         string `json:"choice,omitempty"`
+	TaxChoice      string `json:"taxChoice,omitempty"`
 	ToPlayerID     string `json:"toPlayerId,omitempty"`
 	OfferCash      int    `json:"offerCash,omitempty"`
 	RequestCash    int    `json:"requestCash,omitempty"`
@@ -590,13 +656,22 @@ func (w wireActionRequest) toEngineAction(g *monopoly.GameState) (monopoly.Actio
 		if g != nil && g.Phase == monopoly.PhaseUtilityCardRoll {
 			actType = monopoly.ActionRollUtilityDice
 		} else {
-			// Card already resolved synchronously on the server; treat as harmless no-op.
-			return monopoly.ActionPayload{}, true
+			actType = monopoly.ActionAcknowledgeCard
 		}
+	case "confirm_jail_use_goojf":
+		actType = monopoly.ActionConfirmJailUseGOOJF
+	case "confirm_jail_enter", "decline_jail_goojf":
+		actType = monopoly.ActionConfirmJailEnter
+	case "choose_income_tax":
+		actType = monopoly.ActionChooseIncomeTax
 	case "pay_bail", "pay_jail_bail":
 		actType = monopoly.ActionPayBail
 	case "use_goojf", "use_jail_card":
-		actType = monopoly.ActionUseGOOJF
+		if g != nil && g.Phase == monopoly.PhaseJailEntryGOOJF {
+			actType = monopoly.ActionConfirmJailUseGOOJF
+		} else {
+			actType = monopoly.ActionUseGOOJF
+		}
 	case "buy_property":
 		actType = monopoly.ActionBuyProperty
 	case "decline_property":
@@ -633,11 +708,17 @@ func (w wireActionRequest) toEngineAction(g *monopoly.GameState) (monopoly.Actio
 		actType = monopoly.ActionType(rawType)
 	}
 
+	taxChoice := strings.TrimSpace(w.TaxChoice)
+	if taxChoice == "" && actType == monopoly.ActionChooseIncomeTax {
+		taxChoice = strings.TrimSpace(w.Choice)
+	}
+
 	return monopoly.ActionPayload{
 		Type:           actType,
 		TileID:         tilePtr,
 		Amount:         w.Amount,
 		Choice:         strings.TrimSpace(w.Choice),
+		TaxChoice:      taxChoice,
 		ToPlayerID:     strings.TrimSpace(w.ToPlayerID),
 		OfferCash:      w.OfferCash,
 		RequestCash:    w.RequestCash,

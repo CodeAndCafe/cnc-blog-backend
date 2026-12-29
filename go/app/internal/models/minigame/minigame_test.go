@@ -36,6 +36,16 @@ func TestSanitizeGuestDisplayNameAndLeaderboardQueryNormalize(t *testing.T) {
 	if q.Filter != "guest" || q.RuleMode != "all" || q.Sort != "peak_net_worth" || q.Limit != MaxLeaderboardSize || q.Offset != 0 {
 		t.Fatalf("unexpected normalized query: %+v", q)
 	}
+
+	gq := GunnyLeaderboardQuery{
+		Filter: "REGISTERED",
+		Sort:   "PIT_KOS",
+		Limit:  999,
+		Offset: -2,
+	}.Normalize()
+	if gq.Filter != "member" || gq.Sort != "pit_kos" || gq.Limit != MaxGunnyLeaderboardSize || gq.Offset != 0 {
+		t.Fatalf("unexpected normalized gunny query: %+v", gq)
+	}
 }
 
 func TestPostgresGuestMatchLeaderboardAndClaimIntegration(t *testing.T) {
@@ -199,10 +209,57 @@ func TestPostgresGuestMatchLeaderboardAndClaimIntegration(t *testing.T) {
 		t.Fatalf("QueryMatchHistory guest: (%+v, %v)", hist, appErr)
 	}
 
-	// 4. Claim guest session into registered user -> stats & history merge atomically!
+	// 3b. Record a completed Gunny match for the same guest and test Gunny leaderboard + rename + atomic claim!
+	gunnyMatchID := base.GenerateUUID()
+	if gRecErr := RecordCompletedGunnyMatch(ctx, scopedPool, GunnyMatchRecordInput{
+		MatchID:          gunnyMatchID,
+		RoomCode:         "GN0001",
+		Mode:             "boss_raid",
+		MapID:            "gulu",
+		BossID:           "gulu_king",
+		BotDifficulty:    "medium",
+		WinnerPlayerType: "guest",
+		WinnerPlayerID:   &guestID,
+		WinnerName:       "Khách Hoàn Kiếm",
+		TotalTurns:       14,
+		DurationSeconds:  180,
+		CreatedAt:        now.Add(-3 * time.Minute),
+		FinishedAt:       now,
+		Players: []GunnyMatchPlayerInput{
+			{
+				PlayerType:  "guest",
+				PlayerID:    &guestID,
+				DisplayName: "Khách Hoàn Kiếm",
+				AvatarSeed:  guest.AvatarSeed,
+				Team:        1,
+				WeaponID:    "ronglua",
+				AvatarID:    "mage",
+				Placement:   1,
+				DamageDealt: 5820,
+				Kills:       3,
+				PitKOs:      1,
+				BestHit:     640,
+				BossKilled:  true,
+				Score:       14200,
+				EloDelta:    24,
+				IsBot:       false,
+			},
+		},
+	}); gRecErr != nil {
+		t.Fatalf("RecordCompletedGunnyMatch: %v", gRecErr)
+	}
+	if _, renErr := UpdateGuestDisplayName(ctx, scopedPool, guest.ID, "Xạ Thủ Hoàn Kiếm"); renErr != nil {
+		t.Fatalf("UpdateGuestDisplayName atomic: %v", renErr)
+	}
+	gPage, appErr := QueryGunnyLeaderboard(ctx, scopedPool, GunnyLeaderboardQuery{Filter: "guest", Sort: "boss_clears"})
+	if appErr != nil || gPage.Total != 1 || gPage.Entries[0].DisplayName != "Xạ Thủ Hoàn Kiếm" || gPage.Entries[0].BossClears != 1 || gPage.Entries[0].PitKOs != 1 {
+		t.Fatalf("QueryGunnyLeaderboard guest after rename: (%+v, %v)", gPage, appErr)
+	}
+
+	// 4. Claim guest session into registered user -> Monopoly + Gunny stats & history merge atomically!
 	merged, appErr := ClaimGuestProfileToUser(ctx, scopedPool, guest.ID, userID, "pg_typhu", "Nguyễn Tỷ Phú", "")
-	if appErr != nil || merged != 1 {
-		t.Fatalf("ClaimGuestProfileToUser: merged=%d err=%v", merged, appErr)
+	if appErr != nil || merged != 2 {
+		t.Fatalf("ClaimGuestProfileToUser: merged=%d err=%v (want 2 across Monopoly+Gunny)", merged, appErr)
 	}
 	regPage, appErr := QueryLeaderboard(ctx, scopedPool, LeaderboardQuery{Filter: "registered", RuleMode: "official", Sort: "best_score"})
 	if appErr != nil || regPage.Total != 1 || regPage.Entries[0].PlayerID != userID.String() || regPage.Entries[0].BestScore != 72000 {
@@ -215,5 +272,17 @@ func TestPostgresGuestMatchLeaderboardAndClaimIntegration(t *testing.T) {
 	userHist, appErr := QueryMatchHistory(ctx, scopedPool, "user", userID, 10, 0)
 	if appErr != nil || len(userHist) != 1 || userHist[0].MatchID != matchID.String() {
 		t.Fatalf("QueryMatchHistory user after claim: (%+v, %v)", userHist, appErr)
+	}
+	gRegPage, appErr := QueryGunnyLeaderboard(ctx, scopedPool, GunnyLeaderboardQuery{Filter: "member", Sort: "elo"})
+	if appErr != nil || gRegPage.Total != 1 || gRegPage.Entries[0].PlayerID != userID.String() || gRegPage.Entries[0].BossClears != 1 {
+		t.Fatalf("QueryGunnyLeaderboard member after claim: (%+v, %v)", gRegPage, appErr)
+	}
+	gGuestAfter, appErr := QueryGunnyLeaderboard(ctx, scopedPool, GunnyLeaderboardQuery{Filter: "guest", Sort: "elo"})
+	if appErr != nil || gGuestAfter.Total != 0 {
+		t.Fatalf("expected 0 gunny guest rows after claim, got %+v", gGuestAfter)
+	}
+	gUserHist, appErr := QueryGunnyMatchHistory(ctx, scopedPool, "user", userID, 10, 0)
+	if appErr != nil || len(gUserHist) != 1 || gUserHist[0].MatchID != gunnyMatchID.String() {
+		t.Fatalf("QueryGunnyMatchHistory user after claim: (%+v, %v)", gUserHist, appErr)
 	}
 }

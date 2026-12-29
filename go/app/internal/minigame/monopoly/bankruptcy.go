@@ -226,6 +226,9 @@ func (g *GameState) executePlayerCreditorBankruptcy(debtor, creditor *PlayerStat
 		g.finishGame("last_standing")
 		return ev, nil
 	}
+	if g.checkVietnamQuickWin(creditor.ID) {
+		return ev, nil
+	}
 
 	if len(inheritedMortgaged) > 0 {
 		g.PendingMortgageTransfers = append(g.PendingMortgageTransfers, inheritedMortgaged...)

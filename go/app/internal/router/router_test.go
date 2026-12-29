@@ -136,6 +136,17 @@ func TestBuildAppHandlerRegistersAllGroupsWithoutConflictAndSelectsCorrectGroup(
 		{http.MethodPost, "/api/minigames/monopoly/rooms/ABC123/leave", "json_api_routes"},
 		{http.MethodGet, "/api/minigames/monopoly/leaderboard", "json_api_routes"},
 		{http.MethodGet, "/api/minigames/monopoly/history", "json_api_routes"},
+		{http.MethodGet, "/api/minigames/gunny/rooms", "json_api_routes"},
+		{http.MethodPost, "/api/minigames/gunny/rooms", "json_api_routes"},
+		{http.MethodGet, "/api/minigames/gunny/rooms/ABC123", "json_api_routes"},
+		{http.MethodPost, "/api/minigames/gunny/rooms/ABC123/join", "json_api_routes"},
+		{http.MethodPost, "/api/minigames/gunny/rooms/ABC123/loadout", "json_api_routes"},
+		{http.MethodPost, "/api/minigames/gunny/rooms/ABC123/start", "json_api_routes"},
+		{http.MethodPost, "/api/minigames/gunny/rooms/ABC123/action", "json_api_routes"},
+		{http.MethodPost, "/api/minigames/gunny/rooms/ABC123/step-ai", "json_api_routes"},
+		{http.MethodPost, "/api/minigames/gunny/rooms/ABC123/leave", "json_api_routes"},
+		{http.MethodGet, "/api/minigames/gunny/leaderboard", "json_api_routes"},
+		{http.MethodGet, "/api/minigames/gunny/history", "json_api_routes"},
 
 		// sse_routes
 		{http.MethodGet, "/api/posts/my-slug/comments/stream", "sse_routes"},
@@ -143,6 +154,7 @@ func TestBuildAppHandlerRegistersAllGroupsWithoutConflictAndSelectsCorrectGroup(
 		{http.MethodGet, "/api/chat/stream", "sse_routes"},
 		{http.MethodGet, "/api/chat/events", "sse_routes"},
 		{http.MethodGet, "/api/minigames/monopoly/rooms/ABC123/stream", "sse_routes"},
+		{http.MethodGet, "/api/minigames/gunny/rooms/ABC123/stream", "sse_routes"},
 
 		// download_routes
 		{http.MethodGet, "/api/chat/attachments/11111111-1111-4111-8111-111111111111/download", "download_routes"},

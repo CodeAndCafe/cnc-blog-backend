@@ -481,6 +481,7 @@ func TestPrivateRoomVisibilityAndWireEventTypeMapping(t *testing.T) {
 		"go_salary":                     "passed_go",
 		"rent_charged":                  "rent_paid",
 		"utility_card_rent":             "rent_paid",
+		"no_rent_owner_in_jail":         "rent_waived",
 		"tax_due":                       "tax_paid",
 		"free_parking_pot":              "free_parking_won",
 		"build_house":                   "house_built",
@@ -503,5 +504,228 @@ func TestPrivateRoomVisibilityAndWireEventTypeMapping(t *testing.T) {
 		if got := mapWireEventType(raw); got != want {
 			t.Errorf("mapWireEventType(%q) = %q, want %q", raw, got, want)
 		}
+	}
+}
+
+func TestHTTPNewPhasesCardRevealJailConfirmTaxChoiceAndVNRules(t *testing.T) {
+	st := newTestState(t)
+	mux := newTestMux(st)
+	mgr := managerForState(st)
+
+	guestRec := doJSON(t, mux, http.MethodPost, "/api/minigames/guest-session", map[string]any{
+		"displayName": "Tỷ Phú Hà Nội",
+	}, nil)
+	if guestRec.Code != http.StatusCreated {
+		t.Fatalf("create guest = %d %s", guestRec.Code, guestRec.Body.String())
+	}
+	var guestSess guestSessionResponse
+	_ = json.Unmarshal(guestRec.Body.Bytes(), &guestSess)
+	hdrs := map[string]string{guestTokenHeader: guestSess.GuestToken}
+
+	// 1. Create room with Vietnamese Classic + ZingPlay toggles + turnLimit=20 (must normalize to 35!).
+	recCreate := doJSON(t, mux, http.MethodPost, "/api/minigames/monopoly/rooms", map[string]any{
+		"mode":          "solo_ai",
+		"maxPlayers":    2,
+		"botDifficulty": "medium",
+		"tokenId":       "dragon",
+		"rules": map[string]any{
+			"freeParkingPot":       true,
+			"doubleGoSalary":       true,
+			"turnLimit":            20,
+			"incomeTaxChoice":      true,
+			"noRentInJail":         true,
+			"skipAuctionOnDecline": true,
+			"vietnamQuickWin":      true,
+		},
+	}, hdrs)
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("create VN rules room = %d %s", recCreate.Code, recCreate.Body.String())
+	}
+	var env roomEnvelopeResponse
+	_ = json.Unmarshal(recCreate.Body.Bytes(), &env)
+	if env.Room.RuleMode != monopoly.RuleHouse || env.Room.Rules.TurnLimit != 35 ||
+		!env.Room.Rules.IncomeTaxChoice || !env.Room.Rules.NoRentInJail ||
+		!env.Room.Rules.SkipAuctionOnDecline || !env.Room.Rules.VietnamQuickWin {
+		t.Fatalf("unexpected normalized VN rules: mode=%s rules=%+v", env.Room.RuleMode, env.Room.Rules)
+	}
+
+	// Prepare deterministic game state inside the room so we can drive every new HTTP phase cleanly!
+	rm := mgr.getRoom(env.Room.ID)
+	if rm == nil {
+		t.Fatal("room not found")
+	}
+	rm.mu.Lock()
+	g := rm.Game
+	humanIdx := -1
+	botIdx := -1
+	for i := range g.Players {
+		if g.Players[i].ID == guestSess.Profile.ID {
+			humanIdx = i
+		} else {
+			botIdx = i
+		}
+	}
+	if humanIdx < 0 || botIdx < 0 {
+		rm.mu.Unlock()
+		t.Fatalf("missing human/bot players: %+v", g.Players)
+	}
+	botID := g.Players[botIdx].ID
+
+	// Helper to position human as active player in pre_roll with fixed dice.
+	prepHumanTurn := func(pos int, d1, d2 int) {
+		rm.mu.Lock()
+		defer rm.mu.Unlock()
+		g.CurrentPlayerIdx = humanIdx
+		g.Phase = monopoly.PhasePreRoll
+		g.ConsecutiveDoubles = 0
+		g.HasExtraRoll = false
+		g.Players[humanIdx].InJail = false
+		g.Players[humanIdx].Position = pos
+		g.SetDiceRoller(func() (int, int) { return d1, d2 })
+	}
+	rm.mu.Unlock()
+
+	// 2. HTTP Deferred Card Reveal -> Utility Card Roll -> roll_utility_dice!
+	rm.mu.Lock()
+	g.Properties[12].OwnerID = botID // Opponent owns Cong Ty Dien Luc (tile 12)
+	g.ChanceDeck = []string{"CH08"}
+	rm.mu.Unlock()
+	prepHumanTurn(0, 3, 4) // Lands on tile 7 (Co Hoi)
+
+	recRoll1 := doJSON(t, mux, http.MethodPost, "/api/minigames/monopoly/rooms/"+env.Room.ID+"/action", map[string]any{
+		"type": "roll_dice",
+	}, hdrs)
+	if recRoll1.Code != http.StatusOK {
+		t.Fatalf("roll to Chance failed: %d %s", recRoll1.Code, recRoll1.Body.String())
+	}
+	var cardEnv roomEnvelopeResponse
+	_ = json.Unmarshal(recRoll1.Body.Bytes(), &cardEnv)
+	gs1 := cardEnv.Room.GameState
+	if gs1.Phase != "card_reveal" || gs1.LastDrawnCard == nil || gs1.LastDrawnCard.Card.ID != "CH08" ||
+		gs1.LastDrawnCard.Sentiment != monopoly.SentimentNegative || gs1.LastDrawnCard.TileIndex == nil || *gs1.LastDrawnCard.TileIndex != 7 ||
+		gs1.PendingUtilityRoll {
+		t.Fatalf("unexpected card_reveal DTO: phase=%s drawn=%+v util=%v", gs1.Phase, gs1.LastDrawnCard, gs1.PendingUtilityRoll)
+	}
+
+	// Acknowledge CH08 -> enters utility_card_roll with pendingUtilityRoll=true!
+	recAck1 := doJSON(t, mux, http.MethodPost, "/api/minigames/monopoly/rooms/"+env.Room.ID+"/action", map[string]any{
+		"type": "acknowledge_card",
+	}, hdrs)
+	if recAck1.Code != http.StatusOK {
+		t.Fatalf("acknowledge CH08 failed: %d %s", recAck1.Code, recAck1.Body.String())
+	}
+	var utilEnv roomEnvelopeResponse
+	_ = json.Unmarshal(recAck1.Body.Bytes(), &utilEnv)
+	if utilEnv.Room.GameState.Phase != "utility_card_roll" || !utilEnv.Room.GameState.PendingUtilityRoll {
+		t.Fatalf("expected utility_card_roll with pendingUtilityRoll=true, got phase=%s util=%v",
+			utilEnv.Room.GameState.Phase, utilEnv.Room.GameState.PendingUtilityRoll)
+	}
+
+	// Roll utility dice via roll_utility_dice!
+	recUtil := doJSON(t, mux, http.MethodPost, "/api/minigames/monopoly/rooms/"+env.Room.ID+"/action", map[string]any{
+		"type": "roll_utility_dice",
+	}, hdrs)
+	if recUtil.Code != http.StatusOK {
+		t.Fatalf("roll_utility_dice failed: %d %s", recUtil.Code, recUtil.Body.String())
+	}
+	var afterUtil roomEnvelopeResponse
+	_ = json.Unmarshal(recUtil.Body.Bytes(), &afterUtil)
+	if afterUtil.Room.GameState.Phase != "turn_end" || afterUtil.Room.GameState.PendingUtilityRoll {
+		t.Fatalf("expected turn_end after roll_utility_dice, got phase=%s util=%v",
+			afterUtil.Room.GameState.Phase, afterUtil.Room.GameState.PendingUtilityRoll)
+	}
+
+	// 3. HTTP Explicit Jail-Entry GOOJF Confirmation (use via use_jail_card alias AND decline via decline_jail_goojf)!
+	rm.mu.Lock()
+	g.Players[humanIdx].GOOJFCards = []monopoly.GOOJFCard{
+		{CardID: "CH10", Deck: monopoly.DeckChance},
+	}
+	rm.mu.Unlock()
+	prepHumanTurn(25, 2, 3) // Lands on tile 30 (Vao Tu)
+
+	recJail1 := doJSON(t, mux, http.MethodPost, "/api/minigames/monopoly/rooms/"+env.Room.ID+"/action", map[string]any{
+		"type": "roll_dice",
+	}, hdrs)
+	if recJail1.Code != http.StatusOK {
+		t.Fatalf("roll to GoToJail failed: %d %s", recJail1.Code, recJail1.Body.String())
+	}
+	var jailPromptEnv roomEnvelopeResponse
+	_ = json.Unmarshal(recJail1.Body.Bytes(), &jailPromptEnv)
+	if jailPromptEnv.Room.GameState.Phase != "jail_entry_confirm" || jailPromptEnv.Room.GameState.PendingJailEntry == nil ||
+		jailPromptEnv.Room.GameState.PendingJailEntry.Source != "go_to_jail_tile" ||
+		jailPromptEnv.Room.GameState.PendingJailEntry.GoojfCount != 1 {
+		t.Fatalf("expected jail_entry_confirm DTO, got phase=%s pending=%+v",
+			jailPromptEnv.Room.GameState.Phase, jailPromptEnv.Room.GameState.PendingJailEntry)
+	}
+
+	// Decline via alias "decline_jail_goojf" -> enters Jail and keeps card!
+	recDeclineJail := doJSON(t, mux, http.MethodPost, "/api/minigames/monopoly/rooms/"+env.Room.ID+"/action", map[string]any{
+		"type": "decline_jail_goojf",
+	}, hdrs)
+	if recDeclineJail.Code != http.StatusOK {
+		t.Fatalf("decline_jail_goojf failed: %d %s", recDeclineJail.Code, recDeclineJail.Body.String())
+	}
+	var enteredJailEnv roomEnvelopeResponse
+	_ = json.Unmarshal(recDeclineJail.Body.Bytes(), &enteredJailEnv)
+	hp := enteredJailEnv.Room.GameState.Players[humanIdx]
+	if enteredJailEnv.Room.GameState.Phase != "turn_end" || !hp.InJail || len(hp.GOOJFCards) != 1 || enteredJailEnv.Room.GameState.PendingJailEntry != nil {
+		t.Fatalf("expected human in jail keeping 1 GOOJF, phase=%s inJail=%v cards=%v",
+			enteredJailEnv.Room.GameState.Phase, hp.InJail, hp.GOOJFCards)
+	}
+
+	// Trigger again and confirm using GOOJF via "use_jail_card" alias!
+	prepHumanTurn(25, 2, 3)
+	_ = doJSON(t, mux, http.MethodPost, "/api/minigames/monopoly/rooms/"+env.Room.ID+"/action", map[string]any{
+		"type": "roll_dice",
+	}, hdrs)
+	recUseJail := doJSON(t, mux, http.MethodPost, "/api/minigames/monopoly/rooms/"+env.Room.ID+"/action", map[string]any{
+		"type": "use_jail_card",
+	}, hdrs)
+	if recUseJail.Code != http.StatusOK {
+		t.Fatalf("use_jail_card during jail_entry_confirm failed: %d %s", recUseJail.Code, recUseJail.Body.String())
+	}
+	var usedEnv roomEnvelopeResponse
+	_ = json.Unmarshal(recUseJail.Body.Bytes(), &usedEnv)
+	hp2 := usedEnv.Room.GameState.Players[humanIdx]
+	if usedEnv.Room.GameState.Phase != "turn_end" || hp2.InJail || hp2.Position != monopoly.JailTileIndex || len(hp2.GOOJFCards) != 0 {
+		t.Fatalf("expected human Just Visiting with 0 GOOJF after use_jail_card, phase=%s inJail=%v pos=%d cards=%v",
+			usedEnv.Room.GameState.Phase, hp2.InJail, hp2.Position, hp2.GOOJFCards)
+	}
+
+	// 4. HTTP Vietnamese Income Tax Choice (tax_choice -> choose_income_tax with taxChoice="percent")!
+	rm.mu.Lock()
+	g.Players[humanIdx].Cash = 10000 // 10% = 1000K vs 2000K fixed
+	rm.mu.Unlock()
+	prepHumanTurn(0, 1, 3) // Tile 4 (Thue Thu Nhap)
+
+	recTaxRoll := doJSON(t, mux, http.MethodPost, "/api/minigames/monopoly/rooms/"+env.Room.ID+"/action", map[string]any{
+		"type": "roll_dice",
+	}, hdrs)
+	if recTaxRoll.Code != http.StatusOK {
+		t.Fatalf("roll to tile 4 failed: %d %s", recTaxRoll.Code, recTaxRoll.Body.String())
+	}
+	var taxPromptEnv roomEnvelopeResponse
+	_ = json.Unmarshal(recTaxRoll.Body.Bytes(), &taxPromptEnv)
+	if taxPromptEnv.Room.GameState.Phase != "tax_choice" || taxPromptEnv.Room.GameState.PendingTaxChoice == nil ||
+		taxPromptEnv.Room.GameState.PendingTaxChoice.TileIndex != 4 ||
+		taxPromptEnv.Room.GameState.PendingTaxChoice.FixedAmount != 2000 ||
+		taxPromptEnv.Room.GameState.PendingTaxChoice.PercentAmount != 1000 {
+		t.Fatalf("unexpected tax_choice DTO: phase=%s pending=%+v",
+			taxPromptEnv.Room.GameState.Phase, taxPromptEnv.Room.GameState.PendingTaxChoice)
+	}
+
+	recTaxChoice := doJSON(t, mux, http.MethodPost, "/api/minigames/monopoly/rooms/"+env.Room.ID+"/action", map[string]any{
+		"type":      "choose_income_tax",
+		"taxChoice": "percent",
+	}, hdrs)
+	if recTaxChoice.Code != http.StatusOK {
+		t.Fatalf("choose_income_tax failed: %d %s", recTaxChoice.Code, recTaxChoice.Body.String())
+	}
+	var afterTaxEnv roomEnvelopeResponse
+	_ = json.Unmarshal(recTaxChoice.Body.Bytes(), &afterTaxEnv)
+	if afterTaxEnv.Room.GameState.Phase != "turn_end" || afterTaxEnv.Room.GameState.PendingTaxChoice != nil ||
+		afterTaxEnv.Room.GameState.Players[humanIdx].Cash != 9000 || afterTaxEnv.Room.GameState.FreeParkingPot != 1000 {
+		t.Fatalf("unexpected state after choose_income_tax: phase=%s cash=%d pot=%d",
+			afterTaxEnv.Room.GameState.Phase, afterTaxEnv.Room.GameState.Players[humanIdx].Cash, afterTaxEnv.Room.GameState.FreeParkingPot)
 	}
 }

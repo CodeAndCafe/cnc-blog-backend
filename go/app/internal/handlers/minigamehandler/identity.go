@@ -231,9 +231,12 @@ func createOrResumeGuestSession(w http.ResponseWriter, r *http.Request, st *stat
 					if st != nil && st.DB != nil {
 						if updated, err := mgmodel.UpdateGuestDisplayName(r.Context(), st.DB, guestID, clean); err == nil && updated != nil {
 							doc = updated
+							redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyMinigameLeaderboardVersion)
+							redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyMinigameGunnyLeaderboardVersion)
 						}
 					} else {
 						doc = mgr.updateMemGuestName(guestID, clean)
+						gunnyManagerForState(st).updateMemGunnyGuestName(guestID, clean)
 					}
 				}
 				signed := setGuestCookie(w, st, doc.ID)
@@ -318,6 +321,7 @@ func patchGuestSession(w http.ResponseWriter, r *http.Request, st *state.AppStat
 	}
 
 	mgr := managerForState(st)
+	gunnyMgr := gunnyManagerForState(st)
 	var doc *mgmodel.GuestProfileDoc
 	if st != nil && st.DB != nil {
 		updated, updErr := mgmodel.UpdateGuestDisplayName(r.Context(), st.DB, guestID, cleanName)
@@ -327,12 +331,14 @@ func patchGuestSession(w http.ResponseWriter, r *http.Request, st *state.AppStat
 		}
 		doc = updated
 		redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyMinigameLeaderboardVersion)
+		redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyMinigameGunnyLeaderboardVersion)
 	} else {
 		doc = mgr.updateMemGuestName(guestID, cleanName)
 		if doc == nil {
 			apperr.StatusMessage(http.StatusNotFound, "Không tìm thấy hồ sơ khách").WriteResponse(w)
 			return
 		}
+		gunnyMgr.updateMemGunnyGuestName(guestID, cleanName)
 	}
 
 	signed := setGuestCookie(w, st, doc.ID)
@@ -378,6 +384,7 @@ func claimGuestSession(w http.ResponseWriter, r *http.Request, st *state.AppStat
 
 	reg := resolveRegisteredProfile(r, st, jwtUser)
 	mgr := managerForState(st)
+	gunnyMgr := gunnyManagerForState(st)
 	mergedGames := 0
 	if st != nil && st.DB != nil {
 		var claimErr *apperr.AppError
@@ -389,6 +396,7 @@ func claimGuestSession(w http.ResponseWriter, r *http.Request, st *state.AppStat
 			return
 		}
 		redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyMinigameLeaderboardVersion)
+		redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyMinigameGunnyLeaderboardVersion)
 	} else {
 		var claimErr *apperr.AppError
 		mergedGames, claimErr = mgr.claimMemGuestToUser(guestID, reg)
@@ -396,6 +404,7 @@ func claimGuestSession(w http.ResponseWriter, r *http.Request, st *state.AppStat
 			claimErr.WriteResponse(w)
 			return
 		}
+		mergedGames += gunnyMgr.claimMemGunnyGuestToUser(guestID, reg)
 	}
 
 	clearGuestCookie(w, st)

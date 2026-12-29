@@ -104,7 +104,8 @@ func FindGuestProfileByID(ctx context.Context, q base.DBTX, guestID uuid.UUID) (
 	return &doc, nil
 }
 
-// UpdateGuestDisplayName renames a guest profile and syncs its leaderboard row if present.
+// UpdateGuestDisplayName renames a guest profile and atomically syncs both
+// Monopoly and Gunny leaderboard rows inside one transaction when backed by a pool.
 func UpdateGuestDisplayName(ctx context.Context, q base.DBTX, guestID uuid.UUID, displayName string) (*GuestProfileDoc, *apperr.AppError) {
 	cleanName := SanitizeGuestDisplayName(displayName)
 	if len([]rune(cleanName)) < MinGuestNameRunes {
@@ -121,28 +122,59 @@ func UpdateGuestDisplayName(ctx context.Context, q base.DBTX, guestID uuid.UUID,
 		}, nil
 	}
 
-	var doc GuestProfileDoc
-	err := q.QueryRow(
-		ctx,
-		`UPDATE minigame_guest_profiles
-		 SET display_name = $1, updated_at = NOW()
-		 WHERE id = $2
-		 RETURNING id, display_name, avatar_seed, claimed_by_user_id, created_at, updated_at`,
-		cleanName, guestID,
-	).Scan(&doc.ID, &doc.DisplayName, &doc.AvatarSeed, &doc.ClaimedByUserID, &doc.CreatedAt, &doc.UpdatedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, apperr.StatusMessage(http.StatusNotFound, "Không tìm thấy hồ sơ khách")
+	execRename := func(runner base.DBTX) *apperr.AppError {
+		var doc GuestProfileDoc
+		err := runner.QueryRow(
+			ctx,
+			`UPDATE minigame_guest_profiles
+			 SET display_name = $1, updated_at = NOW()
+			 WHERE id = $2
+			 RETURNING id, display_name, avatar_seed, claimed_by_user_id, created_at, updated_at`,
+			cleanName, guestID,
+		).Scan(&doc.ID, &doc.DisplayName, &doc.AvatarSeed, &doc.ClaimedByUserID, &doc.CreatedAt, &doc.UpdatedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return apperr.StatusMessage(http.StatusNotFound, "Không tìm thấy hồ sơ khách")
+		}
+		if err != nil {
+			return apperr.FromError(err)
+		}
+		if _, err := runner.Exec(
+			ctx,
+			`UPDATE minigame_monopoly_leaderboard
+			 SET display_name = $1, updated_at = NOW()
+			 WHERE player_type = 'guest' AND player_id = $2`,
+			cleanName, guestID,
+		); err != nil {
+			return apperr.FromError(err)
+		}
+		if _, err := runner.Exec(
+			ctx,
+			`UPDATE minigame_gunny_leaderboard
+			 SET display_name = $1, updated_at = NOW()
+			 WHERE player_type = 'guest' AND player_id = $2`,
+			cleanName, guestID,
+		); err != nil {
+			return apperr.FromError(err)
+		}
+		return nil
 	}
-	if err != nil {
-		return nil, apperr.FromError(err)
+
+	if pool, ok := q.(*pgxpool.Pool); ok {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			return nil, apperr.FromError(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if appErr := execRename(tx); appErr != nil {
+			return nil, appErr
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, apperr.FromError(err)
+		}
+	} else if appErr := execRename(q); appErr != nil {
+		return nil, appErr
 	}
-	_, _ = q.Exec(
-		ctx,
-		`UPDATE minigame_monopoly_leaderboard
-		 SET display_name = $1, updated_at = NOW()
-		 WHERE player_type = 'guest' AND player_id = $2`,
-		cleanName, guestID,
-	)
+
 	return FindGuestProfileByID(ctx, q, guestID)
 }
 
@@ -286,6 +318,90 @@ func ClaimGuestProfileToUser(
 	} else if !errors.Is(lbErr, pgx.ErrNoRows) {
 		return 0, apperr.FromError(lbErr)
 	}
+
+	// Reassign Gunny II match history and merge Gunny leaderboard rows in the same transaction.
+	gunnyTag, err := tx.Exec(
+		ctx,
+		`UPDATE minigame_gunny_match_players
+		 SET player_type = 'user', player_id = $1, display_name = $2
+		 WHERE player_type = 'guest' AND player_id = $3`,
+		userID, displayName, guestID,
+	)
+	if err != nil {
+		return 0, apperr.FromError(err)
+	}
+	gunnyMerged := int(gunnyTag.RowsAffected())
+
+	if _, err := tx.Exec(
+		ctx,
+		`UPDATE minigame_gunny_matches
+		 SET winner_player_type = 'user', winner_player_id = $1, winner_name = $2
+		 WHERE winner_player_type = 'guest' AND winner_player_id = $3`,
+		userID, displayName, guestID,
+	); err != nil {
+		return 0, apperr.FromError(err)
+	}
+
+	var (
+		ggELO, ggGames, ggWins, ggBoss, ggPitKOs, ggBestHit, ggBestScore int
+		ggTotalDmg                                                       int64
+		ggLastPlayed                                                     time.Time
+	)
+	glbErr := tx.QueryRow(
+		ctx,
+		`SELECT elo_rating, games_played, wins, boss_clears,
+		        total_damage, pit_kos, best_hit, best_score, last_played_at
+		 FROM minigame_gunny_leaderboard
+		 WHERE player_type = 'guest' AND player_id = $1 FOR UPDATE`,
+		guestID,
+	).Scan(&ggELO, &ggGames, &ggWins, &ggBoss, &ggTotalDmg, &ggPitKOs, &ggBestHit, &ggBestScore, &ggLastPlayed)
+	if glbErr == nil {
+		if gunnyMerged < ggGames {
+			gunnyMerged = ggGames
+		}
+		_, err = tx.Exec(
+			ctx,
+			`INSERT INTO minigame_gunny_leaderboard (
+			     player_type, player_id, display_name, username, avatar_url, avatar_seed,
+			     elo_rating, games_played, wins, boss_clears,
+			     total_damage, pit_kos, best_hit, best_score, last_played_at, updated_at
+			 ) VALUES (
+			     'user', $1, $2, $3, $4, '',
+			     $5, $6, $7, $8,
+			     $9, $10, $11, $12, $13, NOW()
+			 )
+			 ON CONFLICT (player_type, player_id) DO UPDATE SET
+			     display_name = EXCLUDED.display_name,
+			     username = EXCLUDED.username,
+			     avatar_url = CASE WHEN EXCLUDED.avatar_url <> '' THEN EXCLUDED.avatar_url ELSE minigame_gunny_leaderboard.avatar_url END,
+			     elo_rating = GREATEST(minigame_gunny_leaderboard.elo_rating, EXCLUDED.elo_rating),
+			     games_played = minigame_gunny_leaderboard.games_played + EXCLUDED.games_played,
+			     wins = minigame_gunny_leaderboard.wins + EXCLUDED.wins,
+			     boss_clears = minigame_gunny_leaderboard.boss_clears + EXCLUDED.boss_clears,
+			     total_damage = minigame_gunny_leaderboard.total_damage + EXCLUDED.total_damage,
+			     pit_kos = minigame_gunny_leaderboard.pit_kos + EXCLUDED.pit_kos,
+			     best_hit = GREATEST(minigame_gunny_leaderboard.best_hit, EXCLUDED.best_hit),
+			     best_score = GREATEST(minigame_gunny_leaderboard.best_score, EXCLUDED.best_score),
+			     last_played_at = GREATEST(minigame_gunny_leaderboard.last_played_at, EXCLUDED.last_played_at),
+			     updated_at = NOW()`,
+			userID, displayName, username, avatarURL,
+			ggELO, ggGames, ggWins, ggBoss,
+			ggTotalDmg, ggPitKOs, ggBestHit, ggBestScore, ggLastPlayed,
+		)
+		if err != nil {
+			return 0, apperr.FromError(err)
+		}
+		if _, err := tx.Exec(
+			ctx,
+			`DELETE FROM minigame_gunny_leaderboard WHERE player_type = 'guest' AND player_id = $1`,
+			guestID,
+		); err != nil {
+			return 0, apperr.FromError(err)
+		}
+	} else if !errors.Is(glbErr, pgx.ErrNoRows) {
+		return 0, apperr.FromError(glbErr)
+	}
+	mergedGames += gunnyMerged
 
 	if err := tx.Commit(ctx); err != nil {
 		return 0, apperr.FromError(err)
