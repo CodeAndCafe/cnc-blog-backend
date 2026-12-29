@@ -93,10 +93,15 @@ func extractGuestToken(r *http.Request, allowQuery bool) string {
 }
 
 func verifyGuestToken(st *state.AppState, signed string) (uuid.UUID, bool) {
-	if st == nil || st.CookieSigner == nil || strings.TrimSpace(signed) == "" {
+	trimmed := strings.TrimSpace(signed)
+	if st == nil || st.CookieSigner == nil || trimmed == "" {
 		return uuid.Nil, false
 	}
-	rawID, ok := st.CookieSigner.Verify(strings.TrimSpace(signed))
+	rawID, ok := st.CookieSigner.Verify(trimmed)
+	if !ok && strings.Contains(trimmed, " ") {
+		// Standard base64 MACs may contain '+' which unencoded URL query strings decode as ' '.
+		rawID, ok = st.CookieSigner.Verify(strings.ReplaceAll(trimmed, " ", "+"))
+	}
 	if !ok {
 		return uuid.Nil, false
 	}
@@ -233,10 +238,14 @@ func createOrResumeGuestSession(w http.ResponseWriter, r *http.Request, st *stat
 							doc = updated
 							redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyMinigameLeaderboardVersion)
 							redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyMinigameGunnyLeaderboardVersion)
+							redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyMinigameUnoLeaderboardVersion)
+							redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyMinigameKittensLeaderboardVersion)
 						}
 					} else {
 						doc = mgr.updateMemGuestName(guestID, clean)
 						gunnyManagerForState(st).updateMemGunnyGuestName(guestID, clean)
+						unoManagerForState(st).updateMemUnoGuestName(guestID, clean)
+						kittensManagerForState(st).updateMemKittensGuestName(guestID, clean)
 					}
 				}
 				signed := setGuestCookie(w, st, doc.ID)
@@ -322,6 +331,8 @@ func patchGuestSession(w http.ResponseWriter, r *http.Request, st *state.AppStat
 
 	mgr := managerForState(st)
 	gunnyMgr := gunnyManagerForState(st)
+	unoMgr := unoManagerForState(st)
+	kittensMgr := kittensManagerForState(st)
 	var doc *mgmodel.GuestProfileDoc
 	if st != nil && st.DB != nil {
 		updated, updErr := mgmodel.UpdateGuestDisplayName(r.Context(), st.DB, guestID, cleanName)
@@ -332,6 +343,8 @@ func patchGuestSession(w http.ResponseWriter, r *http.Request, st *state.AppStat
 		doc = updated
 		redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyMinigameLeaderboardVersion)
 		redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyMinigameGunnyLeaderboardVersion)
+		redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyMinigameUnoLeaderboardVersion)
+		redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyMinigameKittensLeaderboardVersion)
 	} else {
 		doc = mgr.updateMemGuestName(guestID, cleanName)
 		if doc == nil {
@@ -339,6 +352,8 @@ func patchGuestSession(w http.ResponseWriter, r *http.Request, st *state.AppStat
 			return
 		}
 		gunnyMgr.updateMemGunnyGuestName(guestID, cleanName)
+		unoMgr.updateMemUnoGuestName(guestID, cleanName)
+		kittensMgr.updateMemKittensGuestName(guestID, cleanName)
 	}
 
 	signed := setGuestCookie(w, st, doc.ID)
@@ -385,6 +400,8 @@ func claimGuestSession(w http.ResponseWriter, r *http.Request, st *state.AppStat
 	reg := resolveRegisteredProfile(r, st, jwtUser)
 	mgr := managerForState(st)
 	gunnyMgr := gunnyManagerForState(st)
+	unoMgr := unoManagerForState(st)
+	kittensMgr := kittensManagerForState(st)
 	mergedGames := 0
 	if st != nil && st.DB != nil {
 		var claimErr *apperr.AppError
@@ -397,6 +414,8 @@ func claimGuestSession(w http.ResponseWriter, r *http.Request, st *state.AppStat
 		}
 		redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyMinigameLeaderboardVersion)
 		redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyMinigameGunnyLeaderboardVersion)
+		redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyMinigameUnoLeaderboardVersion)
+		redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyMinigameKittensLeaderboardVersion)
 	} else {
 		var claimErr *apperr.AppError
 		mergedGames, claimErr = mgr.claimMemGuestToUser(guestID, reg)
@@ -405,6 +424,8 @@ func claimGuestSession(w http.ResponseWriter, r *http.Request, st *state.AppStat
 			return
 		}
 		mergedGames += gunnyMgr.claimMemGunnyGuestToUser(guestID, reg)
+		mergedGames += unoMgr.claimMemUnoGuestToUser(guestID, reg)
+		mergedGames += kittensMgr.claimMemKittensGuestToUser(guestID, reg)
 	}
 
 	clearGuestCookie(w, st)

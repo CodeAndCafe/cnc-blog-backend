@@ -104,8 +104,8 @@ func FindGuestProfileByID(ctx context.Context, q base.DBTX, guestID uuid.UUID) (
 	return &doc, nil
 }
 
-// UpdateGuestDisplayName renames a guest profile and atomically syncs both
-// Monopoly and Gunny leaderboard rows inside one transaction when backed by a pool.
+// UpdateGuestDisplayName renames a guest profile and atomically syncs
+// Monopoly, Gunny, and UNO leaderboard rows inside one transaction when backed by a pool.
 func UpdateGuestDisplayName(ctx context.Context, q base.DBTX, guestID uuid.UUID, displayName string) (*GuestProfileDoc, *apperr.AppError) {
 	cleanName := SanitizeGuestDisplayName(displayName)
 	if len([]rune(cleanName)) < MinGuestNameRunes {
@@ -150,6 +150,24 @@ func UpdateGuestDisplayName(ctx context.Context, q base.DBTX, guestID uuid.UUID,
 		if _, err := runner.Exec(
 			ctx,
 			`UPDATE minigame_gunny_leaderboard
+			 SET display_name = $1, updated_at = NOW()
+			 WHERE player_type = 'guest' AND player_id = $2`,
+			cleanName, guestID,
+		); err != nil {
+			return apperr.FromError(err)
+		}
+		if _, err := runner.Exec(
+			ctx,
+			`UPDATE minigame_uno_leaderboard
+			 SET display_name = $1, updated_at = NOW()
+			 WHERE player_type = 'guest' AND player_id = $2`,
+			cleanName, guestID,
+		); err != nil {
+			return apperr.FromError(err)
+		}
+		if _, err := runner.Exec(
+			ctx,
+			`UPDATE minigame_kittens_leaderboard
 			 SET display_name = $1, updated_at = NOW()
 			 WHERE player_type = 'guest' AND player_id = $2`,
 			cleanName, guestID,
@@ -402,6 +420,18 @@ func ClaimGuestProfileToUser(
 		return 0, apperr.FromError(glbErr)
 	}
 	mergedGames += gunnyMerged
+
+	unoMerged, err := claimUnoGuestInTx(ctx, tx, guestID, userID, username, displayName, avatarURL)
+	if err != nil {
+		return 0, apperr.FromError(err)
+	}
+	mergedGames += unoMerged
+
+	kittensMerged, err := claimKittensGuestInTx(ctx, tx, guestID, userID, username, displayName, avatarURL)
+	if err != nil {
+		return 0, apperr.FromError(err)
+	}
+	mergedGames += kittensMerged
 
 	if err := tx.Commit(ctx); err != nil {
 		return 0, apperr.FromError(err)

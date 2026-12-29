@@ -64,6 +64,8 @@ func RegisterJSONRoutes(mux *http.ServeMux, st *state.AppState) {
 	})
 
 	registerGunnyJSONRoutes(mux, st)
+	registerUnoJSONRoutes(mux, st)
+	registerKittensJSONRoutes(mux, st)
 }
 
 // RegisterSSERoutes mounts uncompressed Mini Game SSE stream routes on sseMux.
@@ -73,6 +75,12 @@ func RegisterSSERoutes(mux *http.ServeMux, st *state.AppState) {
 	})
 	mux.HandleFunc("GET /api/minigames/gunny/rooms/{id}/stream", func(w http.ResponseWriter, r *http.Request) {
 		streamGunnyRoom(w, r, st)
+	})
+	mux.HandleFunc("GET /api/minigames/uno/rooms/{id}/stream", func(w http.ResponseWriter, r *http.Request) {
+		streamUnoRoom(w, r, st)
+	})
+	mux.HandleFunc("GET /api/minigames/kittens/rooms/{id}/stream", func(w http.ResponseWriter, r *http.Request) {
+		streamKittensRoom(w, r, st)
 	})
 }
 

@@ -85,6 +85,12 @@ const (
 
 	// KeyMinigameGunnyLeaderboardVersion tracks Gunny II leaderboard cache epoch.
 	KeyMinigameGunnyLeaderboardVersion = "cnc:v1:minigame:gunny:lb:ver"
+
+	// KeyMinigameUnoLeaderboardVersion tracks UNO Studio-HD leaderboard cache epoch.
+	KeyMinigameUnoLeaderboardVersion = "cnc:v1:minigame:uno:lb:ver"
+
+	// KeyMinigameKittensLeaderboardVersion tracks Exploding Kittens Studio-HD leaderboard cache epoch.
+	KeyMinigameKittensLeaderboardVersion = "cnc:v1:minigame:kittens:lb:ver"
 )
 
 // CachedUserProfile stores non-sensitive user profile and avatar fields in Valkey (never password hashes).
@@ -200,4 +206,14 @@ func KeyMinigameLeaderboard(ver uint64, querySignature string) string {
 // KeyMinigameGunnyLeaderboard builds the versioned cache key for Gunny II leaderboard queries.
 func KeyMinigameGunnyLeaderboard(ver uint64, querySignature string) string {
 	return fmt.Sprintf("cnc:v1:minigame:gunny:lb:v%d:%s", ver, hashSegment(querySignature))
+}
+
+// KeyMinigameUnoLeaderboard builds the versioned cache key for UNO Studio-HD leaderboard queries.
+func KeyMinigameUnoLeaderboard(ver uint64, querySignature string) string {
+	return fmt.Sprintf("cnc:v1:minigame:uno:lb:v%d:%s", ver, hashSegment(querySignature))
+}
+
+// KeyMinigameKittensLeaderboard builds the versioned cache key for Exploding Kittens Studio-HD leaderboard queries.
+func KeyMinigameKittensLeaderboard(ver uint64, querySignature string) string {
+	return fmt.Sprintf("cnc:v1:minigame:kittens:lb:v%d:%s", ver, hashSegment(querySignature))
 }
