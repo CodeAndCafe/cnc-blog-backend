@@ -411,41 +411,206 @@ func ListConversationPeerIDs(ctx context.Context, q base.DBTX, userID uuid.UUID)
 	return ListConversationPeerIDsClient(ctx, q, userID)
 }
 
-// AddMembers adds one or more users to an existing group conversation atomically.
+// LoadConversationMembersAndUnreadForCallerClient loads a conversation, verifies callerID
+// membership (404 if missing, 403 if not a member), returns the ordered participant list, and
+// computes caller-only unread count in a single DB roundtrip.
+func LoadConversationMembersAndUnreadForCallerClient(
+	ctx context.Context,
+	q base.DBTX,
+	conversationID, callerID uuid.UUID,
+) (*ChatConversationDoc, []ChatParticipantJSON, uint64, *apperr.AppError) {
+	rows, err := q.Query(
+		ctx,
+		"SELECT c.id, c.kind, c.title, c.avatar_url, c.last_message_preview, "+
+			"c.last_message_sender_id, c.last_message_at, c.created_at, c.updated_at, "+
+			"cm.user_id, cm.role, cm.nickname, "+
+			"u.id AS resolved_user_id, u.username, u.full_name, u.avatar_image_url, u.last_seen_at, "+
+			"CASE WHEN cm.user_id = $2 THEN ( "+
+			"SELECT COUNT(*)::BIGINT "+
+			"FROM chat_messages msg "+
+			"WHERE msg.conversation_id = c.id "+
+			"AND msg.created_at > cm.last_read_at "+
+			"AND msg.sender_id <> $2 "+
+			") ELSE 0::BIGINT END AS caller_unread "+
+			"FROM chat_conversations c "+
+			"LEFT JOIN chat_members cm ON cm.conversation_id = c.id "+
+			"LEFT JOIN users u ON u.id = cm.user_id "+
+			"WHERE c.id = $1 "+
+			"ORDER BY (cm.role = 'admin') DESC NULLS LAST, cm.joined_at ASC, cm.user_id ASC",
+		conversationID,
+		callerID,
+	)
+	if err != nil {
+		return nil, nil, 0, apperr.Internal(err.Error())
+	}
+	defer rows.Close()
+
+	var conv *ChatConversationDoc
+	members := []ChatParticipantJSON{}
+	callerIsMember := false
+	var callerUnread uint64
+
+	for rows.Next() {
+		var (
+			c              ChatConversationDoc
+			userID         *uuid.UUID
+			rawRole        *string
+			rawNickname    *string
+			resolvedUserID *uuid.UUID
+			rawUsername    *string
+			rawFullName    *string
+			rawAvatar      *string
+			lastSeenTS     *time.Time
+			unreadI64      int64
+		)
+		if err := rows.Scan(
+			&c.ID,
+			&c.Kind,
+			&c.Title,
+			&c.AvatarURL,
+			&c.LastMessagePreview,
+			&c.LastMessageSenderID,
+			&c.LastMessageAt,
+			&c.CreatedAt,
+			&c.UpdatedAt,
+			&userID,
+			&rawRole,
+			&rawNickname,
+			&resolvedUserID,
+			&rawUsername,
+			&rawFullName,
+			&rawAvatar,
+			&lastSeenTS,
+			&unreadI64,
+		); err != nil {
+			return nil, nil, 0, apperr.Internal(err.Error())
+		}
+		if conv == nil {
+			c.LastMessageAt = c.LastMessageAt.UTC()
+			c.CreatedAt = c.CreatedAt.UTC()
+			c.UpdatedAt = c.UpdatedAt.UTC()
+			conv = &c
+		}
+		if userID == nil {
+			continue
+		}
+		if *userID == callerID {
+			callerIsMember = true
+			callerUnread = i64ToU64Clamped(unreadI64)
+		}
+		if resolvedUserID == nil {
+			continue
+		}
+		role := "member"
+		if rawRole != nil && *rawRole != "" {
+			role = *rawRole
+		}
+		username := derefOrEmpty(rawUsername)
+		fullName := derefOrEmpty(rawFullName)
+		if strings.TrimSpace(fullName) == "" {
+			fullName = username
+		}
+		var lastSeenAt *string
+		if lastSeenTS != nil {
+			formatted := base.FormatJSISO(lastSeenTS.UTC())
+			lastSeenAt = &formatted
+		}
+		members = append(members, ChatParticipantJSON{
+			ID:            *userID,
+			Username:      username,
+			FullName:      fullName,
+			AvatarURL:     user.SanitizeImageURL(derefOrEmpty(rawAvatar)),
+			Role:          role,
+			Nickname:      nonEmptyTrimmedPtr(derefOrEmpty(rawNickname)),
+			IsOnline:      false,
+			LastSeenAt:    lastSeenAt,
+			OnlineClients: []string{},
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, 0, apperr.Internal(err.Error())
+	}
+	if conv == nil {
+		return nil, nil, 0, apperr.StatusMessage(http.StatusNotFound, "Conversation not found")
+	}
+	if !callerIsMember {
+		return nil, nil, 0, apperr.StatusMessage(http.StatusForbidden, "You are not a member of this conversation")
+	}
+	return conv, members, callerUnread, nil
+}
+
+// VerifyConversationsMembershipClient batch-checks existence and caller membership for conversationIDs
+// in a single query. Map presence means conversation exists; bool value indicates caller membership.
+func VerifyConversationsMembershipClient(
+	ctx context.Context,
+	q base.DBTX,
+	conversationIDs []uuid.UUID,
+	userID uuid.UUID,
+) (map[uuid.UUID]bool, *apperr.AppError) {
+	status := make(map[uuid.UUID]bool, len(conversationIDs))
+	if len(conversationIDs) == 0 {
+		return status, nil
+	}
+	rows, err := q.Query(
+		ctx,
+		"SELECT c.id, "+
+			"EXISTS (SELECT 1 FROM chat_members cm WHERE cm.conversation_id = c.id AND cm.user_id = $2) AS is_member "+
+			"FROM chat_conversations c "+
+			"WHERE c.id = ANY($1)",
+		conversationIDs,
+		userID,
+	)
+	if err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			cid      uuid.UUID
+			isMember bool
+		)
+		if err := rows.Scan(&cid, &isMember); err != nil {
+			return nil, apperr.Internal(err.Error())
+		}
+		status[cid] = isMember
+	}
+	if err := rows.Err(); err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	return status, nil
+}
+
+// AddMembers adds one or more users to an existing group conversation atomically in 1 statement
+// using unnest() instead of an N+1 INSERT loop.
 func AddMembers(
 	ctx context.Context,
 	db TxBeginner,
 	conversationID uuid.UUID,
 	userIDs []uuid.UUID,
 ) *apperr.AppError {
-	tx, err := db.Begin(ctx)
-	if err != nil {
-		return apperr.Internal(err.Error())
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	for _, uid := range userIDs {
-		if _, err := tx.Exec(
+	if len(userIDs) == 0 {
+		if _, err := db.Exec(
 			ctx,
-			"INSERT INTO chat_members (conversation_id, user_id, role, joined_at, last_read_at) "+
-				"VALUES ($1, $2, 'member', clock_timestamp(), clock_timestamp()) "+
-				"ON CONFLICT (conversation_id, user_id) DO NOTHING",
+			"UPDATE chat_conversations SET updated_at = clock_timestamp() WHERE id = $1",
 			conversationID,
-			uid,
 		); err != nil {
 			return apperr.Internal(err.Error())
 		}
+		return nil
 	}
-
-	if _, err := tx.Exec(
+	if _, err := db.Exec(
 		ctx,
-		"UPDATE chat_conversations SET updated_at = clock_timestamp() WHERE id = $1",
+		"WITH inserted AS ( "+
+			"INSERT INTO chat_members (conversation_id, user_id, role, joined_at, last_read_at) "+
+			"SELECT $1, uid, 'member', clock_timestamp(), clock_timestamp() "+
+			"FROM unnest($2::uuid[]) AS uid "+
+			"ON CONFLICT (conversation_id, user_id) DO NOTHING "+
+			") "+
+			"UPDATE chat_conversations SET updated_at = clock_timestamp() WHERE id = $1",
 		conversationID,
+		userIDs,
 	); err != nil {
-		return apperr.Internal(err.Error())
-	}
-
-	if err := tx.Commit(ctx); err != nil {
 		return apperr.Internal(err.Error())
 	}
 	return nil

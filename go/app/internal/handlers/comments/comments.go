@@ -231,20 +231,44 @@ func invalidatePostCommentsCache(ctx context.Context, st *state.AppState, postID
 		return
 	}
 	idRef := postID.String()
+	rawKeys := []string{postSlug, idRef}
+	if st.DB != nil {
+		if histSlugs, hErr := post.ListSlugHistory(ctx, st.DB, postID); hErr == nil && len(histSlugs) > 0 {
+			rawKeys = append(rawKeys, histSlugs...)
+		}
+	}
+	seen := make(map[string]struct{}, len(rawKeys)*2)
+	keys := make([]string, 0, len(rawKeys)*2)
+	addKey := func(raw string) {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			return
+		}
+		if _, dup := seen[t]; !dup {
+			seen[t] = struct{}{}
+			keys = append(keys, t)
+		}
+	}
+	for _, rk := range rawKeys {
+		addKey(rk)
+		if f := utilrs.FormatSlugStr(strings.TrimSpace(rk)); f != "" {
+			addKey(f)
+		}
+	}
+
 	commentsVer := st.PostCache.CommentsVersion(ctx, st.Redis)
-	st.PostCache.InvalidateCommentsForPost(postSlug, idRef)
+	st.PostCache.InvalidateCommentsForPost(keys...)
 	if st.Redis != nil {
-		redisclient.Delete(
-			ctx,
-			st.Redis,
-			redisclient.KeyPostComments(commentsVer, postSlug),
-			redisclient.KeyPostComments(commentsVer, idRef),
-		)
+		delKeys := make([]string, 0, len(keys))
+		for _, k := range keys {
+			delKeys = append(delKeys, redisclient.KeyPostComments(commentsVer, k))
+		}
+		redisclient.Delete(ctx, st.Redis, delKeys...)
 	}
 	if st.Realtime != nil {
 		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{
 			Scope: postcache.ScopeCommentsPost,
-			Keys:  []string{postSlug, idRef},
+			Keys:  keys,
 		})
 	}
 }
@@ -270,15 +294,20 @@ func listPostComments(w http.ResponseWriter, r *http.Request, st *state.AppState
 		}
 	}
 
-	redisKey := redisclient.KeyPostComments(commentsVer, trimmed)
 	if st.Redis != nil {
-		if raw, ok := redisclient.GetBytesFast(ctx, st.Redis, redisKey); ok {
-			var cached comment.PostCommentsLookup
-			if err := json.Unmarshal(raw, &cached); err == nil && cached.PostID != uuid.Nil {
-				if entry, _, bErr := buildCommentEntry(cached.PostID, cached.PostSlug, cached.Comments); bErr == nil {
-					cache.PutComments(entry, cached.PostSlug, cached.PostID.String(), trimmed)
-					writeCommentEntryResponse(w, r, entry, viewerID)
-					return
+		redisLookupKeys := []string{trimmed}
+		if formatted != "" && formatted != trimmed {
+			redisLookupKeys = append(redisLookupKeys, formatted)
+		}
+		for _, lk := range redisLookupKeys {
+			if raw, ok := redisclient.GetBytesFast(ctx, st.Redis, redisclient.KeyPostComments(commentsVer, lk)); ok {
+				var cached comment.PostCommentsLookup
+				if err := json.Unmarshal(raw, &cached); err == nil && cached.PostID != uuid.Nil {
+					if entry, _, bErr := buildCommentEntry(cached.PostID, cached.PostSlug, cached.Comments); bErr == nil {
+						cache.PutComments(entry, cached.PostSlug, cached.PostID.String(), lk)
+						writeCommentEntryResponse(w, r, entry, viewerID)
+						return
+					}
 				}
 			}
 		}
@@ -288,6 +317,11 @@ func listPostComments(w http.ResponseWriter, r *http.Request, st *state.AppState
 	entry, appErr := cache.DoComments(ctx, sfKey, func(sfCtx context.Context) (postcache.CachedCommentEntry, *apperr.AppError) {
 		if existing, ok := cache.GetComments(trimmed); ok {
 			return existing, nil
+		}
+		if formatted != "" && formatted != trimmed {
+			if existing, ok := cache.GetComments(formatted); ok {
+				return existing, nil
+			}
 		}
 		lookup, qErr := comment.FindPostAndListActiveByIDOrSlug(sfCtx, st.DB, rawSlug)
 		if qErr != nil {
@@ -301,13 +335,17 @@ func listPostComments(w http.ResponseWriter, r *http.Request, st *state.AppState
 			return postcache.CachedCommentEntry{}, bErr
 		}
 		idRef := lookup.PostID.String()
-		cache.PutComments(built, lookup.PostSlug, idRef, trimmed)
+		cacheKeys := []string{lookup.PostSlug, idRef}
+		if lookup.MatchedHistorySlug != "" && lookup.MatchedHistorySlug != lookup.PostSlug && lookup.MatchedHistorySlug != idRef {
+			cacheKeys = append(cacheKeys, lookup.MatchedHistorySlug)
+		}
+		cache.PutComments(built, cacheKeys...)
 		if st.Redis != nil {
 			if recBytes, mErr := apperr.MarshalJSONNoEscape(rec); mErr == nil {
 				redisclient.SetBytesAsync(st.Redis, redisclient.KeyPostComments(commentsVer, lookup.PostSlug), recBytes, redisclient.TTLPostComments)
 				redisclient.SetBytesAsync(st.Redis, redisclient.KeyPostComments(commentsVer, idRef), recBytes, redisclient.TTLPostComments)
-				if trimmed != lookup.PostSlug && trimmed != idRef {
-					redisclient.SetBytesAsync(st.Redis, redisKey, recBytes, redisclient.TTLPostComments)
+				if lookup.MatchedHistorySlug != "" && lookup.MatchedHistorySlug != lookup.PostSlug && lookup.MatchedHistorySlug != idRef {
+					redisclient.SetBytesAsync(st.Redis, redisclient.KeyPostComments(commentsVer, lookup.MatchedHistorySlug), recBytes, redisclient.TTLPostComments)
 				}
 			}
 		}
@@ -331,7 +369,7 @@ func writePing(w http.ResponseWriter) error {
 }
 
 func serveCommentSSE(w http.ResponseWriter, ctx context.Context, hub *realtime.RealtimeHub, postID uuid.UUID, postSlug string, keepAlive time.Duration) {
-	sub := hub.SubscribeComments()
+	sub := hub.SubscribeCommentsForPost(postID)
 	defer sub.Close()
 
 	h := w.Header()
@@ -621,26 +659,39 @@ func createPostComment(w http.ResponseWriter, r *http.Request, st *state.AppStat
 		}
 	}
 
-	for i := range pending {
-		n := pending[i]
-		if nErr := n.Insert(ctx, st.DB); nErr != nil {
+	if len(pending) > 0 {
+		if nErr := notification.InsertBatch(ctx, st.DB, pending); nErr != nil {
 			nErr.WriteResponse(w)
 			return
 		}
-		unread, cErr := notification.CountUnread(ctx, st.DB, n.RecipientUserID)
+		recipientIDs := make([]uuid.UUID, len(pending))
+		for i := range pending {
+			recipientIDs[i] = pending[i].RecipientUserID
+		}
+		unreadByUser, cErr := notification.CountUnreadForUsers(ctx, st.DB, recipientIDs)
 		if cErr != nil {
 			cErr.WriteResponse(w)
 			return
 		}
-		redisclient.SetUint64(ctx, st.Redis, redisclient.KeyNotifUnread(n.RecipientUserID), unread, redisclient.TTLUnread)
-		nid := n.ID
-		st.Realtime.PublishNotification(realtime.NotificationStreamEvent{
-			RecipientUserID: n.RecipientUserID,
-			Kind:            "notification_created",
-			UnreadCount:     unread,
-			Notification:    n.ToViewJSON(),
-			NotificationID:  &nid,
-		})
+		if st.Redis != nil {
+			entries := make(map[string]uint64, len(pending))
+			for i := range pending {
+				uid := pending[i].RecipientUserID
+				entries[redisclient.KeyNotifUnread(uid)] = unreadByUser[uid]
+			}
+			redisclient.SetUint64Batch(ctx, st.Redis, entries, redisclient.TTLUnread)
+		}
+		for i := range pending {
+			n := pending[i]
+			nid := n.ID
+			st.Realtime.PublishNotification(realtime.NotificationStreamEvent{
+				RecipientUserID: n.RecipientUserID,
+				Kind:            "notification_created",
+				UnreadCount:     unreadByUser[n.RecipientUserID],
+				Notification:    n.ToViewJSON(),
+				NotificationID:  &nid,
+			})
+		}
 	}
 
 	invalidatePostCommentsCache(ctx, st, p.ID, p.Slug)
@@ -819,6 +870,7 @@ func toggleCommentLike(w http.ResponseWriter, r *http.Request, st *state.AppStat
 		return
 	}
 
+	canonicalPostSlug := existing.PostSlug
 	if hasLiked && existing.UserID != authUser.ID {
 		alreadyUnread, hErr := notification.HasUnreadLikeNotification(ctx, st.DB, existing.UserID, authUser.ID, existing.ID)
 		if hErr != nil {
@@ -838,6 +890,9 @@ func toggleCommentLike(w http.ResponseWriter, r *http.Request, st *state.AppStat
 					return
 				} else if pm != nil {
 					postTitle = pm.Title
+					if pm.Slug != "" {
+						canonicalPostSlug = pm.Slug
+					}
 				}
 				actorFullName := actor.FullName
 				if strings.TrimSpace(actorFullName) == "" {
@@ -856,7 +911,7 @@ func toggleCommentLike(w http.ResponseWriter, r *http.Request, st *state.AppStat
 					ActorAvatarURL:  cv.SanitizeURL(actorAvatar),
 					Kind:            "comment_like",
 					PostID:          existing.PostID,
-					PostSlug:        existing.PostSlug,
+					PostSlug:        canonicalPostSlug,
 					PostTitle:       postTitle,
 					CommentID:       existing.ID,
 					Preview:         notification.MakeNotificationPreview(existing.Content),
@@ -885,13 +940,13 @@ func toggleCommentLike(w http.ResponseWriter, r *http.Request, st *state.AppStat
 		}
 	}
 
-	invalidatePostCommentsCache(ctx, st, existing.PostID, existing.PostSlug)
+	invalidatePostCommentsCache(ctx, st, existing.PostID, canonicalPostSlug)
 
 	lc := likeCount
 	st.Realtime.PublishComment(realtime.CommentStreamEvent{
 		Kind:        "comment_liked",
 		PostID:      existing.PostID,
-		PostSlug:    existing.PostSlug,
+		PostSlug:    canonicalPostSlug,
 		CommentID:   existing.ID,
 		ParentID:    existing.ParentID,
 		LikeCount:   &lc,

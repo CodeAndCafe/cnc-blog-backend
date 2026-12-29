@@ -251,7 +251,7 @@ func writeChatSSELoop(
 	}
 }
 
-// GET /api/chat/stream (and alias GET /api/chat/events) — live SSE chat & presence stream.
+// GET /api/chat/stream (and alias GET /api/chat/events) - live SSE chat & presence stream.
 // Authenticated via Authorization: Bearer <jwt> OR ?token=<jwt>.
 // Connecting NEVER passively marks a user online; for non-background streams with a valid
 // sessionId, dropping the stream unregisters that foreground session immediately (unless shutting down).
@@ -281,9 +281,9 @@ func streamChat(w http.ResponseWriter, r *http.Request, st *state.AppState) *app
 		rawSessionID = vals[0]
 	}
 
-	chatSub := st.Realtime.SubscribeChat()
+	chatSub := st.Realtime.SubscribeChatForUser(authUser.ID)
 	defer chatSub.Close()
-	presSub := st.Realtime.SubscribePresence()
+	presSub := st.Realtime.SubscribePresenceForUser(authUser.ID)
 	defer presSub.Close()
 	shutdownCh := st.Realtime.ShutdownChan()
 

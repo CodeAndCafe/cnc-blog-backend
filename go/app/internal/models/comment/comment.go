@@ -316,14 +316,16 @@ func scanCommentRow(row pgx.Row) (*CommentDoc, error) {
 
 // PostCommentsLookup holds the resolved active post identity and its active comments from 1 SQL query.
 type PostCommentsLookup struct {
-	PostID   uuid.UUID    `json:"postId"`
-	PostSlug string       `json:"postSlug"`
-	Comments []CommentDoc `json:"comments"`
+	PostID             uuid.UUID    `json:"postId"`
+	PostSlug           string       `json:"postSlug"`
+	Comments           []CommentDoc `json:"comments"`
+	MatchedHistorySlug string       `json:"-"`
 }
 
-// FindPostAndListActiveByIDOrSlug resolves an active post by UUID or slug and loads all of its
-// active comments (joined with users) in a single PostgreSQL round-trip.
-// Returns (nil, nil) when no active post matches raw.
+// FindPostAndListActiveByIDOrSlug resolves an active post by UUID, canonical slug, or 1-hop
+// historical slug and loads all of its active comments (joined with users) in 1 SQL round-trip.
+// Returns (nil, nil) when no active post matches raw. Both PostSlug and every CommentDoc.PostSlug
+// always carry the canonical posts.slug.
 func FindPostAndListActiveByIDOrSlug(ctx context.Context, q base.DBTX, raw string) (*PostCommentsLookup, *apperr.AppError) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -336,7 +338,7 @@ func FindPostAndListActiveByIDOrSlug(ctx context.Context, q base.DBTX, raw strin
 		args []any
 	)
 
-	const selectTail = "SELECT tp.id, tp.slug, " +
+	const selectTail = "SELECT tp.id, tp.slug, tp.matched_history_slug, " +
 		"c.id, c.post_id, c.post_slug, c.user_id, " +
 		"COALESCE(NULLIF(BTRIM(u.username), ''), c.author_username), " +
 		"COALESCE(NULLIF(BTRIM(u.full_name), ''), c.author_full_name), " +
@@ -352,24 +354,36 @@ func FindPostAndListActiveByIDOrSlug(ctx context.Context, q base.DBTX, raw strin
 	if id, err := uuid.Parse(trimmed); err == nil {
 		if formattedSlug == trimmed {
 			sql = "WITH target_post AS ( " +
-				"(SELECT id, slug FROM posts WHERE id = $1 AND deleted = FALSE LIMIT 1) " +
+				"(SELECT id, slug, ''::text AS matched_history_slug FROM posts WHERE id = $1 AND deleted = FALSE LIMIT 1) " +
 				"UNION ALL " +
-				"(SELECT id, slug FROM posts WHERE slug = $2 AND deleted = FALSE LIMIT 1) " +
+				"(SELECT id, slug, ''::text AS matched_history_slug FROM posts WHERE slug = $2 AND deleted = FALSE LIMIT 1) " +
+				"UNION ALL " +
+				"(SELECT p.id, p.slug, h.slug AS matched_history_slug FROM post_slug_history h JOIN posts p ON p.id = h.post_id WHERE h.slug = $2 AND p.deleted = FALSE LIMIT 1) " +
 				"LIMIT 1) " + selectTail
 			args = []any{id, trimmed}
 		} else {
 			sql = "WITH target_post AS ( " +
-				"(SELECT id, slug FROM posts WHERE id = $1 AND deleted = FALSE LIMIT 1) " +
+				"(SELECT id, slug, ''::text AS matched_history_slug FROM posts WHERE id = $1 AND deleted = FALSE LIMIT 1) " +
 				"UNION ALL " +
-				"(SELECT id, slug FROM posts WHERE deleted = FALSE AND slug IN ($2, $3) LIMIT 1) " +
+				"(SELECT id, slug, ''::text AS matched_history_slug FROM posts WHERE deleted = FALSE AND slug IN ($2, $3) ORDER BY (slug = $2) DESC LIMIT 1) " +
+				"UNION ALL " +
+				"(SELECT p.id, p.slug, h.slug AS matched_history_slug FROM post_slug_history h JOIN posts p ON p.id = h.post_id WHERE h.slug IN ($2, $3) AND p.deleted = FALSE ORDER BY (h.slug = $2) DESC LIMIT 1) " +
 				"LIMIT 1) " + selectTail
 			args = []any{id, trimmed, formattedSlug}
 		}
 	} else if formattedSlug == trimmed {
-		sql = "WITH target_post AS (SELECT id, slug FROM posts WHERE slug = $1 AND deleted = FALSE LIMIT 1) " + selectTail
+		sql = "WITH target_post AS ( " +
+			"(SELECT id, slug, ''::text AS matched_history_slug FROM posts WHERE slug = $1 AND deleted = FALSE LIMIT 1) " +
+			"UNION ALL " +
+			"(SELECT p.id, p.slug, h.slug AS matched_history_slug FROM post_slug_history h JOIN posts p ON p.id = h.post_id WHERE h.slug = $1 AND p.deleted = FALSE LIMIT 1) " +
+			"LIMIT 1) " + selectTail
 		args = []any{trimmed}
 	} else {
-		sql = "WITH target_post AS (SELECT id, slug FROM posts WHERE deleted = FALSE AND slug IN ($1, $2) LIMIT 1) " + selectTail
+		sql = "WITH target_post AS ( " +
+			"(SELECT id, slug, ''::text AS matched_history_slug FROM posts WHERE deleted = FALSE AND slug IN ($1, $2) ORDER BY (slug = $1) DESC LIMIT 1) " +
+			"UNION ALL " +
+			"(SELECT p.id, p.slug, h.slug AS matched_history_slug FROM post_slug_history h JOIN posts p ON p.id = h.post_id WHERE h.slug IN ($1, $2) AND p.deleted = FALSE ORDER BY (h.slug = $1) DESC LIMIT 1) " +
+			"LIMIT 1) " + selectTail
 		args = []any{trimmed, formattedSlug}
 	}
 
@@ -382,29 +396,30 @@ func FindPostAndListActiveByIDOrSlug(ctx context.Context, q base.DBTX, raw strin
 	var result *PostCommentsLookup
 	for rows.Next() {
 		var (
-			postID        uuid.UUID
-			postSlug      string
-			commentID     *uuid.UUID
-			cPostID       *uuid.UUID
-			cPostSlug     *string
-			cUserID       *uuid.UUID
-			authorUser    *string
-			authorFull    *string
-			authorAvatar  *string
-			parentID      *uuid.UUID
-			replyToCmtID  *uuid.UUID
-			replyToUserID *uuid.UUID
-			replyToUser   *string
-			replyToFull   *string
-			mentions      []string
-			content       *string
-			likes         []uuid.UUID
-			deleted       *bool
-			createdAt     *time.Time
-			updatedAt     *time.Time
+			postID             uuid.UUID
+			postSlug           string
+			matchedHistorySlug string
+			commentID          *uuid.UUID
+			cPostID            *uuid.UUID
+			cPostSlug          *string
+			cUserID            *uuid.UUID
+			authorUser         *string
+			authorFull         *string
+			authorAvatar       *string
+			parentID           *uuid.UUID
+			replyToCmtID       *uuid.UUID
+			replyToUserID      *uuid.UUID
+			replyToUser        *string
+			replyToFull        *string
+			mentions           []string
+			content            *string
+			likes              []uuid.UUID
+			deleted            *bool
+			createdAt          *time.Time
+			updatedAt          *time.Time
 		)
 		if scanErr := rows.Scan(
-			&postID, &postSlug,
+			&postID, &postSlug, &matchedHistorySlug,
 			&commentID, &cPostID, &cPostSlug, &cUserID,
 			&authorUser, &authorFull, &authorAvatar,
 			&parentID, &replyToCmtID, &replyToUserID,
@@ -415,9 +430,10 @@ func FindPostAndListActiveByIDOrSlug(ctx context.Context, q base.DBTX, raw strin
 		}
 		if result == nil {
 			result = &PostCommentsLookup{
-				PostID:   postID,
-				PostSlug: postSlug,
-				Comments: []CommentDoc{},
+				PostID:             postID,
+				PostSlug:           postSlug,
+				Comments:           []CommentDoc{},
+				MatchedHistorySlug: matchedHistorySlug,
 			}
 		}
 		if commentID == nil {
@@ -438,9 +454,8 @@ func FindPostAndListActiveByIDOrSlug(ctx context.Context, q base.DBTX, raw strin
 		if cPostID != nil {
 			doc.PostID = *cPostID
 		}
-		if cPostSlug != nil {
-			doc.PostSlug = *cPostSlug
-		}
+		// Always expose canonical tp.slug on CommentDoc.PostSlug (never a stale denormalized value).
+		doc.PostSlug = postSlug
 		if cUserID != nil {
 			doc.UserID = *cUserID
 		}

@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # =============================================================================
-# CNC Blog Backend — Pure Go Production Dockerfile (Non-Root, Env-Only Config)
+# CNC Blog Backend - Pure Go Production Dockerfile (Non-Root, Env-Only Config)
 # Built via GitHub Actions CI/CD -> GHCR -> Pulled by Coolify (Sop4Banh pattern)
 # =============================================================================
 
@@ -31,7 +31,7 @@ LABEL org.opencontainers.image.title="cnc-blog-backend" \
       org.opencontainers.image.version="${CNC_RELEASE_TAG}"
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates tzdata curl \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 --system cncblog \
     && useradd --uid 10001 --gid 10001 --system --home-dir /app --no-create-home --shell /usr/sbin/nologin cncblog \
@@ -44,6 +44,7 @@ COPY --from=builder --chown=root:root --chmod=0555 /build/server /usr/local/bin/
 # Only non-secret runtime mechanics; all app/DB/CORS/URL/secret config MUST come from container env vars.
 ENV TZ=UTC \
     NODE_ENV=production \
+    GOMEMLIMIT=512MiB \
     CNC_RELEASE_TAG="${CNC_RELEASE_TAG}"
 
 WORKDIR /app
@@ -52,6 +53,6 @@ USER cncblog
 EXPOSE 3001
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --retries=6 \
-    CMD sh -c 'curl -fsS "http://127.0.0.1:${PORT:?PORT must be set}/health" >/dev/null || exit 1'
+    CMD ["/usr/local/bin/server", "--healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/server"]

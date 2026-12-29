@@ -2,6 +2,8 @@ package router
 
 import (
 	"bytes"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -283,4 +285,76 @@ func TestBuildExpressAppEndToEndRoutingMiddlewareAndStaticImages(t *testing.T) {
 		recSSRF.Header().Get("Strict-Transport-Security") != middleware.StrictTransportSecurityValue {
 		t.Fatalf("SSRF media proxy = %d %v %q", recSSRF.Code, recSSRF.Header(), recSSRF.Body.String())
 	}
+}
+
+func BenchmarkRouterStickersAnd404(b *testing.B) {
+	imagesDir := b.TempDir()
+	cfg := &config.AppConfig{
+		Port:              3001,
+		HostName:          "127.0.0.1",
+		DatabaseURL:       "postgres://cnc_blog:cnc_blog_pw@127.0.0.1:54329/cnc_blog_bench",
+		AccessTokenSecret: "router-bench-secret",
+		SessionSecret:     "router-bench-session",
+		CorsOrigin:        "http://localhost:3000",
+		AppURL:            "http://localhost:3000",
+		ImagesDir:         imagesDir,
+	}
+	st := &state.AppState{
+		Config:             cfg,
+		HTTPClient:         state.BuildOIDCHTTPClient(),
+		CookieSigner:       state.DeriveCookieKey(cfg.SessionSecret),
+		StartTime:          time.Now(),
+		ImagesDir:          imagesDir,
+		Realtime:           realtime.NewRealtimeHub(),
+		Presence:           presence.NewPresenceHub(),
+		StickerRateLimiter: stickers.NewStickerRateLimiter(),
+	}
+	app := BuildExpressApp(st)
+
+	origLogger := slog.Default()
+	b.Cleanup(func() { slog.SetDefault(origLogger) })
+
+	b.Run("StickersSilentLog", func(b *testing.B) {
+		slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})))
+		req := httptest.NewRequest(http.MethodGet, "/api/chat/stickers", nil)
+		req.Header.Set("Accept-Encoding", "br")
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			rec := httptest.NewRecorder()
+			app.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				b.Fatalf("status=%d", rec.Code)
+			}
+		}
+	})
+
+	b.Run("StickersMorganInfo", func(b *testing.B) {
+		slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelInfo})))
+		req := httptest.NewRequest(http.MethodGet, "/api/chat/stickers", nil)
+		req.Header.Set("Accept-Encoding", "br")
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			rec := httptest.NewRecorder()
+			app.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				b.Fatalf("status=%d", rec.Code)
+			}
+		}
+	})
+
+	b.Run("NotFound404", func(b *testing.B) {
+		slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})))
+		req := httptest.NewRequest(http.MethodGet, "/api/does-not-exist", nil)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			rec := httptest.NewRecorder()
+			app.ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound {
+				b.Fatalf("status=%d", rec.Code)
+			}
+		}
+	})
 }

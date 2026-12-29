@@ -19,11 +19,13 @@ import (
 )
 
 const (
-	appName              = "cnc-blog-backend"
-	appVersion           = "0.1.0"
-	defaultPort   uint16 = 3001
-	shutdownGrace        = 15 * time.Second
-	tcpKeepAlive         = 30 * time.Second
+	appName                       = "cnc-blog-backend"
+	appVersion                    = "0.1.0"
+	defaultPort            uint16 = 3001
+	shutdownGrace                 = 15 * time.Second
+	tcpKeepAlive                  = 30 * time.Second
+	maxHeaderBytes                = 1 << 20 // 1 MiB explicit header cap
+	healthcheckHTTPTimeout        = 4 * time.Second
 )
 
 func parseBindAddr(lookup func(string) (string, bool)) string {
@@ -75,10 +77,45 @@ func hasVersionFlag(args []string) bool {
 	return false
 }
 
+func hasHealthcheckFlag(args []string) bool {
+	for _, arg := range args {
+		if arg == "--healthcheck" {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveHealthcheckURL(lookup func(string) (string, bool)) string {
+	port := defaultPort
+	if rawPort, ok := lookup("PORT"); ok && rawPort != "" {
+		if parsed, err := strconv.ParseUint(strings.TrimSpace(rawPort), 10, 16); err == nil && parsed > 0 {
+			port = uint16(parsed)
+		}
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d/health", port)
+}
+
+func runHealthcheck(targetURL string) int {
+	client := &http.Client{Timeout: healthcheckHTTPTimeout}
+	resp, err := client.Get(targetURL)
+	if err != nil {
+		return 1
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return 0
+	}
+	return 1
+}
+
 func run(args []string) int {
 	if hasVersionFlag(args) {
 		fmt.Printf("%s %s\n", appName, appVersion)
 		return 0
+	}
+	if hasHealthcheckFlag(args) {
+		return runHealthcheck(resolveHealthcheckURL(os.LookupEnv))
 	}
 
 	router.InitLogging()
@@ -109,6 +146,7 @@ func run(args []string) int {
 		Handler:           app,
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       90 * time.Second,
+		MaxHeaderBytes:    maxHeaderBytes,
 	}
 
 	sigCh := make(chan os.Signal, 2)

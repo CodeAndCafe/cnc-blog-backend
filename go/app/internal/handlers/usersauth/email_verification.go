@@ -245,6 +245,7 @@ func verifyEmail(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 
 	st.PostCache.InvalidateCVIndex()
 	st.PostCache.InvalidateCVDetail(activated.Username)
+	st.PostCache.InvalidateUserProfile(activated.ID)
 	if st.Redis != nil {
 		redisclient.Delete(
 			r.Context(),
@@ -258,6 +259,7 @@ func verifyEmail(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 	if st.Realtime != nil {
 		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCVIndex})
 		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCVDetail, Keys: []string{activated.Username}})
+		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeUserProfile, Keys: []string{activated.ID.String()}})
 	}
 
 	sendWelcomeEmailAsync(st, resolveRequestLocale(body, r), activated.Email, activated.FullName, activated.Username)

@@ -11,11 +11,11 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -59,7 +59,150 @@ type TokenClaims struct {
 // TokenRevocationChecker reports whether a verified token jti has been revoked.
 type TokenRevocationChecker func(ctx context.Context, jti string) bool
 
-var tokenRevocationChecker atomic.Pointer[TokenRevocationChecker]
+const (
+	revokedJTIPruneIntervalSecs int64 = 300
+	revokedJTIMaxEntries              = 100_000
+)
+
+// RevokedJTICache maintains an in-process set of revoked JWT jti values with expiry cleanup
+// so authenticated requests check revocation in O(1) memory instead of a Valkey RTT.
+type RevokedJTICache struct {
+	mu        sync.RWMutex
+	entries   map[string]int64
+	count     atomic.Int64
+	lastPrune atomic.Int64
+	synced    atomic.Bool
+}
+
+func newRevokedJTICache() *RevokedJTICache {
+	return &RevokedJTICache{
+		entries: make(map[string]int64),
+	}
+}
+
+// MarkRevoked inserts jti into the local set until expUnix (0 means indefinite until reset).
+func (c *RevokedJTICache) MarkRevoked(jti string, expUnix int64) {
+	if c == nil || jti == "" {
+		return
+	}
+	now := time.Now().Unix()
+	if expUnix > 0 && expUnix <= now {
+		return
+	}
+	c.mu.Lock()
+	if _, existed := c.entries[jti]; !existed {
+		if len(c.entries) >= revokedJTIMaxEntries {
+			c.pruneLocked(now)
+		}
+		if len(c.entries) < revokedJTIMaxEntries {
+			c.entries[jti] = expUnix
+			c.count.Store(int64(len(c.entries)))
+		}
+	} else if expUnix == 0 || expUnix > c.entries[jti] {
+		c.entries[jti] = expUnix
+	}
+	c.maybePruneLocked(now)
+	c.mu.Unlock()
+}
+
+// Load merges a snapshot of jti -> expUnix entries from startup/reconnect sync and marks synced=true.
+func (c *RevokedJTICache) Load(snapshot map[string]int64) {
+	if c == nil {
+		return
+	}
+	now := time.Now().Unix()
+	c.mu.Lock()
+	c.pruneLocked(now)
+	for jti, expUnix := range snapshot {
+		if jti == "" || (expUnix > 0 && expUnix <= now) {
+			continue
+		}
+		if len(c.entries) >= revokedJTIMaxEntries {
+			break
+		}
+		if prev, ok := c.entries[jti]; !ok || expUnix == 0 || expUnix > prev {
+			c.entries[jti] = expUnix
+		}
+	}
+	c.count.Store(int64(len(c.entries)))
+	c.lastPrune.Store(now)
+	c.synced.Store(true)
+	c.mu.Unlock()
+}
+
+// IsRevoked reports whether jti is currently present and unexpired in the in-process set.
+func (c *RevokedJTICache) IsRevoked(jti string) bool {
+	if c == nil || jti == "" || c.count.Load() == 0 {
+		return false
+	}
+	c.mu.RLock()
+	expUnix, ok := c.entries[jti]
+	c.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	if expUnix == 0 {
+		return true
+	}
+	now := time.Now().Unix()
+	if now < expUnix {
+		return true
+	}
+	c.mu.Lock()
+	if curExp, stillThere := c.entries[jti]; stillThere && curExp > 0 && now >= curExp {
+		delete(c.entries, jti)
+		c.count.Store(int64(len(c.entries)))
+	}
+	c.maybePruneLocked(now)
+	c.mu.Unlock()
+	return false
+}
+
+// Reset clears all in-process revoked entries and marks the cache unsynced.
+func (c *RevokedJTICache) Reset() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.entries = make(map[string]int64)
+	c.count.Store(0)
+	c.synced.Store(false)
+	c.lastPrune.Store(0)
+	c.mu.Unlock()
+}
+
+func (c *RevokedJTICache) maybePruneLocked(now int64) {
+	last := c.lastPrune.Load()
+	if last != 0 && now-last < revokedJTIPruneIntervalSecs {
+		return
+	}
+	c.pruneLocked(now)
+}
+
+func (c *RevokedJTICache) pruneLocked(now int64) {
+	for k, exp := range c.entries {
+		if exp > 0 && now >= exp {
+			delete(c.entries, k)
+		}
+	}
+	c.count.Store(int64(len(c.entries)))
+	c.lastPrune.Store(now)
+}
+
+var (
+	tokenRevocationChecker atomic.Pointer[TokenRevocationChecker]
+	revokedJTICache        = newRevokedJTICache()
+
+	// jwtTokenParser is a goroutine-safe package-level singleton avoiding per-request parser allocations.
+	jwtTokenParser = jwt.NewParser(
+		jwt.WithValidMethods([]string{
+			jwt.SigningMethodHS256.Alg(),
+			jwt.SigningMethodHS384.Alg(),
+			jwt.SigningMethodHS512.Alg(),
+		}),
+		jwt.WithLeeway(0),
+	)
+)
 
 // SetTokenRevocationChecker sets (or clears when nil) the process-wide JWT revocation check hook.
 func SetTokenRevocationChecker(fn TokenRevocationChecker) {
@@ -68,6 +211,36 @@ func SetTokenRevocationChecker(fn TokenRevocationChecker) {
 		return
 	}
 	tokenRevocationChecker.Store(&fn)
+}
+
+// MarkJTIRevoked records a revoked JWT jti in the process-wide in-memory cache until expUnix.
+func MarkJTIRevoked(jti string, expUnix int64) {
+	revokedJTICache.MarkRevoked(jti, expUnix)
+}
+
+// IsJTIRevokedLocal checks whether jti is revoked in the process-wide in-memory cache.
+func IsJTIRevokedLocal(jti string) bool {
+	return revokedJTICache.IsRevoked(jti)
+}
+
+// LoadRevokedJTIs merges a startup/reconnect revoked-JTI snapshot into the in-memory cache and marks it synced.
+func LoadRevokedJTIs(snapshot map[string]int64) {
+	revokedJTICache.Load(snapshot)
+}
+
+// SetRevokedJTISynced updates whether the in-memory revoked-JTI cache is synchronized with Valkey.
+func SetRevokedJTISynced(synced bool) {
+	revokedJTICache.synced.Store(synced)
+}
+
+// IsRevokedJTISynced reports whether the in-memory revoked-JTI cache is synchronized with Valkey.
+func IsRevokedJTISynced() bool {
+	return revokedJTICache.synced.Load()
+}
+
+// ResetRevokedJTICache clears the process-wide in-memory revoked-JTI cache (used on init and in tests).
+func ResetRevokedJTICache() {
+	revokedJTICache.Reset()
 }
 
 func (c TokenClaims) GetExpirationTime() (*jwt.NumericDate, error) {
@@ -119,41 +292,29 @@ func SignJWT(user JwtUser, secret string) (string, *apperr.AppError) {
 // VerifyJWTClaims verifies a Bearer JWT (HS256/HS384/HS512) with zero clock leeway
 // and checks optional jti revocation, returning decoded TokenClaims on success.
 func VerifyJWTClaims(tokenStr, secret string) (TokenClaims, *apperr.AppError) {
-	unauth := func() (TokenClaims, *apperr.AppError) {
+	if tokenStr == "" {
 		return TokenClaims{}, apperr.StatusMessage(http.StatusUnauthorized, "User is not authorized or token is expired")
 	}
-	if tokenStr == "" {
-		return unauth()
-	}
-
-	parser := jwt.NewParser(
-		jwt.WithValidMethods([]string{
-			jwt.SigningMethodHS256.Alg(),
-			jwt.SigningMethodHS384.Alg(),
-			jwt.SigningMethodHS512.Alg(),
-		}),
-		jwt.WithLeeway(0),
-	)
 
 	var claims TokenClaims
-	_, err := parser.ParseWithClaims(tokenStr, &claims, func(tok *jwt.Token) (any, error) {
+	_, err := jwtTokenParser.ParseWithClaims(tokenStr, &claims, func(_ *jwt.Token) (any, error) {
 		return []byte(secret), nil
 	})
 	if err != nil || claims.User == nil {
-		return unauth()
+		return TokenClaims{}, apperr.StatusMessage(http.StatusUnauthorized, "User is not authorized or token is expired")
 	}
-	// Reject legacy integer IDs or malformed UUID claims: jwt/v5 unmarshals uuid.UUID strictly as string,
-	// and we also verify raw user object has an explicit non-empty string id field.
-	if !hasValidUserIDClaim(tokenStr) {
-		return unauth()
+	// Reject legacy integer IDs, nil/missing IDs (Version 0), and pre-migration UUID v4 tokens directly:
+	// uuid.UUID.UnmarshalText strictly requires a UUID string, and Version() == 7 enforces UUIDv7.
+	if claims.User.ID.Version() != 7 {
+		return TokenClaims{}, apperr.StatusMessage(http.StatusUnauthorized, "User is not authorized or token is expired")
 	}
 	if claims.Jti != "" {
+		if revokedJTICache.IsRevoked(claims.Jti) {
+			return TokenClaims{}, apperr.StatusMessage(http.StatusUnauthorized, "User is not authorized or token is expired")
+		}
 		if ptr := tokenRevocationChecker.Load(); ptr != nil && *ptr != nil {
-			checkCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-			revoked := (*ptr)(checkCtx, claims.Jti)
-			cancel()
-			if revoked {
-				return unauth()
+			if (*ptr)(context.Background(), claims.Jti) {
+				return TokenClaims{}, apperr.StatusMessage(http.StatusUnauthorized, "User is not authorized or token is expired")
 			}
 		}
 	}
@@ -167,31 +328,6 @@ func VerifyJWT(tokenStr, secret string) (JwtUser, *apperr.AppError) {
 		return JwtUser{}, appErr
 	}
 	return *claims.User, nil
-}
-
-func hasValidUserIDClaim(tokenStr string) bool {
-	parts := strings.Split(tokenStr, ".")
-	if len(parts) != 3 {
-		return false
-	}
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return false
-	}
-	var raw struct {
-		User struct {
-			ID json.RawMessage `json:"id"`
-		} `json:"user"`
-	}
-	if err := json.Unmarshal(payloadBytes, &raw); err != nil {
-		return false
-	}
-	var idStr string
-	if err := json.Unmarshal(raw.User.ID, &idStr); err != nil {
-		return false
-	}
-	parsed, err := uuid.Parse(idStr)
-	return err == nil && parsed.Version() == 7
 }
 
 // ExtractBearerToken extracts the raw token string from an "Authorization: Bearer <token>" header value.

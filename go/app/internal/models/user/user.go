@@ -21,6 +21,9 @@ import (
 const userSelectColumns = "id, username, email, password, full_name, date_of_birth, " +
 	"avatar_image_url, auth_provider, auth_provider_id, is_sso_user, email_verified, email_verified_at, last_seen_at, created_at, updated_at, version"
 
+// userDirectorySelectColumns omits sensitive password hashes and unused auth columns for directory search.
+const userDirectorySelectColumns = "id, username, full_name, avatar_image_url, email_verified, last_seen_at, created_at, updated_at"
+
 const maxImageURLChars = 2048
 
 func truncateRunes(s string, maxChars int) string {
@@ -179,8 +182,54 @@ func FindByIDs(ctx context.Context, q base.DBTX, ids []uuid.UUID) ([]UserDoc, *a
 	return queryUsers(ctx, q, "SELECT "+userSelectColumns+" FROM users WHERE id = ANY($1)", ids)
 }
 
+func scanDirectoryUserRow(row pgx.Row) (*UserDoc, error) {
+	var u UserDoc
+	err := row.Scan(
+		&u.ID,
+		&u.Username,
+		&u.FullName,
+		&u.AvatarImageURL,
+		&u.EmailVerified,
+		&u.LastSeenAt,
+		&u.CreatedAt,
+		&u.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	u.CreatedAt = u.CreatedAt.UTC()
+	u.UpdatedAt = u.UpdatedAt.UTC()
+	if u.LastSeenAt != nil {
+		utc := u.LastSeenAt.UTC()
+		u.LastSeenAt = &utc
+	}
+	return &u, nil
+}
+
+func queryDirectoryUsers(ctx context.Context, q base.DBTX, sql string, args ...any) ([]UserDoc, *apperr.AppError) {
+	rows, err := q.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	defer rows.Close()
+
+	out := []UserDoc{}
+	for rows.Next() {
+		u, err := scanDirectoryUserRow(rows)
+		if err != nil {
+			return nil, apperr.Internal(err.Error())
+		}
+		out = append(out, *u)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	return out, nil
+}
+
 // SearchDirectory searches the user directory for chat (excluding excludeUserID),
 // matching username or full_name, with limit clamped to [1, 100].
+// Omits bcrypt password hashes and uses partial trigram/directory indexes.
 func SearchDirectory(ctx context.Context, q base.DBTX, excludeUserID uuid.UUID, query *string, limit int64) ([]UserDoc, *apperr.AppError) {
 	if limit < 1 {
 		limit = 1
@@ -196,7 +245,7 @@ func SearchDirectory(ctx context.Context, q base.DBTX, excludeUserID uuid.UUID, 
 		escaped := EscapeLikePattern(trimmed)
 		containsPattern := "%" + escaped + "%"
 		prefixPattern := escaped + "%"
-		sql := "SELECT " + userSelectColumns + " FROM users " +
+		sql := "SELECT " + userDirectorySelectColumns + " FROM users " +
 			"WHERE id <> $1 " +
 			"AND email_verified = TRUE " +
 			`AND (username ILIKE $2 ESCAPE '\' OR full_name ILIKE $2 ESCAPE '\') ` +
@@ -205,15 +254,15 @@ func SearchDirectory(ctx context.Context, q base.DBTX, excludeUserID uuid.UUID, 
 			"LOWER(CASE WHEN full_name <> '' THEN full_name ELSE username END) ASC, " +
 			"username ASC " +
 			"LIMIT $5"
-		return queryUsers(ctx, q, sql, excludeUserID, containsPattern, trimmed, prefixPattern, limit)
+		return queryDirectoryUsers(ctx, q, sql, excludeUserID, containsPattern, trimmed, prefixPattern, limit)
 	}
-	sql := "SELECT " + userSelectColumns + " FROM users " +
+	sql := "SELECT " + userDirectorySelectColumns + " FROM users " +
 		"WHERE id <> $1 " +
 		"AND email_verified = TRUE " +
 		"ORDER BY LOWER(CASE WHEN full_name <> '' THEN full_name ELSE username END) ASC, " +
 		"username ASC " +
 		"LIMIT $2"
-	return queryUsers(ctx, q, sql, excludeUserID, limit)
+	return queryDirectoryUsers(ctx, q, sql, excludeUserID, limit)
 }
 
 // FindByUsername finds a user by exact username match.
@@ -372,55 +421,112 @@ func UpgradeUnverifiedUserToSSO(ctx context.Context, db TxDB, id uuid.UUID, full
 }
 
 // UpdateProfileSyncClient syncs optional full_name and/or avatar_image_url updates back to users
-// and propagates them to denormalized author/sender/actor snapshots across comments, notifications,
-// interviews, and chat_messages within q.
+// and propagates changed values to denormalized snapshots across comments, notifications,
+// interviews, and chat_messages in 1 batched writable CTE using sender_id/user_id/actor_user_id
+// indexes. No-op saves (when neither full_name nor avatar_image_url changed) skip all 4 table updates.
 func UpdateProfileSyncClient(ctx context.Context, q base.DBTX, id uuid.UUID, fullName, avatarURL *string) *apperr.AppError {
-	var err error
+	var (
+		nameChanged   bool
+		avatarChanged bool
+		err           error
+	)
 	switch {
 	case fullName != nil && avatarURL != nil:
-		_, err = q.Exec(ctx, "UPDATE users SET full_name = $1, avatar_image_url = $2, updated_at = NOW() WHERE id = $3", *fullName, *avatarURL, id)
-		if err == nil {
-			_, err = q.Exec(ctx, "UPDATE chat_messages SET sender_full_name = $1, sender_avatar_url = $2 WHERE sender_id = $3", *fullName, *avatarURL, id)
-		}
-		if err == nil {
-			_, err = q.Exec(ctx, "UPDATE comments SET author_full_name = $1, author_avatar_url = $2 WHERE user_id = $3", *fullName, *avatarURL, id)
-		}
-		if err == nil {
-			_, err = q.Exec(ctx, "UPDATE notifications SET actor_full_name = $1, actor_avatar_url = $2 WHERE actor_user_id = $3", *fullName, *avatarURL, id)
-		}
-		if err == nil {
-			_, err = q.Exec(ctx, "UPDATE interviews SET author_full_name = $1, author_avatar_url = $2 WHERE user_id = $3", *fullName, *avatarURL, id)
-		}
+		err = q.QueryRow(
+			ctx,
+			"WITH prev AS (SELECT full_name, avatar_image_url FROM users WHERE id = $3 FOR UPDATE), "+
+				"upd AS (UPDATE users SET full_name = $1, avatar_image_url = $2, updated_at = NOW() WHERE id = $3 RETURNING id) "+
+				"SELECT (prev.full_name IS DISTINCT FROM $1), (prev.avatar_image_url IS DISTINCT FROM $2) "+
+				"FROM prev JOIN upd ON upd.id = $3",
+			*fullName, *avatarURL, id,
+		).Scan(&nameChanged, &avatarChanged)
 	case fullName != nil:
-		_, err = q.Exec(ctx, "UPDATE users SET full_name = $1, updated_at = NOW() WHERE id = $2", *fullName, id)
-		if err == nil {
-			_, err = q.Exec(ctx, "UPDATE chat_messages SET sender_full_name = $1 WHERE sender_id = $2", *fullName, id)
-		}
-		if err == nil {
-			_, err = q.Exec(ctx, "UPDATE comments SET author_full_name = $1 WHERE user_id = $2", *fullName, id)
-		}
-		if err == nil {
-			_, err = q.Exec(ctx, "UPDATE notifications SET actor_full_name = $1 WHERE actor_user_id = $2", *fullName, id)
-		}
-		if err == nil {
-			_, err = q.Exec(ctx, "UPDATE interviews SET author_full_name = $1 WHERE user_id = $2", *fullName, id)
-		}
+		err = q.QueryRow(
+			ctx,
+			"WITH prev AS (SELECT full_name FROM users WHERE id = $2 FOR UPDATE), "+
+				"upd AS (UPDATE users SET full_name = $1, updated_at = NOW() WHERE id = $2 RETURNING id) "+
+				"SELECT (prev.full_name IS DISTINCT FROM $1), FALSE "+
+				"FROM prev JOIN upd ON upd.id = $2",
+			*fullName, id,
+		).Scan(&nameChanged, &avatarChanged)
 	case avatarURL != nil:
-		_, err = q.Exec(ctx, "UPDATE users SET avatar_image_url = $1, updated_at = NOW() WHERE id = $2", *avatarURL, id)
-		if err == nil {
-			_, err = q.Exec(ctx, "UPDATE chat_messages SET sender_avatar_url = $1 WHERE sender_id = $2", *avatarURL, id)
-		}
-		if err == nil {
-			_, err = q.Exec(ctx, "UPDATE comments SET author_avatar_url = $1 WHERE user_id = $2", *avatarURL, id)
-		}
-		if err == nil {
-			_, err = q.Exec(ctx, "UPDATE notifications SET actor_avatar_url = $1 WHERE actor_user_id = $2", *avatarURL, id)
-		}
-		if err == nil {
-			_, err = q.Exec(ctx, "UPDATE interviews SET author_avatar_url = $1 WHERE user_id = $2", *avatarURL, id)
-		}
+		err = q.QueryRow(
+			ctx,
+			"WITH prev AS (SELECT avatar_image_url FROM users WHERE id = $2 FOR UPDATE), "+
+				"upd AS (UPDATE users SET avatar_image_url = $1, updated_at = NOW() WHERE id = $2 RETURNING id) "+
+				"SELECT FALSE, (prev.avatar_image_url IS DISTINCT FROM $1) "+
+				"FROM prev JOIN upd ON upd.id = $2",
+			*avatarURL, id,
+		).Scan(&nameChanged, &avatarChanged)
 	default:
 		_, err = q.Exec(ctx, "UPDATE users SET updated_at = NOW() WHERE id = $1", id)
+		if err != nil {
+			return apperr.Internal(err.Error())
+		}
+		return nil
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return apperr.Internal(err.Error())
+	}
+	if !nameChanged && !avatarChanged {
+		return nil
+	}
+
+	switch {
+	case nameChanged && avatarChanged:
+		_, err = q.Exec(
+			ctx,
+			"WITH u_msg AS ( "+
+				"UPDATE chat_messages SET sender_full_name = $1, sender_avatar_url = $2 "+
+				"WHERE sender_id = $3 AND (sender_full_name IS DISTINCT FROM $1 OR sender_avatar_url IS DISTINCT FROM $2) "+
+				"), u_cmt AS ( "+
+				"UPDATE comments SET author_full_name = $1, author_avatar_url = $2 "+
+				"WHERE user_id = $3 AND (author_full_name IS DISTINCT FROM $1 OR author_avatar_url IS DISTINCT FROM $2) "+
+				"), u_notif AS ( "+
+				"UPDATE notifications SET actor_full_name = $1, actor_avatar_url = $2 "+
+				"WHERE actor_user_id = $3 AND (actor_full_name IS DISTINCT FROM $1 OR actor_avatar_url IS DISTINCT FROM $2) "+
+				") "+
+				"UPDATE interviews SET author_full_name = $1, author_avatar_url = $2 "+
+				"WHERE user_id = $3 AND (author_full_name IS DISTINCT FROM $1 OR author_avatar_url IS DISTINCT FROM $2)",
+			*fullName, *avatarURL, id,
+		)
+	case nameChanged:
+		_, err = q.Exec(
+			ctx,
+			"WITH u_msg AS ( "+
+				"UPDATE chat_messages SET sender_full_name = $1 "+
+				"WHERE sender_id = $2 AND sender_full_name IS DISTINCT FROM $1 "+
+				"), u_cmt AS ( "+
+				"UPDATE comments SET author_full_name = $1 "+
+				"WHERE user_id = $2 AND author_full_name IS DISTINCT FROM $1 "+
+				"), u_notif AS ( "+
+				"UPDATE notifications SET actor_full_name = $1 "+
+				"WHERE actor_user_id = $2 AND actor_full_name IS DISTINCT FROM $1 "+
+				") "+
+				"UPDATE interviews SET author_full_name = $1 "+
+				"WHERE user_id = $2 AND author_full_name IS DISTINCT FROM $1",
+			*fullName, id,
+		)
+	case avatarChanged:
+		_, err = q.Exec(
+			ctx,
+			"WITH u_msg AS ( "+
+				"UPDATE chat_messages SET sender_avatar_url = $1 "+
+				"WHERE sender_id = $2 AND sender_avatar_url IS DISTINCT FROM $1 "+
+				"), u_cmt AS ( "+
+				"UPDATE comments SET author_avatar_url = $1 "+
+				"WHERE user_id = $2 AND author_avatar_url IS DISTINCT FROM $1 "+
+				"), u_notif AS ( "+
+				"UPDATE notifications SET actor_avatar_url = $1 "+
+				"WHERE actor_user_id = $2 AND actor_avatar_url IS DISTINCT FROM $1 "+
+				") "+
+				"UPDATE interviews SET author_avatar_url = $1 "+
+				"WHERE user_id = $2 AND author_avatar_url IS DISTINCT FROM $1",
+			*avatarURL, id,
+		)
 	}
 	if err != nil {
 		return apperr.Internal(err.Error())

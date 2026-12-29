@@ -3,9 +3,12 @@
 package interviews
 
 import (
+	"context"
 	"net/http"
-	"sort"
+	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -97,92 +100,151 @@ func nonAllParam(raw string) string {
 	return t
 }
 
+const (
+	defaultInterviewsLimit int64 = 200
+	maxInterviewsLimit     int64 = 200
+	statsCacheTTL                = 30 * time.Second
+)
+
+type cachedInterviewStats struct {
+	mu        sync.RWMutex
+	valid     bool
+	expiresAt time.Time
+	poolPtr   any
+	stats     interviewStats
+}
+
+var globalStatsCache cachedInterviewStats
+
+func (c *cachedInterviewStats) get(poolKey any, now time.Time) (interviewStats, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.valid && c.poolPtr == poolKey && now.Before(c.expiresAt) {
+		return c.stats, true
+	}
+	return interviewStats{}, false
+}
+
+func (c *cachedInterviewStats) set(poolKey any, stats interviewStats, now time.Time) {
+	c.mu.Lock()
+	c.poolPtr = poolKey
+	c.stats = stats
+	c.expiresAt = now.Add(statsCacheTTL)
+	c.valid = true
+	c.mu.Unlock()
+}
+
+func invalidateStatsCache() {
+	globalStatsCache.mu.Lock()
+	globalStatsCache.valid = false
+	globalStatsCache.mu.Unlock()
+}
+
+func parseInterviewPagination(q url.Values) (int64, int64) {
+	limit := defaultInterviewsLimit
+	offset := int64(0)
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		if v, err := strconv.ParseInt(rawLimit, 10, 64); err == nil {
+			limit = v
+		}
+	} else if rawPageSize := strings.TrimSpace(q.Get("pageSize")); rawPageSize != "" {
+		if v, err := strconv.ParseInt(rawPageSize, 10, 64); err == nil {
+			limit = v
+		}
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > maxInterviewsLimit {
+		limit = maxInterviewsLimit
+	}
+
+	if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
+		if v, err := strconv.ParseInt(rawOffset, 10, 64); err == nil && v >= 0 {
+			offset = v
+		}
+	} else if rawPage := strings.TrimSpace(q.Get("page")); rawPage != "" {
+		if v, err := strconv.ParseInt(rawPage, 10, 64); err == nil && v > 1 {
+			offset = (v - 1) * limit
+		}
+	}
+	return limit, offset
+}
+
+func loadInterviewStats(ctx context.Context, st *state.AppState) (interviewStats, *apperr.AppError) {
+	now := time.Now()
+	if cached, ok := globalStatsCache.get(st.DB, now); ok {
+		return cached, nil
+	}
+	s, appErr := interview.ComputeStats(ctx, st.DB)
+	if appErr != nil {
+		return interviewStats{}, appErr
+	}
+	res := interviewStats{
+		Total:          s.Total,
+		CompaniesCount: s.CompaniesCount,
+		OfferRate:      s.OfferRate,
+	}
+	globalStatsCache.set(st.DB, res, now)
+	return res, nil
+}
+
 func listInterviews(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 	authUser, appErr := middleware.AuthenticateRequest(r, st.Config.AccessTokenSecret)
 	if appErr != nil {
 		appErr.WriteResponse(w)
 		return
 	}
-	allDocs, appErr := interview.ListActive(r.Context(), st.DB)
-	if appErr != nil {
-		appErr.WriteResponse(w)
-		return
-	}
-	stats := computeStats(allDocs)
 
 	q := r.URL.Query()
-	searchQ := strings.ToLower(strings.TrimSpace(q.Get("search")))
-	diffQ := nonAllParam(q.Get("difficulty"))
-	outcomeQ := nonAllParam(q.Get("outcome"))
-	tagQ := nonAllParam(q.Get("tag"))
-	sortMode := q.Get("sort")
+	sortMode := strings.TrimSpace(q.Get("sort"))
 	if sortMode == "" {
 		sortMode = "newest"
 	}
-
-	filtered := make([]interview.InterviewDoc, 0, len(allDocs))
-	for i := range allDocs {
-		doc := allDocs[i]
-		if strings.EqualFold(sortMode, "mine") && (doc.UserID == nil || *doc.UserID != authUser.ID) {
-			continue
-		}
-		if diffQ != "" && !strings.EqualFold(doc.Difficulty, diffQ) {
-			continue
-		}
-		if outcomeQ != "" && !strings.EqualFold(doc.Outcome, outcomeQ) {
-			continue
-		}
-		if tagQ != "" {
-			matched := false
-			for _, t := range doc.Tags {
-				if strings.EqualFold(t, tagQ) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-		}
-		if searchQ != "" {
-			inMeta := strings.Contains(strings.ToLower(doc.Company), searchQ) ||
-				strings.Contains(strings.ToLower(doc.Role), searchQ) ||
-				strings.Contains(strings.ToLower(doc.Level), searchQ) ||
-				strings.Contains(strings.ToLower(doc.Location), searchQ) ||
-				strings.Contains(strings.ToLower(doc.RoundsSummary), searchQ) ||
-				strings.Contains(strings.ToLower(doc.Content), searchQ) ||
-				strings.Contains(strings.ToLower(doc.Tips), searchQ)
-			if !inMeta {
-				for _, t := range doc.Tags {
-					if strings.Contains(strings.ToLower(t), searchQ) {
-						inMeta = true
-						break
-					}
-				}
-			}
-			if !inMeta {
-				for _, qi := range doc.Questions {
-					if strings.Contains(strings.ToLower(qi.Question), searchQ) {
-						inMeta = true
-						break
-					}
-				}
-			}
-			if !inMeta {
-				continue
-			}
-		}
-		filtered = append(filtered, doc)
+	limit, offset := parseInterviewPagination(q)
+	ownerID := authUser.ID
+	filterOpts := interview.InterviewFilterOptions{
+		Search:     strings.TrimSpace(q.Get("search")),
+		Difficulty: nonAllParam(q.Get("difficulty")),
+		Outcome:    nonAllParam(q.Get("outcome")),
+		Tag:        nonAllParam(q.Get("tag")),
+		SortMode:   sortMode,
+		MineUserID: &ownerID,
+		Limit:      limit,
+		Offset:     offset,
 	}
 
-	if strings.EqualFold(sortMode, "helpful") {
-		sort.SliceStable(filtered, func(i, j int) bool {
-			li, lj := len(filtered[i].HelpfulUserIDs), len(filtered[j].HelpfulUserIDs)
-			if li != lj {
-				return li > lj
-			}
-			return filtered[i].CreatedAt.After(filtered[j].CreatedAt)
-		})
+	ctx := r.Context()
+	var (
+		filtered []interview.InterviewDoc
+		listErr  *apperr.AppError
+		stats    interviewStats
+		statsErr *apperr.AppError
+		statsHit bool
+		wg       sync.WaitGroup
+	)
+	if cached, ok := globalStatsCache.get(st.DB, time.Now()); ok {
+		stats = cached
+		statsHit = true
+	}
+	if !statsHit {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			stats, statsErr = loadInterviewStats(ctx, st)
+		}()
+	}
+
+	filtered, listErr = interview.ListFiltered(ctx, st.DB, filterOpts)
+	wg.Wait()
+
+	if listErr != nil {
+		listErr.WriteResponse(w)
+		return
+	}
+	if statsErr != nil {
+		statsErr.WriteResponse(w)
+		return
 	}
 
 	views := make([]interview.InterviewViewJSON, 0, len(filtered))
@@ -286,6 +348,7 @@ func createInterview(w http.ResponseWriter, r *http.Request, st *state.AppState)
 		appErr.WriteResponse(w)
 		return
 	}
+	invalidateStatsCache()
 	apperr.WriteExpressJSON(w, http.StatusCreated, interviewMutationResponse{
 		Message:   "Interview experience shared successfully",
 		Interview: doc.ToViewJSON(authUser.ID),
@@ -331,6 +394,7 @@ func updateInterview(w http.ResponseWriter, r *http.Request, st *state.AppState)
 		apperr.StatusMessage(http.StatusNotFound, "Interview experience not found").WriteResponse(w)
 		return
 	}
+	invalidateStatsCache()
 	apperr.WriteExpressJSON(w, http.StatusOK, interviewMutationResponse{
 		Message:   "Interview experience updated successfully",
 		Interview: updated.ToViewJSON(authUser.ID),
@@ -361,6 +425,7 @@ func deleteInterview(w http.ResponseWriter, r *http.Request, st *state.AppState)
 		appErr.WriteResponse(w)
 		return
 	}
+	invalidateStatsCache()
 	apperr.WriteExpressJSON(w, http.StatusOK, messageResponse{
 		Message: "Interview experience deleted successfully",
 	})

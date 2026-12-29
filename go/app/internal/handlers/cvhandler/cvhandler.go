@@ -305,6 +305,7 @@ func upsertMyCV(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 			st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopePostsAll})
 			st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCommentsAll})
 			st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCVAll})
+			st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeUserProfile, Keys: []string{u.ID.String()}})
 		}
 	} else if st.Realtime != nil {
 		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCVIndex})
@@ -432,15 +433,19 @@ func getPublicCV(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 	}
 
 	cache := st.PostCache
+	knownOwnerBypass := false
 	if payload, ok := cache.GetCVDetail(username, includePosts); ok {
 		if viewerID == nil || (payload.HasKnownOwners() && !payload.ContainsOwner(*viewerID)) {
 			writeCachedCVPayload(w, r, cacheControl, payload)
 			return
 		}
+		if viewerID != nil && payload.HasKnownOwners() && payload.ContainsOwner(*viewerID) {
+			knownOwnerBypass = true
+		}
 	}
 
 	redisKey := redisclient.KeyCVDetail(username, includePosts)
-	if st.Redis != nil {
+	if !knownOwnerBypass && st.Redis != nil {
 		if raw, ok := redisclient.GetBytesFast(ctx, st.Redis, redisKey); ok {
 			trimmed := bytes.TrimSpace(raw)
 			if ownerID, valid := extractCVOwnerID(trimmed); valid {

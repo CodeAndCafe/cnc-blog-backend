@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -323,5 +324,173 @@ func TestHandlePubSubCacheInvalidationDispatchesAndSuppressesSelfEcho(t *testing
 	hub.handlePubSubMessage(ChannelCacheInvalidate, string(remoteEnv))
 	if len(got) != 1 || got[0].Scope != "post_detail" || len(got[0].Keys) != 2 || got[0].Keys[0] != "slug-a" {
 		t.Fatalf("unexpected remote cache invalidation: %+v", got)
+	}
+}
+
+func TestPartitionedSubscriptionsIsolateDeliveryAndCleanup(t *testing.T) {
+	hub := NewRealtimeHub()
+	userA := uuid.Must(uuid.NewV7())
+	userB := uuid.Must(uuid.NewV7())
+	postA := uuid.Must(uuid.NewV7())
+	postB := uuid.Must(uuid.NewV7())
+
+	chatA := hub.SubscribeChatForUser(userA)
+	chatB := hub.SubscribeChatForUser(userB)
+	presA := hub.SubscribePresenceForUser(userA)
+	presB := hub.SubscribePresenceForUser(userB)
+	notifA := hub.SubscribeNotificationsForUser(userA)
+	notifB := hub.SubscribeNotificationsForUser(userB)
+	commA := hub.SubscribeCommentsForPost(postA)
+	commB := hub.SubscribeCommentsForPost(postB)
+
+	hub.PublishChat(ChatStreamEvent{RecipientUserID: userA, Kind: "message_created", TotalUnread: 5})
+	if ev, _, ok := chatA.TryRecv(); !ok || ev.TotalUnread != 5 {
+		t.Fatalf("chatA recv = (%+v, %v)", ev, ok)
+	}
+	if _, _, ok := chatB.TryRecv(); ok {
+		t.Fatal("chatB must not receive chat events addressed to userA")
+	}
+
+	hub.PublishPresence(PresenceStreamEvent{RecipientUserID: userB, Kind: "presence_updated", UserID: userA, IsOnline: true})
+	if ev, _, ok := presB.TryRecv(); !ok || !ev.IsOnline {
+		t.Fatalf("presB recv = (%+v, %v)", ev, ok)
+	}
+	if _, _, ok := presA.TryRecv(); ok {
+		t.Fatal("presA must not receive presence events addressed to userB")
+	}
+
+	hub.PublishNotification(NotificationStreamEvent{RecipientUserID: userA, Kind: "notification_created", UnreadCount: 2})
+	if ev, _, ok := notifA.TryRecv(); !ok || ev.UnreadCount != 2 {
+		t.Fatalf("notifA recv = (%+v, %v)", ev, ok)
+	}
+	if _, _, ok := notifB.TryRecv(); ok {
+		t.Fatal("notifB must not receive notification events addressed to userA")
+	}
+
+	hub.PublishComment(CommentStreamEvent{PostID: postA, Kind: "comment_created", CommentID: uuid.Must(uuid.NewV7())})
+	if ev, _, ok := commA.TryRecv(); !ok || ev.PostID != postA {
+		t.Fatalf("commA recv = (%+v, %v)", ev, ok)
+	}
+	if _, _, ok := commB.TryRecv(); ok {
+		t.Fatal("commB must not receive comment events addressed to postA")
+	}
+
+	// Closing subscriptions cleans up partitioned buckets and decrements counts to 0.
+	chatA.Close()
+	chatB.Close()
+	presA.Close()
+	presB.Close()
+	notifA.Close()
+	notifB.Close()
+	commA.Close()
+	commB.Close()
+	if hub.HasChatSubscribers() || hub.HasPresenceSubscribers() {
+		t.Fatal("expected 0 chat and presence subscribers after Close")
+	}
+	if len(hub.chat.byKey) != 0 || len(hub.presence.byKey) != 0 || len(hub.notifications.byKey) != 0 || len(hub.comments.byKey) != 0 {
+		t.Fatalf("expected empty partitioned maps after Close, got chat=%d pres=%d notif=%d comm=%d",
+			len(hub.chat.byKey), len(hub.presence.byKey), len(hub.notifications.byKey), len(hub.comments.byKey))
+	}
+}
+
+func TestHandlePubSubJWTRevocationSyncAndEchoSuppression(t *testing.T) {
+	hub := NewRealtimeHub()
+	var got []JWTRevocationEvent
+	hub.RegisterJWTRevoker(func(ev JWTRevocationEvent) {
+		got = append(got, ev)
+	})
+
+	exp := time.Now().Add(time.Hour).Unix()
+	selfEnv, _ := json.Marshal(pubsubOutboundEnvelope{
+		InstanceID: hub.InstanceID(),
+		Payload:    JWTRevocationEvent{Jti: "jti-self", ExpUnix: exp},
+	})
+	hub.handlePubSubMessage(ChannelJWTRevoked, string(selfEnv))
+	if len(got) != 0 {
+		t.Fatalf("expected self-echo JWT revocation ignored, got %+v", got)
+	}
+
+	peerEnv, _ := json.Marshal(pubsubOutboundEnvelope{
+		InstanceID: "peer-instance-2",
+		Payload:    JWTRevocationEvent{Jti: "jti-peer-1", ExpUnix: exp},
+	})
+	hub.handlePubSubMessage(ChannelJWTRevoked, string(peerEnv))
+	if len(got) != 1 || got[0].Jti != "jti-peer-1" || got[0].ExpUnix != exp {
+		t.Fatalf("unexpected peer JWT revocation dispatch: %+v", got)
+	}
+}
+
+func TestRealtimeHub1000SubscribersMemoryUnder25MiB(t *testing.T) {
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	hub := NewRealtimeHub()
+	chatSubs := make([]*Subscription[ChatStreamEvent], 1000)
+	presSubs := make([]*Subscription[PresenceStreamEvent], 1000)
+	for i := 0; i < 1000; i++ {
+		uid := uuid.Must(uuid.NewV7())
+		chatSubs[i] = hub.SubscribeChatForUser(uid)
+		presSubs[i] = hub.SubscribePresenceForUser(uid)
+	}
+
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+
+	var deltaBytes uint64
+	if after.HeapAlloc > before.HeapAlloc {
+		deltaBytes = after.HeapAlloc - before.HeapAlloc
+	}
+	deltaMiB := float64(deltaBytes) / (1024 * 1024)
+	t.Logf("1,000 /api/chat/stream subscribers (chat+presence, cap=%d): %.2f MiB HeapAlloc", StreamChannelCapacity, deltaMiB)
+	if deltaMiB > 25.0 {
+		t.Fatalf("1,000 subscribers HeapAlloc = %.2f MiB, want <= 25 MiB", deltaMiB)
+	}
+
+	for i := 0; i < 1000; i++ {
+		chatSubs[i].Close()
+		presSubs[i].Close()
+	}
+}
+
+func BenchmarkPublishChatPartitioned(b *testing.B) {
+	hub := NewRealtimeHub()
+	const totalSubs = 1000
+	const groupSize = 50
+
+	users := make([]uuid.UUID, totalSubs)
+	subs := make([]*Subscription[ChatStreamEvent], totalSubs)
+	for i := 0; i < totalSubs; i++ {
+		users[i] = uuid.Must(uuid.NewV7())
+		subs[i] = hub.SubscribeChatForUser(users[i])
+	}
+	b.Cleanup(func() {
+		for _, s := range subs {
+			s.Close()
+		}
+	})
+
+	convID := uuid.Must(uuid.NewV7())
+	events := make([]ChatStreamEvent, groupSize)
+	for i := 0; i < groupSize; i++ {
+		cid := convID
+		events[i] = ChatStreamEvent{
+			RecipientUserID: users[i],
+			Kind:            "message_created",
+			TotalUnread:     1,
+			ConversationID:  &cid,
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for m := 0; m < groupSize; m++ {
+			hub.PublishChat(events[m])
+		}
+		// Drain the 50 group members so ring buffers don't overflow during steady-state measurement.
+		for m := 0; m < groupSize; m++ {
+			subs[m].TryRecv()
+		}
 	}
 }

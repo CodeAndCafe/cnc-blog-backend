@@ -12,12 +12,34 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/post"
-	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/slug"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/postcache"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/utilrs"
 )
+
+func buildPostCacheKeys(refs ...string) []string {
+	seen := make(map[string]struct{}, len(refs)*2)
+	out := make([]string, 0, len(refs)*2)
+	add := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		if _, dup := seen[trimmed]; !dup {
+			seen[trimmed] = struct{}{}
+			out = append(out, trimmed)
+		}
+	}
+	for _, ref := range refs {
+		add(ref)
+		if formatted := utilrs.FormatSlugStr(strings.TrimSpace(ref)); formatted != "" {
+			add(formatted)
+		}
+	}
+	return out
+}
 
 func listMyPosts(w http.ResponseWriter, r *http.Request, st *state.AppState) *apperr.AppError {
 	authUser, appErr := middleware.AuthenticateRequest(r, st.Config.AccessTokenSecret)
@@ -61,18 +83,23 @@ func updatePost(w http.ResponseWriter, r *http.Request, st *state.AppState) *app
 		return apperr.StatusMessage(http.StatusForbidden, "You are not authorized to edit this post")
 	}
 
-	input, appErr := parseUpdatePostInput(body, existing, r.Method == http.MethodPatch)
+	isPatch := r.Method == http.MethodPatch
+	updateRes, appErr := post.UpdateActiveWithSlugLifecycle(
+		ctx,
+		st.DB,
+		existing.ID,
+		authUser.ID,
+		func(locked *post.PostDoc) (post.PostUpdateInput, *apperr.AppError) {
+			return parseUpdatePostInput(body, locked, isPatch)
+		},
+	)
 	if appErr != nil {
 		return appErr
 	}
-
-	updated, appErr := post.UpdateActiveByIDAndUser(ctx, st.DB, existing.ID, authUser.ID, input)
-	if appErr != nil {
-		return appErr
-	}
-	if updated == nil {
+	if updateRes == nil || updateRes.Post == nil {
 		return apperr.StatusMessage(http.StatusNotFound, "Post not found!")
 	}
+	updated := updateRes.Post
 
 	viewerID := authUser.ID
 	enriched, appErr := enrichPostReadWithRedis(ctx, st.DB, st.Redis, updated, &viewerID)
@@ -90,32 +117,60 @@ func updatePost(w http.ResponseWriter, r *http.Request, st *state.AppState) *app
 	slugRef := updated.Slug
 	idRef := updated.ID.String()
 	reqRef := strings.TrimSpace(postRef)
-	detailKeys := []string{slugRef, idRef}
-	if reqRef != "" && reqRef != slugRef && reqRef != idRef {
-		detailKeys = append(detailKeys, reqRef)
-	}
+	rawKeys := make([]string, 0, 4+len(updateRes.HistoricalSlugs))
+	rawKeys = append(rawKeys, slugRef, updateRes.OldSlug, idRef, reqRef)
+	rawKeys = append(rawKeys, updateRes.HistoricalSlugs...)
+	allKeys := buildPostCacheKeys(rawKeys...)
+
 	detailVer := st.PostCache.DetailVersion(ctx, st.Redis)
 	if anonBody, mErr := apperr.MarshalJSONNoEscape(anonEnriched); mErr == nil {
 		var owners []uuid.UUID
 		if updated.UserID != nil {
 			owners = []uuid.UUID{*updated.UserID}
 		}
-		st.PostCache.PutDetail(postcache.NewOwnedCachedPayload(anonBody, "", owners), detailKeys...)
+		st.PostCache.InvalidateDetail(allKeys...)
+		st.PostCache.PutDetail(postcache.NewOwnedCachedPayload(anonBody, "", owners), slugRef, idRef)
 		if st.Redis != nil {
 			redisclient.SetBytes(ctx, st.Redis, redisclient.KeyPostDetail(detailVer, slugRef), anonBody, redisclient.TTLPosts)
-			redisclient.SetBytesAsync(st.Redis, redisclient.KeyPostDetail(detailVer, idRef), anonBody, redisclient.TTLPosts)
-			if reqRef != "" && reqRef != slugRef && reqRef != idRef {
-				redisclient.SetBytesAsync(st.Redis, redisclient.KeyPostDetail(detailVer, reqRef), anonBody, redisclient.TTLPosts)
+			redisclient.SetBytes(ctx, st.Redis, redisclient.KeyPostDetail(detailVer, idRef), anonBody, redisclient.TTLPosts)
+			aliasRedisKeys := make([]string, 0, len(allKeys))
+			for _, k := range allKeys {
+				if k != slugRef && k != idRef {
+					aliasRedisKeys = append(aliasRedisKeys, redisclient.KeyPostDetail(detailVer, k))
+				}
+			}
+			if len(aliasRedisKeys) > 0 {
+				redisclient.Delete(ctx, st.Redis, aliasRedisKeys...)
 			}
 		}
 	} else {
-		st.PostCache.InvalidateDetail(detailKeys...)
-		redisclient.Delete(ctx, st.Redis, redisclient.KeyPostDetail(detailVer, slugRef), redisclient.KeyPostDetail(detailVer, idRef))
+		st.PostCache.InvalidateDetail(allKeys...)
+		if st.Redis != nil {
+			delDetailKeys := make([]string, 0, len(allKeys))
+			for _, k := range allKeys {
+				delDetailKeys = append(delDetailKeys, redisclient.KeyPostDetail(detailVer, k))
+			}
+			redisclient.Delete(ctx, st.Redis, delDetailKeys...)
+		}
+	}
+	if updateRes.SlugChanged {
+		commentsVer := st.PostCache.CommentsVersion(ctx, st.Redis)
+		st.PostCache.InvalidateCommentsForPost(allKeys...)
+		if st.Redis != nil {
+			delCommentKeys := make([]string, 0, len(allKeys))
+			for _, k := range allKeys {
+				delCommentKeys = append(delCommentKeys, redisclient.KeyPostComments(commentsVer, k))
+			}
+			redisclient.Delete(ctx, st.Redis, delCommentKeys...)
+		}
 	}
 	redisclient.Delete(ctx, st.Redis, redisclient.KeyCVDetail(authUser.Username, true))
 	if st.Realtime != nil {
 		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopePostsLists})
-		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopePostDetail, Keys: detailKeys})
+		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopePostDetail, Keys: allKeys})
+		if updateRes.SlugChanged {
+			st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCommentsPost, Keys: allKeys})
+		}
 		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCVDetail, Keys: []string{authUser.Username}})
 	}
 	triggerAsyncPageListsWarmup(st)
@@ -151,6 +206,7 @@ func deletePost(w http.ResponseWriter, r *http.Request, st *state.AppState) *app
 	if deleted == nil {
 		return apperr.StatusMessage(http.StatusNotFound, "Post not found!")
 	}
+	histSlugs, _ := post.ListSlugHistory(ctx, st.DB, deleted.ID)
 
 	if newVer, ok := redisclient.BumpVersionReturn(ctx, st.Redis, redisclient.KeyPostsVersion); ok {
 		st.PostCache.SetListVersion(newVer)
@@ -158,35 +214,33 @@ func deletePost(w http.ResponseWriter, r *http.Request, st *state.AppState) *app
 	slugRef := deleted.Slug
 	idRef := deleted.ID.String()
 	reqRef := strings.TrimSpace(postRef)
-	detailKeys := []string{slugRef, idRef}
-	if reqRef != "" && reqRef != slugRef && reqRef != idRef {
-		detailKeys = append(detailKeys, reqRef)
-	}
+	rawKeys := make([]string, 0, 3+len(histSlugs))
+	rawKeys = append(rawKeys, slugRef, idRef, reqRef)
+	rawKeys = append(rawKeys, histSlugs...)
+	allKeys := buildPostCacheKeys(rawKeys...)
+
 	detailVer := st.PostCache.DetailVersion(ctx, st.Redis)
 	commentsVer := st.PostCache.CommentsVersion(ctx, st.Redis)
 	st.PostCache.InvalidateLists()
-	st.PostCache.InvalidateDetail(detailKeys...)
-	st.PostCache.InvalidateCommentsForPost(detailKeys...)
+	st.PostCache.InvalidateDetail(allKeys...)
+	st.PostCache.InvalidateCommentsForPost(allKeys...)
 	st.PostCache.InvalidateCVDetail(authUser.Username)
-	delRedisKeys := []string{
-		redisclient.KeyPostDetail(detailVer, slugRef),
-		redisclient.KeyPostDetail(detailVer, idRef),
-		redisclient.KeyPostComments(commentsVer, slugRef),
-		redisclient.KeyPostComments(commentsVer, idRef),
-		redisclient.KeyCVDetail(authUser.Username, true),
+	if st.Redis != nil {
+		delRedisKeys := make([]string, 0, len(allKeys)*2+1)
+		delRedisKeys = append(delRedisKeys, redisclient.KeyCVDetail(authUser.Username, true))
+		for _, k := range allKeys {
+			delRedisKeys = append(
+				delRedisKeys,
+				redisclient.KeyPostDetail(detailVer, k),
+				redisclient.KeyPostComments(commentsVer, k),
+			)
+		}
+		redisclient.Delete(ctx, st.Redis, delRedisKeys...)
 	}
-	if reqRef != "" && reqRef != slugRef && reqRef != idRef {
-		delRedisKeys = append(
-			delRedisKeys,
-			redisclient.KeyPostDetail(detailVer, reqRef),
-			redisclient.KeyPostComments(commentsVer, reqRef),
-		)
-	}
-	redisclient.Delete(ctx, st.Redis, delRedisKeys...)
 	if st.Realtime != nil {
 		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopePostsLists})
-		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopePostDetail, Keys: detailKeys})
-		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCommentsPost, Keys: detailKeys})
+		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopePostDetail, Keys: allKeys})
+		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCommentsPost, Keys: allKeys})
 		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCVDetail, Keys: []string{authUser.Username}})
 	}
 	triggerAsyncPageListsWarmup(st)
@@ -199,23 +253,12 @@ func deletePost(w http.ResponseWriter, r *http.Request, st *state.AppState) *app
 	return nil
 }
 
+func computePostSlugBase(title string, translations post.PostTranslations) string {
+	return post.ComputeSlugBase(title, translations)
+}
+
 func buildUniquePostSlug(postID uuid.UUID, title string, translations post.PostTranslations) string {
-	shortID := base.UUIDRandomSuffix(postID, 8)
-	baseSlug := slug.GeneratePostSlug(title)
-	if baseSlug == "" {
-		for _, fallbackLoc := range [3]string{"en", "vi", "ja"} {
-			if tr, exists := translations[fallbackLoc]; exists {
-				if candidate := slug.GeneratePostSlug(tr.Title); candidate != "" {
-					baseSlug = candidate
-					break
-				}
-			}
-		}
-	}
-	if baseSlug == "" {
-		return "post-" + shortID
-	}
-	return baseSlug + "-" + shortID
+	return post.BuildUniqueSlug(postID, title, translations)
 }
 
 func createPost(w http.ResponseWriter, r *http.Request, st *state.AppState) *apperr.AppError {
@@ -255,7 +298,7 @@ func createPost(w http.ResponseWriter, r *http.Request, st *state.AppState) *app
 		Version:       0,
 	}
 
-	if appErr := doc.Insert(r.Context(), st.DB); appErr != nil {
+	if appErr := post.InsertActiveWithUniqueSlug(r.Context(), st.DB, &doc); appErr != nil {
 		return appErr
 	}
 

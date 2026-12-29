@@ -301,21 +301,30 @@ func loadAuthorsForPostsWithRedis(
 	if appErr != nil {
 		return nil, appErr
 	}
+	var batch map[string]any
+	if rc != nil && len(users) > 0 {
+		batch = make(map[string]any, len(users))
+	}
 	for i := range users {
 		authors[users[i].ID] = postAuthorProfileFromUser(&users[i])
-		if rc != nil {
+		if batch != nil {
 			rawAvatar := ""
 			if users[i].AvatarImageURL != nil {
 				rawAvatar = *users[i].AvatarImageURL
 			}
-			redisclient.SetJSON(ctx, rc, redisclient.KeyUserProfile(users[i].ID), redisclient.CachedUserProfile{
+			verified := users[i].EmailVerified
+			batch[redisclient.KeyUserProfile(users[i].ID)] = redisclient.CachedUserProfile{
 				ID:             users[i].ID,
 				Username:       users[i].Username,
 				Email:          users[i].Email,
 				FullName:       strings.TrimSpace(users[i].FullName),
 				AvatarImageURL: user.SanitizeImageURL(rawAvatar),
-			}, redisclient.TTLUserProfile)
+				EmailVerified:  &verified,
+			}
 		}
+	}
+	if len(batch) > 0 {
+		redisclient.SetJSONBatch(ctx, rc, batch, redisclient.TTLUserProfile)
 	}
 	return authors, nil
 }

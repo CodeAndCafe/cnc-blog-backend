@@ -680,3 +680,104 @@ func BenchmarkPrecompressedJSONBrotli(b *testing.B) {
 		}
 	}
 }
+
+func TestInProcessRevokedJTICacheExpiryAndSync(t *testing.T) {
+	ResetRevokedJTICache()
+	SetTokenRevocationChecker(nil)
+	t.Cleanup(func() {
+		ResetRevokedJTICache()
+		SetTokenRevocationChecker(nil)
+	})
+
+	secret := "in-process-revoked-secret"
+	u := JwtUser{
+		Username: "fastauth",
+		Email:    "fastauth@example.com",
+		ID:       uuid.Must(uuid.NewV7()),
+	}
+	tok, appErr := SignJWT(u, secret)
+	if appErr != nil {
+		t.Fatalf("SignJWT failed: %v", appErr)
+	}
+	claims, appErr := VerifyJWTClaims(tok, secret)
+	if appErr != nil {
+		t.Fatalf("VerifyJWTClaims failed: %v", appErr)
+	}
+
+	// Load startup snapshot with an expired entry and an active entry.
+	LoadRevokedJTIs(map[string]int64{
+		"expired-jti": time.Now().Add(-time.Minute).Unix(),
+		"active-jti":  time.Now().Add(time.Hour).Unix(),
+	})
+	if !IsRevokedJTISynced() {
+		t.Fatal("expected IsRevokedJTISynced=true after LoadRevokedJTIs")
+	}
+	if IsJTIRevokedLocal("expired-jti") {
+		t.Fatal("expired jti must not be treated as revoked")
+	}
+	if !IsJTIRevokedLocal("active-jti") {
+		t.Fatal("active jti must be treated as revoked")
+	}
+
+	// Non-revoked token verifies cleanly.
+	if got, vErr := VerifyJWT(tok, secret); vErr != nil || got.ID != u.ID {
+		t.Fatalf("VerifyJWT valid = (%+v, %v)", got, vErr)
+	}
+
+	// Revoking claims.Jti locally rejects immediately with 401 without calling any remote checker.
+	remoteCalls := 0
+	SetTokenRevocationChecker(func(_ context.Context, _ string) bool {
+		remoteCalls++
+		return false
+	})
+	MarkJTIRevoked(claims.Jti, time.Now().Add(time.Hour).Unix())
+	if _, vErr := VerifyJWT(tok, secret); vErr == nil || vErr.StatusCode() != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after MarkJTIRevoked, got %v", vErr)
+	}
+	if remoteCalls != 0 {
+		t.Fatalf("expected local revocation short-circuit without calling remote checker, got %d calls", remoteCalls)
+	}
+}
+
+func BenchmarkVerifyJWTInProcess(b *testing.B) {
+	ResetRevokedJTICache()
+	SetTokenRevocationChecker(nil)
+	b.Cleanup(func() {
+		ResetRevokedJTICache()
+		SetTokenRevocationChecker(nil)
+	})
+
+	secret := "bench-jwt-secret-key-2026"
+	u := JwtUser{
+		Username: "benchuser",
+		Email:    "bench@example.com",
+		ID:       uuid.Must(uuid.NewV7()),
+	}
+	tok, appErr := SignJWT(u, secret)
+	if appErr != nil {
+		b.Fatalf("SignJWT: %v", appErr)
+	}
+
+	// Populate realistic revoked JTI set (1,000 entries) and mark synced.
+	snapshot := make(map[string]int64, 1000)
+	exp := time.Now().Add(24 * time.Hour).Unix()
+	for i := 0; i < 1000; i++ {
+		snapshot[uuid.Must(uuid.NewV7()).String()] = exp
+	}
+	LoadRevokedJTIs(snapshot)
+	SetTokenRevocationChecker(func(_ context.Context, _ string) bool {
+		if IsRevokedJTISynced() {
+			return false
+		}
+		return false
+	})
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		got, err := VerifyJWT(tok, secret)
+		if err != nil || got.ID != u.ID {
+			b.Fatalf("VerifyJWT failed: %v", err)
+		}
+	}
+}

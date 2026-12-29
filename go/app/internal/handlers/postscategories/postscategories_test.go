@@ -1149,3 +1149,126 @@ func TestPostsListDetailWarmupSingleflightAndTargetedInvalidationLiveDB(t *testi
 		t.Fatalf("FindPostAndListActiveByIDOrSlug = (%+v, %v)", lookup, appErr)
 	}
 }
+
+func TestL2BackfillPreservesOwnerMetaForAuthenticatedFastPath(t *testing.T) {
+	ownerID := uuid.Must(uuid.NewV7())
+	otherViewer := uuid.Must(uuid.NewV7())
+	items := make([]enrichedPostListJSON, 10)
+	ownerStr := ownerID.String()
+	for i := range items {
+		items[i] = enrichedPostListJSON{
+			PostListJSON: post.PostListJSON{
+				ID:            uuid.Must(uuid.NewV7()).String(),
+				OID:           uuid.Must(uuid.NewV7()).String(),
+				UserID:        &ownerStr,
+				Title:         fmt.Sprintf("Post %d", i),
+				Description:   "L2 backfill owner metadata fast path test description",
+				Slug:          fmt.Sprintf("post-%d", i),
+				Categories:    []string{"Go", "Performance"},
+				DefaultLocale: "vi",
+			},
+		}
+	}
+	rawBody, err := apperr.MarshalJSONNoEscape(paginatedPostsResponse{
+		Posts:       items,
+		TotalPosts:  10,
+		TotalPage:   1,
+		CurrentPage: 1,
+	})
+	if err != nil {
+		t.Fatalf("MarshalJSONNoEscape: %v", err)
+	}
+
+	owners, ok := postcache.ExtractPostListOwners(rawBody)
+	if !ok || len(owners) == 0 {
+		t.Fatalf("ExtractPostListOwners = (%v, %v)", owners, ok)
+	}
+	payload := postcache.NewOwnedCachedPayload(rawBody, "", owners)
+	payload.Precompress()
+
+	// Authenticated non-owner gets precompressed Brotli directly with private, no-store.
+	reqNonOwner := httptest.NewRequest(http.MethodGet, "/api/posts?pageNumber=1&pageSize=10", nil)
+	reqNonOwner.Header.Set("Accept-Encoding", "br")
+	recNonOwner := httptest.NewRecorder()
+	if appErr := servePostsListPayload(recNonOwner, reqNonOwner, payload, &otherViewer, apperr.CacheControlPrivateNoStore); appErr != nil {
+		t.Fatalf("servePostsListPayload non-owner: %v", appErr)
+	}
+	if recNonOwner.Header().Get("Content-Encoding") != "br" || recNonOwner.Header().Get("Cache-Control") != apperr.CacheControlPrivateNoStore {
+		t.Fatalf("expected precompressed br + private no-store for auth non-owner, hdr=%v", recNonOwner.Header())
+	}
+
+	// Authenticated owner still receives personalized isOwner=true, canEdit=true.
+	reqOwner := httptest.NewRequest(http.MethodGet, "/api/posts?pageNumber=1&pageSize=10", nil)
+	recOwner := httptest.NewRecorder()
+	if appErr := servePostsListPayload(recOwner, reqOwner, payload, &ownerID, apperr.CacheControlPrivateNoStore); appErr != nil {
+		t.Fatalf("servePostsListPayload owner: %v", appErr)
+	}
+	if !strings.Contains(recOwner.Body.String(), `"isOwner":true,"canEdit":true`) {
+		t.Fatalf("expected isOwner=true for post owner, body=%s", recOwner.Body.String())
+	}
+}
+
+func BenchmarkPrecompressedL2OwnerMeta(b *testing.B) {
+	ownerID := uuid.Must(uuid.NewV7())
+	otherViewer := uuid.Must(uuid.NewV7())
+	ownerStr := ownerID.String()
+	items := make([]enrichedPostListJSON, 10)
+	for i := range items {
+		items[i] = enrichedPostListJSON{
+			PostListJSON: post.PostListJSON{
+				ID:            uuid.Must(uuid.NewV7()).String(),
+				OID:           uuid.Must(uuid.NewV7()).String(),
+				UserID:        &ownerStr,
+				Title:         fmt.Sprintf("Benchmark Post Title %d", i),
+				Description:   strings.Repeat("Fast precompressed L1/L2 cached blog post summary text. ", 6),
+				Slug:          fmt.Sprintf("benchmark-post-%d", i),
+				Categories:    []string{"Go", "Valkey", "Performance"},
+				DefaultLocale: "vi",
+			},
+		}
+	}
+	rawBody, err := apperr.MarshalJSONNoEscape(paginatedPostsResponse{
+		Posts:       items,
+		TotalPosts:  10,
+		TotalPage:   1,
+		CurrentPage: 1,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	owners, ok := postcache.ExtractPostListOwners(rawBody)
+	if !ok {
+		b.Fatal("ExtractPostListOwners failed")
+	}
+	ownedPayload := postcache.NewOwnedCachedPayload(rawBody, "", owners)
+	ownedPayload.Precompress()
+
+	unownedPayload := postcache.NewCachedPayload(rawBody, "")
+	unownedPayload.Precompress()
+
+	b.Run("WithOwnerMetaFastPath", func(b *testing.B) {
+		req := httptest.NewRequest(http.MethodGet, "/api/posts?pageNumber=1&pageSize=10", nil)
+		req.Header.Set("Accept-Encoding", "br")
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			rec := httptest.NewRecorder()
+			if appErr := servePostsListPayload(rec, req, ownedPayload, &otherViewer, apperr.CacheControlPrivateNoStore); appErr != nil {
+				b.Fatal(appErr)
+			}
+		}
+	})
+
+	b.Run("WithoutOwnerMetaLegacyFallback", func(b *testing.B) {
+		req := httptest.NewRequest(http.MethodGet, "/api/posts?pageNumber=1&pageSize=10", nil)
+		req.Header.Set("Accept-Encoding", "br")
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			rec := httptest.NewRecorder()
+			if appErr := servePostsListPayload(rec, req, unownedPayload, &otherViewer, apperr.CacheControlPrivateNoStore); appErr != nil {
+				b.Fatal(appErr)
+			}
+		}
+	})
+}

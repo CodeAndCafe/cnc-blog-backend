@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
 
 func TestParseBindAddrMatchesRustMain(t *testing.T) {
 	makeLookup := func(m map[string]string) func(string) (string, bool) {
@@ -45,5 +49,43 @@ func TestHasVersionFlag(t *testing.T) {
 	}
 	if hasVersionFlag([]string{"-v"}) || hasVersionFlag(nil) {
 		t.Error("expected -v / nil false")
+	}
+}
+
+func TestHealthcheckFlagAndRunner(t *testing.T) {
+	if !hasHealthcheckFlag([]string{"--healthcheck"}) {
+		t.Fatal("expected --healthcheck true")
+	}
+	if hasHealthcheckFlag([]string{"--version"}) || hasHealthcheckFlag(nil) {
+		t.Fatal("expected --healthcheck false")
+	}
+
+	makeLookup := func(m map[string]string) func(string) (string, bool) {
+		return func(k string) (string, bool) {
+			v, ok := m[k]
+			return v, ok
+		}
+	}
+	if got := resolveHealthcheckURL(makeLookup(map[string]string{})); got != "http://127.0.0.1:3001/health" {
+		t.Fatalf("default healthcheck url = %q", got)
+	}
+	if got := resolveHealthcheckURL(makeLookup(map[string]string{"PORT": "4321"})); got != "http://127.0.0.1:4321/health" {
+		t.Fatalf("custom healthcheck url = %q", got)
+	}
+
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer okSrv.Close()
+	if code := runHealthcheck(okSrv.URL + "/health"); code != 0 {
+		t.Fatalf("expected exit 0 on 200 OK, got %d", code)
+	}
+
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer failSrv.Close()
+	if code := runHealthcheck(failSrv.URL + "/health"); code != 1 {
+		t.Fatalf("expected exit 1 on 503, got %d", code)
 	}
 }

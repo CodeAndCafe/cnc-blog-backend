@@ -243,3 +243,71 @@ func TestPutObjectWithCacheControlSignsAndSendsImmutableHeader(t *testing.T) {
 		t.Fatalf("missing cache-control in SignedHeaders:\n%s", reqWire)
 	}
 }
+
+func TestPutObjectReaderWithCacheControlStreamsUnsignedPayload(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	payload := bytes.Repeat([]byte("stream-chunk-0123456789abcdef"), 1024)
+	type captured struct {
+		raw string
+	}
+	capturedCh := make(chan captured, 1)
+	go func() {
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			capturedCh <- captured{}
+			return
+		}
+		var buf bytes.Buffer
+		tmp := make([]byte, 4096)
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		for {
+			n, rErr := conn.Read(tmp)
+			if n > 0 {
+				buf.Write(tmp[:n])
+				if idx := bytes.Index(buf.Bytes(), []byte("\r\n\r\n")); idx >= 0 && buf.Len() >= idx+4+len(payload) {
+					break
+				}
+			}
+			if rErr != nil {
+				break
+			}
+		}
+		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+		_ = conn.Close()
+		capturedCh <- captured{raw: buf.String()}
+	}()
+
+	client, err := NewS3Client(sampleS3Config("http://" + ln.Addr().String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := bytes.NewReader(payload)
+	if err := client.PutObjectReaderWithCacheControl(
+		context.Background(),
+		client.ChatBucket(),
+		"chat/conv-1/att-1/video.mp4",
+		reader,
+		int64(len(payload)),
+		"video/mp4",
+		CacheControlImmutable,
+	); err != nil {
+		t.Fatalf("PutObjectReaderWithCacheControl: %v", err)
+	}
+
+	got := (<-capturedCh).raw
+	lower := strings.ToLower(got)
+	if !strings.Contains(lower, "x-amz-content-sha256: unsigned-payload") {
+		t.Fatalf("expected UNSIGNED-PAYLOAD header, got:\n%s", got[:min(len(got), 512)])
+	}
+	if !strings.Contains(lower, fmt.Sprintf("content-length: %d", len(payload))) {
+		t.Fatalf("expected exact Content-Length=%d, got:\n%s", len(payload), got[:min(len(got), 512)])
+	}
+	if !strings.HasSuffix(got, string(payload)) {
+		t.Fatalf("streamed body mismatch (wireLen=%d, payloadLen=%d)", len(got), len(payload))
+	}
+}

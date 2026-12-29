@@ -1,6 +1,7 @@
 package chathandler
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -27,17 +29,57 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 )
 
+// chatUploadS3Sem bounds concurrent streaming S3 PUTs across chat attachment requests.
+var chatUploadS3Sem = make(chan struct{}, 8)
+
 type validatedAvatarImage struct {
 	mimeType  string
 	extension string
 }
 
 type stagedChatFile struct {
-	id       uuid.UUID
-	fileName string
-	mimeType string
-	kind     string
-	data     []byte
+	id        uuid.UUID
+	fileName  string
+	mimeType  string
+	kind      string
+	tempPath  string
+	sizeBytes int64
+}
+
+func cleanupStagedChatFiles(staged []stagedChatFile) {
+	for i := range staged {
+		if staged[i].tempPath != "" {
+			_ = os.Remove(staged[i].tempPath)
+		}
+	}
+}
+
+func moveTempFileToDest(srcPath, destPath string) error {
+	if err := os.Rename(srcPath, destPath); err == nil {
+		return nil
+	}
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		_ = in.Close()
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	closeOutErr := out.Close()
+	_ = in.Close()
+	if copyErr != nil {
+		_ = os.Remove(destPath)
+		return copyErr
+	}
+	if closeOutErr != nil {
+		_ = os.Remove(destPath)
+		return closeOutErr
+	}
+	_ = os.Remove(srcPath)
+	return nil
 }
 
 type uploadedObjectTarget struct {
@@ -528,6 +570,9 @@ func uploadChatAttachments(w http.ResponseWriter, r *http.Request, st *state.App
 		staged           []stagedChatFile
 		totalBytes       int64
 	)
+	defer func() {
+		cleanupStagedChatFiles(staged)
+	}()
 	chunk := make([]byte, multipartReadChunkBytes)
 	for {
 		part, nextErr := mr.NextRawPart()
@@ -616,45 +661,81 @@ func uploadChatAttachments(w http.ResponseWriter, r *http.Request, st *state.App
 		}
 
 		declaredCT := optionalPartContentType(part)
-		var fileBuf bytes.Buffer
+		tmpFile, tmpErr := os.CreateTemp("", "cnc-chat-upload-*")
+		if tmpErr != nil {
+			_ = part.Close()
+			return apperr.Internal(tmpErr.Error())
+		}
+		tmpPath := tmpFile.Name()
+		writer := bufio.NewWriterSize(tmpFile, multipartReadChunkBytes)
+		sniffHead := make([]byte, 0, 512)
+		var fileSize int64
+
+		abortTemp := func() {
+			_ = part.Close()
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+
 		for {
 			n, rErr := part.Read(chunk)
 			if n > 0 {
-				if int64(fileBuf.Len())+int64(n) > maxChatAttachmentFileBytes {
-					_ = part.Close()
+				if fileSize+int64(n) > maxChatAttachmentFileBytes {
+					abortTemp()
 					return apperr.PayloadTooLarge("Attachment file exceeds 50 MB limit")
 				}
 				if totalBytes+int64(n) > maxChatAttachmentTotalBytes {
-					_ = part.Close()
+					abortTemp()
 					return apperr.PayloadTooLarge("Total attachment upload exceeds 100 MB limit")
 				}
+				if len(sniffHead) < 512 {
+					need := 512 - len(sniffHead)
+					if n < need {
+						need = n
+					}
+					sniffHead = append(sniffHead, chunk[:need]...)
+				}
+				if _, wErr := writer.Write(chunk[:n]); wErr != nil {
+					abortTemp()
+					return apperr.Internal(wErr.Error())
+				}
+				fileSize += int64(n)
 				totalBytes += int64(n)
-				_, _ = fileBuf.Write(chunk[:n])
 			}
 			if rErr == io.EOF {
 				break
 			}
 			if rErr != nil {
-				_ = part.Close()
+				abortTemp()
 				return multipartPartError(rErr)
 			}
 		}
 		_ = part.Close()
+		if flushErr := writer.Flush(); flushErr != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			return apperr.Internal(flushErr.Error())
+		}
+		if closeErr := tmpFile.Close(); closeErr != nil {
+			_ = os.Remove(tmpPath)
+			return apperr.Internal(closeErr.Error())
+		}
 
-		fileBytes := fileBuf.Bytes()
-		if len(fileBytes) == 0 {
+		if fileSize == 0 {
+			_ = os.Remove(tmpPath)
 			return apperr.StatusMessage(http.StatusBadRequest, "Empty files are not allowed")
 		}
 
 		fileName := chat.SanitizeAttachmentFilename(rawFileName)
-		mimeType := detectChatAttachmentMIME(fileBytes, declaredCT, fileName)
+		mimeType := detectChatAttachmentMIME(sniffHead, declaredCT, fileName)
 		kind := chat.ClassifyAttachmentKind(mimeType)
 		staged = append(staged, stagedChatFile{
-			id:       base.GenerateUUID(),
-			fileName: fileName,
-			mimeType: mimeType,
-			kind:     kind,
-			data:     fileBytes,
+			id:        base.GenerateUUID(),
+			fileName:  fileName,
+			mimeType:  mimeType,
+			kind:      kind,
+			tempPath:  tmpPath,
+			sizeBytes: fileSize,
 		})
 	}
 
@@ -680,51 +761,104 @@ func uploadChatAttachments(w http.ResponseWriter, r *http.Request, st *state.App
 	}
 
 	uploadedTargets := make([]uploadedObjectTarget, 0, len(staged))
-	inserts := make([]chat.ChatAttachmentInsert, 0, len(staged))
+	inserts := make([]chat.ChatAttachmentInsert, len(staged))
 
 	if st.S3 != nil {
 		bucket := st.S3.ChatBucket()
-		for _, f := range staged {
-			key := fmt.Sprintf("chat/%s/%s/%s", convID, f.id, f.fileName)
-			if err := st.S3.PutObjectWithCacheControl(ctx, bucket, key, f.data, f.mimeType, s3.CacheControlImmutable); err != nil {
-				rollbackUploadedTargets(ctx, st, uploadedTargets)
-				return apperr.Internal(err.Error())
+		uploadCtx, cancelUploads := context.WithCancel(ctx)
+		defer cancelUploads()
+
+		type uploadResult struct {
+			target uploadedObjectTarget
+			insert chat.ChatAttachmentInsert
+			err    error
+		}
+		results := make([]uploadResult, len(staged))
+		var wg sync.WaitGroup
+		for i := range staged {
+			idx := i
+			f := staged[i]
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case chatUploadS3Sem <- struct{}{}:
+					defer func() { <-chatUploadS3Sem }()
+				case <-uploadCtx.Done():
+					results[idx].err = uploadCtx.Err()
+					return
+				}
+				fh, openErr := os.Open(f.tempPath)
+				if openErr != nil {
+					results[idx].err = openErr
+					cancelUploads()
+					return
+				}
+				key := fmt.Sprintf("chat/%s/%s/%s", convID, f.id, f.fileName)
+				putErr := st.S3.PutObjectReaderWithCacheControl(uploadCtx, bucket, key, fh, f.sizeBytes, f.mimeType, s3.CacheControlImmutable)
+				_ = fh.Close()
+				if putErr != nil {
+					results[idx].err = putErr
+					cancelUploads()
+					return
+				}
+				results[idx] = uploadResult{
+					target: uploadedObjectTarget{isS3: true, bucket: bucket, key: key},
+					insert: chat.ChatAttachmentInsert{
+						ID:             f.id,
+						StorageBackend: "s3",
+						StorageBucket:  bucket,
+						StorageKey:     key,
+						FileName:       f.fileName,
+						MimeType:       f.mimeType,
+						SizeBytes:      f.sizeBytes,
+						Kind:           f.kind,
+					},
+				}
+			}()
+		}
+		wg.Wait()
+
+		var firstErr error
+		for i := range results {
+			if results[i].err != nil {
+				if firstErr == nil {
+					firstErr = results[i].err
+				}
+				continue
 			}
-			uploadedTargets = append(uploadedTargets, uploadedObjectTarget{isS3: true, bucket: bucket, key: key})
-			inserts = append(inserts, chat.ChatAttachmentInsert{
-				ID:             f.id,
-				StorageBackend: "s3",
-				StorageBucket:  bucket,
-				StorageKey:     key,
-				FileName:       f.fileName,
-				MimeType:       f.mimeType,
-				SizeBytes:      int64(len(f.data)),
-				Kind:           f.kind,
-			})
+			uploadedTargets = append(uploadedTargets, results[i].target)
+			inserts[i] = results[i].insert
+		}
+		if firstErr != nil {
+			rollbackUploadedTargets(ctx, st, uploadedTargets)
+			return apperr.Internal(firstErr.Error())
 		}
 	} else {
 		convDir := filepath.Join(st.ImagesDir, "chat-attachments", convID.String())
 		if err := os.MkdirAll(convDir, 0o755); err != nil {
 			return apperr.Internal(err.Error())
 		}
-		for _, f := range staged {
+		for i := range staged {
+			f := &staged[i]
 			relKey := fmt.Sprintf("chat-attachments/%s/%s", convID, f.id)
 			destPath := filepath.Join(st.ImagesDir, "chat-attachments", convID.String(), f.id.String())
-			if err := os.WriteFile(destPath, f.data, 0o644); err != nil {
+			if err := moveTempFileToDest(f.tempPath, destPath); err != nil {
 				rollbackUploadedTargets(ctx, st, uploadedTargets)
 				return apperr.Internal(err.Error())
 			}
+			f.tempPath = ""
 			uploadedTargets = append(uploadedTargets, uploadedObjectTarget{localPath: destPath})
-			inserts = append(inserts, chat.ChatAttachmentInsert{
+			inserts[i] = chat.ChatAttachmentInsert{
 				ID:             f.id,
 				StorageBackend: "local",
 				StorageBucket:  "",
 				StorageKey:     relKey,
 				FileName:       f.fileName,
 				MimeType:       f.mimeType,
-				SizeBytes:      int64(len(f.data)),
+				SizeBytes:      f.sizeBytes,
 				Kind:           f.kind,
-			})
+			}
 		}
 	}
 

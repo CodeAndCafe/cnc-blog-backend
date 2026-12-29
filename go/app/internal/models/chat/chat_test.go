@@ -704,15 +704,17 @@ func TestHydrateHelpersOverlayOnlineStatusClientsAndPreserveOfflineLastSeen(t *t
 }
 
 func TestJSONKeyOrderNonNilSlicesAndNoHTMLEscaping(t *testing.T) {
-	raw, err := apperr.MarshalJSONNoEscape(ChatConversationViewJSON{
+	dt := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	convDoc := ChatConversationDoc{
 		ID:                 uuidFromLow(1),
 		Kind:               "group",
 		Title:              "A & B <Tech>",
 		LastMessagePreview: "x < y & z > 0",
-		LastMessageAt:      "2026-12-16T00:00:00.000Z",
-		CreatedAt:          "2026-12-16T00:00:00.000Z",
-		UpdatedAt:          "2026-12-16T00:00:00.000Z",
-	})
+		LastMessageAt:      dt,
+		CreatedAt:          dt,
+		UpdatedAt:          dt,
+	}
+	raw, err := apperr.MarshalJSONNoEscape(convDoc.ToViewJSON(uuidFromLow(9), nil, 0))
 	if err != nil {
 		t.Fatalf("marshal error: %v", err)
 	}
@@ -740,7 +742,7 @@ func TestJSONKeyOrderNonNilSlicesAndNoHTMLEscaping(t *testing.T) {
 		prev = idx
 	}
 
-	dirRaw, err := apperr.MarshalJSONNoEscape(ChatUserDirectoryJSON{ID: uuidFromLow(2), FullName: "Tom & Jerry"})
+	dirRaw, err := apperr.MarshalJSONNoEscape(FromUser(&user.UserDoc{ID: uuidFromLow(2), FullName: "Tom & Jerry"}))
 	if err != nil {
 		t.Fatalf("marshal dir error: %v", err)
 	}
@@ -748,12 +750,30 @@ func TestJSONKeyOrderNonNilSlicesAndNoHTMLEscaping(t *testing.T) {
 		t.Fatalf("unexpected dir json: %s", string(dirRaw))
 	}
 
-	rxRaw, err := apperr.MarshalJSONNoEscape(ChatReactionSummaryJSON{Emoji: "👍"})
+	rxRaw, err := apperr.MarshalJSONNoEscape(PersonalizeReactionSummaries([]ChatReactionSummaryJSON{{Emoji: "👍"}}, uuidFromLow(1))[0])
 	if err != nil {
 		t.Fatalf("marshal reaction error: %v", err)
 	}
 	if !strings.Contains(string(rxRaw), `"userIds":[]`) {
 		t.Fatalf("unexpected reaction json: %s", string(rxRaw))
+	}
+
+	spID := uuidFromLow(3)
+	spSlug := "a-b"
+	spRaw, err := apperr.MarshalJSONNoEscape((&ChatMessageDoc{
+		ID:             uuidFromLow(4),
+		ConversationID: uuidFromLow(1),
+		SenderID:       uuidFromLow(2),
+		SenderUsername: "alice",
+		SharedPostID:   &spID,
+		SharedPostSlug: &spSlug,
+		CreatedAt:      dt,
+	}).ToViewJSON())
+	if err != nil {
+		t.Fatalf("marshal shared post error: %v", err)
+	}
+	if !strings.Contains(string(spRaw), `"categories":[]`) {
+		t.Fatalf("expected non-nil empty categories array, got %s", string(spRaw))
 	}
 }
 
@@ -1141,5 +1161,58 @@ func TestListReplyPreviewsAndResolveReplyTargetEnforceConversationScopingAndO1Qu
 	}
 	if isReplyTargetFKError(&pgconn.PgError{Code: "23503", ConstraintName: "chat_messages_sender_id_fkey"}) {
 		t.Fatalf("unexpected isReplyTargetFKError match on sender_id FK")
+	}
+}
+
+func BenchmarkChatConversationMarshal(b *testing.B) {
+	dt := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	viewerID := uuidFromLow(1)
+	convs := make([]ChatConversationViewJSON, 50)
+	for i := range convs {
+		members := make([]ChatParticipantJSON, 10)
+		for j := range members {
+			ts := base.FormatJSISO(dt)
+			members[j] = ChatParticipantJSON{
+				ID:            uuidFromLow(uint64(i*10 + j + 1)),
+				Username:      fmt.Sprintf("user_%d_%d", i, j),
+				FullName:      fmt.Sprintf("User Name %d %d", i, j),
+				AvatarURL:     "https://s3.codeandcafe.com/cnc-blog/avatars/default.webp",
+				Role:          "member",
+				IsOnline:      j%2 == 0,
+				LastSeenAt:    &ts,
+				OnlineClients: []string{"web"},
+			}
+		}
+		doc := ChatConversationDoc{
+			ID:                 uuidFromLow(uint64(10000 + i)),
+			Kind:               "group",
+			Title:              fmt.Sprintf("CNC Group <%d> & Friends", i),
+			AvatarURL:          "https://s3.codeandcafe.com/cnc-blog/avatars/group.webp",
+			LastMessagePreview: fmt.Sprintf("Latest message preview for conversation %d", i),
+			LastMessageAt:      dt,
+			CreatedAt:          dt,
+			UpdatedAt:          dt,
+		}
+		convs[i] = doc.ToViewJSON(viewerID, members, uint64(i%5))
+	}
+
+	payload := struct {
+		TotalUnread   uint64                     `json:"totalUnread"`
+		Conversations []ChatConversationViewJSON `json:"conversations"`
+	}{
+		TotalUnread:   42,
+		Conversations: convs,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, err := apperr.MarshalJSONNoEscape(payload)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(out) == 0 {
+			b.Fatal("empty json")
+		}
 	}
 }

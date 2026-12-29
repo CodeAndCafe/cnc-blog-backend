@@ -1,7 +1,10 @@
 package postcache
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,6 +14,7 @@ import (
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 )
 
 func TestCachePutGetExpiryTargetedAndRemoteInvalidation(t *testing.T) {
@@ -207,5 +211,60 @@ func TestPrecompressedPayloadAndCVCacheAndRemoteInvalidation(t *testing.T) {
 	c.ApplyRemoteInvalidation(realtime.CacheInvalidationEvent{Scope: ScopeCVIndex})
 	if _, ok := c.GetCVIndex(); ok {
 		t.Fatal("expected CV index evicted on ScopeCVIndex")
+	}
+}
+
+func TestLargeListOver256KiBRetainedInL1AndOwnerExtractionAndProfileCache(t *testing.T) {
+	c := New()
+
+	// 1. >256 KiB raw JSON list (e.g. ~380 KiB) must be retained in L1 (previously silently dropped at 256 KiB).
+	ownerA := uuid.Must(uuid.NewV7())
+	ownerB := uuid.Must(uuid.NewV7())
+	pad := strings.Repeat("x", 380*1024)
+	largeListJSON := []byte(fmt.Sprintf(`{"posts":[{"id":"1","user_id":"%s","title":"%s"},{"id":"2","user_id":"%s","title":"ok"}]}`, ownerA, pad, ownerB))
+	if len(largeListJSON) <= 256*1024 {
+		t.Fatalf("expected >256KiB test list, got %d", len(largeListJSON))
+	}
+	owners, ok := ExtractPostListOwners(largeListJSON)
+	if !ok || len(owners) != 2 {
+		t.Fatalf("ExtractPostListOwners = (%v, %v), want 2 owners", owners, ok)
+	}
+	p := NewOwnedCachedPayload(largeListJSON, "", owners)
+	c.PutList("unpaginated", p)
+	got, hit := c.GetList("unpaginated")
+	if !hit || !got.HasKnownOwners() || !got.ContainsOwner(ownerA) || !got.ContainsOwner(ownerB) {
+		t.Fatalf("expected >256KiB list hit with owner metadata, hit=%v hasMeta=%v", hit, got.HasKnownOwners())
+	}
+
+	// 2. Detail owner extraction works for L2->L1 backfill.
+	detailJSON := []byte(fmt.Sprintf(`{"id":"1","user_id":"%s","slug":"go-fast"}`, ownerA))
+	detailOwners, detailOK := ExtractPostDetailOwners(detailJSON)
+	if !detailOK || len(detailOwners) != 1 || detailOwners[0] != ownerA {
+		t.Fatalf("ExtractPostDetailOwners = (%v, %v)", detailOwners, detailOK)
+	}
+
+	// 3. L1 short-TTL user profile cache + remote invalidation.
+	verified := true
+	c.PutUserProfile(redisclient.CachedUserProfile{
+		ID:            ownerA,
+		Username:      "alice",
+		Email:         "alice@example.com",
+		FullName:      "Alice",
+		EmailVerified: &verified,
+	})
+	prof, hit := c.GetUserProfile(ownerA)
+	if !hit || prof.Username != "alice" || prof.EmailVerified == nil || !*prof.EmailVerified {
+		t.Fatalf("GetUserProfile = (%+v, %v)", prof, hit)
+	}
+	c.ApplyRemoteInvalidation(realtime.CacheInvalidationEvent{Scope: ScopeUserProfile, Keys: []string{ownerA.String()}})
+	if _, stillHit := c.GetUserProfile(ownerA); stillHit {
+		t.Fatal("expected user profile evicted after remote ScopeUserProfile")
+	}
+
+	// 4. L1 mobile release cache stores precompressed payload cleanly.
+	relBody := bytes.Repeat([]byte(`{"version":"1.0.0"}`), 4)
+	c.PutMobileRelease(NewCachedPayload(relBody, ""))
+	if rel, relHit := c.GetMobileRelease(); !relHit || len(rel.BrotliBytes()) == 0 {
+		t.Fatalf("GetMobileRelease = (hit=%v, brLen=%d)", relHit, len(rel.BrotliBytes()))
 	}
 }

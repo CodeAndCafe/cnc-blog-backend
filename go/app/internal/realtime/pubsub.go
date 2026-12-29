@@ -22,15 +22,24 @@ const (
 	ChannelPresence = "cnc:v1:pubsub:presence"
 	// ChannelCacheInvalidate is the Redis Pub/Sub channel for cross-instance L1 cache eviction.
 	ChannelCacheInvalidate = "cnc:v1:pubsub:cache"
+	// ChannelJWTRevoked is the Redis Pub/Sub channel for cross-instance JWT jti revocation sync.
+	ChannelJWTRevoked = "cnc:v1:pubsub:jwt_revoked"
 
-	pubsubOutboxCapacity   = 1024
+	pubsubOutboxCapacity   = 2048
+	pubsubPublishBatchMax  = 64
 	pubsubPublishTimeout   = 1 * time.Second
 	pubsubReconnectBackoff = 1 * time.Second
 )
 
 type pubsubOutbound struct {
 	channel string
-	data    string
+	data    []byte
+}
+
+type pubsubOutboundEnvelope struct {
+	InstanceID      string     `json:"instanceId"`
+	RecipientUserID *uuid.UUID `json:"recipientUserId,omitempty"`
+	Payload         any        `json:"payload"`
 }
 
 type pubsubEnvelope struct {
@@ -80,27 +89,22 @@ func (h *RealtimeHub) enqueuePubSub(channel string, recipientUserID *uuid.UUID, 
 	if h == nil || !h.bridgeActive.Load() {
 		return
 	}
-	rawPayload, err := json.Marshal(payload)
-	if err != nil {
-		slog.Warn("Failed marshaling Pub/Sub payload", "channel", channel, "error", err)
-		return
-	}
 	var recipCopy *uuid.UUID
 	if recipientUserID != nil {
 		cp := *recipientUserID
 		recipCopy = &cp
 	}
-	envBytes, err := json.Marshal(pubsubEnvelope{
+	envBytes, err := json.Marshal(pubsubOutboundEnvelope{
 		InstanceID:      h.instanceID,
 		RecipientUserID: recipCopy,
-		Payload:         rawPayload,
+		Payload:         payload,
 	})
 	if err != nil {
 		slog.Warn("Failed marshaling Pub/Sub envelope", "channel", channel, "error", err)
 		return
 	}
 	select {
-	case h.outbox <- pubsubOutbound{channel: channel, data: string(envBytes)}:
+	case h.outbox <- pubsubOutbound{channel: channel, data: envBytes}:
 	default:
 		slog.Warn("Pub/Sub outbox full; dropping cross-instance event", "channel", channel)
 	}
@@ -108,14 +112,36 @@ func (h *RealtimeHub) enqueuePubSub(channel string, recipientUserID *uuid.UUID, 
 
 func (h *RealtimeHub) runPubSubPublisher(ctx context.Context) {
 	raw := h.redis.Raw()
+	batch := make([]pubsubOutbound, 0, pubsubPublishBatchMax)
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case msg := <-h.outbox:
+		case first := <-h.outbox:
+			batch = append(batch[:0], first)
+		drain:
+			for len(batch) < pubsubPublishBatchMax {
+				select {
+				case next := <-h.outbox:
+					batch = append(batch, next)
+				default:
+					break drain
+				}
+			}
+
 			pubCtx, cancel := context.WithTimeout(ctx, pubsubPublishTimeout)
-			if err := raw.Publish(pubCtx, msg.channel, msg.data).Err(); err != nil && ctx.Err() == nil {
-				slog.Warn("Redis Pub/Sub publish failed", "channel", msg.channel, "error", err)
+			if len(batch) == 1 {
+				if err := raw.Publish(pubCtx, batch[0].channel, batch[0].data).Err(); err != nil && ctx.Err() == nil {
+					slog.Warn("Redis Pub/Sub publish failed", "channel", batch[0].channel, "error", err)
+				}
+			} else {
+				pipe := raw.Pipeline()
+				for i := range batch {
+					pipe.Publish(pubCtx, batch[i].channel, batch[i].data)
+				}
+				if _, err := pipe.Exec(pubCtx); err != nil && ctx.Err() == nil {
+					slog.Warn("Redis Pub/Sub pipelined publish failed", "count", len(batch), "error", err)
+				}
 			}
 			cancel()
 		}
@@ -130,7 +156,10 @@ func (h *RealtimeHub) runPubSubSubscriber(ctx context.Context, _ context.CancelF
 		ChannelChat,
 		ChannelPresence,
 		ChannelCacheInvalidate,
+		ChannelJWTRevoked,
 	}
+
+	defer h.pubsubConnected.Store(false)
 
 	for {
 		if ctx.Err() != nil {
@@ -139,6 +168,7 @@ func (h *RealtimeHub) runPubSubSubscriber(ctx context.Context, _ context.CancelF
 
 		pubsub := raw.Subscribe(ctx, channels...)
 		if _, err := pubsub.Receive(ctx); err != nil {
+			h.pubsubConnected.Store(false)
 			_ = pubsub.Close()
 			if ctx.Err() != nil {
 				return
@@ -150,10 +180,14 @@ func (h *RealtimeHub) runPubSubSubscriber(ctx context.Context, _ context.CancelF
 			continue
 		}
 
+		h.pubsubConnected.Store(true)
+		h.dispatchPubSubReconnect()
+
 	readLoop:
 		for {
 			msg, err := pubsub.ReceiveMessage(ctx)
 			if err != nil {
+				h.pubsubConnected.Store(false)
 				_ = pubsub.Close()
 				if ctx.Err() != nil {
 					return
@@ -198,7 +232,7 @@ func (h *RealtimeHub) handlePubSubMessage(channel, data string) {
 			slog.Warn("Invalid Pub/Sub comment payload", "error", err)
 			return
 		}
-		h.comments.publish(ev)
+		h.comments.publishKey(ev.PostID, ev)
 
 	case ChannelNotifications:
 		if env.RecipientUserID == nil {
@@ -210,7 +244,7 @@ func (h *RealtimeHub) handlePubSubMessage(channel, data string) {
 			return
 		}
 		ev.RecipientUserID = *env.RecipientUserID
-		h.notifications.publish(ev)
+		h.notifications.publishKey(ev.RecipientUserID, ev)
 
 	case ChannelChat:
 		if env.RecipientUserID == nil {
@@ -222,7 +256,8 @@ func (h *RealtimeHub) handlePubSubMessage(channel, data string) {
 			return
 		}
 		ev.RecipientUserID = *env.RecipientUserID
-		h.chat.publish(ev)
+		h.recordCallActivityIfRelevant(ev.Kind)
+		h.chat.publishKey(ev.RecipientUserID, ev)
 
 	case ChannelPresence:
 		if env.RecipientUserID == nil {
@@ -237,7 +272,7 @@ func (h *RealtimeHub) handlePubSubMessage(channel, data string) {
 		if ev.OnlineClients == nil {
 			ev.OnlineClients = []string{}
 		}
-		h.presence.publish(ev)
+		h.presence.publishKey(ev.RecipientUserID, ev)
 
 	case ChannelCacheInvalidate:
 		var ev CacheInvalidationEvent
@@ -246,5 +281,13 @@ func (h *RealtimeHub) handlePubSubMessage(channel, data string) {
 			return
 		}
 		h.dispatchCacheInvalidation(ev)
+
+	case ChannelJWTRevoked:
+		var ev JWTRevocationEvent
+		if err := json.Unmarshal(env.Payload, &ev); err != nil {
+			slog.Warn("Invalid Pub/Sub JWT revocation payload", "error", err)
+			return
+		}
+		h.dispatchJWTRevocation(ev)
 	}
 }

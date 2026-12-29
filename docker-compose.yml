@@ -10,6 +10,7 @@ services:
     restart: unless-stopped
     environment:
       NODE_ENV: "${NODE_ENV:?NODE_ENV is required}"
+      GOMEMLIMIT: "${GOMEMLIMIT:-512MiB}"
       RUST_LOG: "${RUST_LOG:-info}"
       PORT: "${PORT:?PORT is required}"
       HOST_NAME: "${HOST_NAME:?HOST_NAME is required}"
@@ -43,7 +44,7 @@ services:
     volumes:
       - cnc_blog_images:/app/data/images
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS \"http://127.0.0.1:${PORT:?PORT is required}/health\" >/dev/null || exit 1"]
+      test: ["CMD", "/usr/local/bin/server", "--healthcheck"]
       interval: 10s
       timeout: 5s
       retries: 6

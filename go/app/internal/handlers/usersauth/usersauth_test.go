@@ -26,9 +26,12 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/db"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/mailer"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/postcache"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/presence"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/stickers"
 )
@@ -1540,5 +1543,88 @@ func TestRauthySSOPreAccountTakeoverDefenseClearsUnverifiedLocalPassword(t *test
 	verifyOld := postJSON(app, "/api/auth/verify-email", map[string]any{"token": attackerToken})
 	if verifyOld.Code != http.StatusBadRequest {
 		t.Fatalf("old activation token must be invalidated after SSO upgrade, got %d (%s)", verifyOld.Code, verifyOld.Body.String())
+	}
+}
+
+func TestUsersProfileL1CacheHitAndLogoutImmediateRevocation(t *testing.T) {
+	middleware.ResetRevokedJTICache()
+	t.Cleanup(middleware.ResetRevokedJTICache)
+
+	// Unreachable DB proves GET /api/Users/Profile serves strictly from L1 PostCache when warm.
+	pool, err := db.CreateLazyPool(context.Background(), "postgres://postgres:postgres@127.0.0.1:1/test?connect_timeout=1")
+	if err != nil {
+		t.Fatalf("CreateLazyPool: %v", err)
+	}
+	defer pool.Close()
+
+	uid := base.GenerateUUID()
+	verified := true
+	cache := postcache.New()
+	cache.PutUserProfile(redisclient.CachedUserProfile{
+		ID:             uid,
+		Username:       "cached_alice",
+		Email:          "alice@example.com",
+		FullName:       "Alice Cached",
+		AvatarImageURL: "https://s3.codeandcafe.com/cnc-blog/blog/images/avatar.png",
+		EmailVerified:  &verified,
+	})
+
+	st := &state.AppState{
+		Config: &config.AppConfig{
+			Port:              3001,
+			HostName:          "127.0.0.1",
+			AccessTokenSecret: "profile-cache-test-secret",
+			SessionSecret:     "profile-cache-session",
+			CorsOrigin:        "http://localhost:3000",
+			AppURL:            "http://localhost:3000",
+			ImagesDir:         t.TempDir(),
+		},
+		DB:           pool,
+		CookieSigner: state.DeriveCookieKey("profile-cache-session"),
+		Realtime:     realtime.NewRealtimeHub(),
+		PostCache:    cache,
+	}
+	app := middleware.NewExpressApp(middleware.WrapServeMux(Routes(st)), st.Config.CorsOrigin)
+
+	tok, appErr := middleware.SignJWT(middleware.JwtUser{
+		ID:       uid,
+		Username: "cached_alice",
+		Email:    "alice@example.com",
+	}, st.Config.AccessTokenSecret)
+	if appErr != nil {
+		t.Fatalf("SignJWT: %v", appErr)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/Users/Profile", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/Users/Profile = %d (%s)", rec.Code, rec.Body.String())
+	}
+	var got profileResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal profile: %v", err)
+	}
+	if !got.EmailVerified || got.FullName != "Alice Cached" || got.AvatarImageURL != "https://s3.codeandcafe.com/cnc-blog/blog/images/avatar.png" {
+		t.Fatalf("unexpected L1 cached profile response: %+v", got)
+	}
+
+	// GET /auth/logout immediately revokes token in-process even without Redis.
+	logoutReq := httptest.NewRequest(http.MethodGet, "/auth/logout", nil)
+	logoutReq.Header.Set("Authorization", "Bearer "+tok)
+	logoutRec := httptest.NewRecorder()
+	app.ServeHTTP(logoutRec, logoutReq)
+	if logoutRec.Code != http.StatusOK {
+		t.Fatalf("GET /auth/logout = %d (%s)", logoutRec.Code, logoutRec.Body.String())
+	}
+
+	// Subsequent GET /api/Users/Profile with logged-out token must return 401 immediately.
+	afterReq := httptest.NewRequest(http.MethodGet, "/api/Users/Profile", nil)
+	afterReq.Header.Set("Authorization", "Bearer "+tok)
+	afterRec := httptest.NewRecorder()
+	app.ServeHTTP(afterRec, afterReq)
+	if afterRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after logout revocation, got %d (%s)", afterRec.Code, afterRec.Body.String())
 	}
 }

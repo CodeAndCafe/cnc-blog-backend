@@ -549,3 +549,50 @@ func TestFlatWebPHeuristicAndVariantCacheSingleflightSourceReuse(t *testing.T) {
 		t.Fatalf("expected SetAsync to populate LRU immediately, got (%+v, %v)", cached, ok)
 	}
 }
+
+func TestTransformImageContextRespectsSemaphoreCancellation(t *testing.T) {
+	// Fill all global semaphore slots temporarily.
+	slots := cap(mediaTransformSem)
+	for i := 0; i < slots; i++ {
+		mediaTransformSem <- struct{}{}
+	}
+	defer func() {
+		for i := 0; i < slots; i++ {
+			<-mediaTransformSem
+		}
+	}()
+
+	src := makeTransparentPNG(t, 120, 80)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := TransformImageContext(ctx, src, 96, DefaultQuality, true); err == nil {
+		t.Fatal("expected TransformImageContext to fail when context cancels waiting for semaphore")
+	}
+}
+
+func BenchmarkTransformTransparentPNG800w(b *testing.B) {
+	img := image.NewNRGBA(image.Rect(0, 0, 1920, 1080))
+	for y := 0; y < 1080; y++ {
+		for x := 0; x < 1920; x++ {
+			if x > 300 && x < 1620 && y > 180 && y < 900 {
+				img.SetNRGBA(x, y, color.NRGBA{R: uint8((x * 255) / 1920), G: uint8((y * 255) / 1080), B: 200, A: 255})
+			} else {
+				img.SetNRGBA(x, y, color.NRGBA{R: 0, G: 0, B: 0, A: 0})
+			}
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		b.Fatal(err)
+	}
+	src := buf.Bytes()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, err := TransformImage(src, 800, DefaultQuality, true)
+		if err != nil || out.Width != 800 || len(out.Data) == 0 {
+			b.Fatalf("TransformImage failed: %v", err)
+		}
+	}
+}

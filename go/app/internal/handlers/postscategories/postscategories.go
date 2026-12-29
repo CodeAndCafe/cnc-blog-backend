@@ -256,7 +256,12 @@ func listPosts(w http.ResponseWriter, r *http.Request, st *state.AppState) *appe
 	if st.Redis != nil {
 		if raw, ok := redisclient.GetBytesFast(ctx, st.Redis, redisKey); ok {
 			if body, valid := decodeCachedPostsListBytes(raw); valid {
-				payload := postcache.NewCachedPayload(body, "")
+				var payload postcache.CachedPayload
+				if owners, ownersOK := postcache.ExtractPostListOwners(body); ownersOK {
+					payload = postcache.NewOwnedCachedPayload(body, "", owners)
+				} else {
+					payload = postcache.NewCachedPayload(body, "")
+				}
 				cache.PutList(canonKey, payload)
 				return servePostsListPayload(w, r, payload, viewerID, cacheControl)
 			}
@@ -367,13 +372,23 @@ func postDetail(w http.ResponseWriter, r *http.Request, st *state.AppState) *app
 		}
 	}
 
-	redisKey := redisclient.KeyPostDetail(detailVer, trimmed)
 	if st.Redis != nil {
-		if raw, ok := redisclient.GetBytesFast(ctx, st.Redis, redisKey); ok && bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
-			body := bytes.TrimSpace(raw)
-			payload := postcache.NewCachedPayload(body, "")
-			cache.PutDetail(payload, trimmed)
-			return servePostDetailPayload(w, r, payload, viewerID, cacheControl)
+		redisLookupKeys := []string{trimmed}
+		if formatted != "" && formatted != trimmed {
+			redisLookupKeys = append(redisLookupKeys, formatted)
+		}
+		for _, lk := range redisLookupKeys {
+			if raw, ok := redisclient.GetBytesFast(ctx, st.Redis, redisclient.KeyPostDetail(detailVer, lk)); ok && bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+				body := bytes.TrimSpace(raw)
+				var payload postcache.CachedPayload
+				if owners, ownersOK := postcache.ExtractPostDetailOwners(body); ownersOK {
+					payload = postcache.NewOwnedCachedPayload(body, "", owners)
+				} else {
+					payload = postcache.NewCachedPayload(body, "")
+				}
+				cache.PutDetail(payload, lk)
+				return servePostDetailPayload(w, r, payload, viewerID, cacheControl)
+			}
 		}
 	}
 
@@ -387,6 +402,11 @@ func postDetail(w http.ResponseWriter, r *http.Request, st *state.AppState) *app
 	payload, appErr := cache.DoDetail(ctx, sfKey, func(sfCtx context.Context) (postcache.CachedPayload, *apperr.AppError) {
 		if existing, ok := cache.GetDetail(trimmed); ok {
 			return existing, nil
+		}
+		if formatted != "" && formatted != trimmed {
+			if existing, ok := cache.GetDetail(formatted); ok {
+				return existing, nil
+			}
 		}
 		item, qErr := post.FindActiveWithAuthorByIDOrSlug(sfCtx, st.DB, postSlug)
 		if qErr != nil {
@@ -407,12 +427,16 @@ func postDetail(w http.ResponseWriter, r *http.Request, st *state.AppState) *app
 		p := postcache.NewOwnedCachedPayload(body, "", owners)
 		slugRef := item.Doc.Slug
 		idRef := item.Doc.ID.String()
-		cache.PutDetail(p, slugRef, idRef, trimmed)
+		cacheKeys := []string{slugRef, idRef}
+		if item.MatchedHistorySlug != "" && item.MatchedHistorySlug != slugRef && item.MatchedHistorySlug != idRef {
+			cacheKeys = append(cacheKeys, item.MatchedHistorySlug)
+		}
+		cache.PutDetail(p, cacheKeys...)
 		if st.Redis != nil {
 			redisclient.SetBytesAsync(st.Redis, redisclient.KeyPostDetail(detailVer, slugRef), body, redisclient.TTLPosts)
 			redisclient.SetBytesAsync(st.Redis, redisclient.KeyPostDetail(detailVer, idRef), body, redisclient.TTLPosts)
-			if trimmed != slugRef && trimmed != idRef {
-				redisclient.SetBytesAsync(st.Redis, redisKey, body, redisclient.TTLPosts)
+			if item.MatchedHistorySlug != "" && item.MatchedHistorySlug != slugRef && item.MatchedHistorySlug != idRef {
+				redisclient.SetBytesAsync(st.Redis, redisclient.KeyPostDetail(detailVer, item.MatchedHistorySlug), body, redisclient.TTLPosts)
 			}
 		}
 		return p, nil

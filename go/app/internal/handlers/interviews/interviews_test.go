@@ -91,3 +91,18 @@ func TestComputeStats(t *testing.T) {
 		t.Fatalf("stats = %+v", stats)
 	}
 }
+
+func TestParseInterviewPagination(t *testing.T) {
+	reqDefault := httptest.NewRequest(http.MethodGet, "/api/interviews", nil)
+	if lim, off := parseInterviewPagination(reqDefault.URL.Query()); lim != defaultInterviewsLimit || off != 0 {
+		t.Fatalf("default = (%d, %d)", lim, off)
+	}
+	reqPage := httptest.NewRequest(http.MethodGet, "/api/interviews?page=3&pageSize=25", nil)
+	if lim, off := parseInterviewPagination(reqPage.URL.Query()); lim != 25 || off != 50 {
+		t.Fatalf("page=3&pageSize=25 = (%d, %d)", lim, off)
+	}
+	reqClamped := httptest.NewRequest(http.MethodGet, "/api/interviews?limit=9999&offset=-5", nil)
+	if lim, off := parseInterviewPagination(reqClamped.URL.Query()); lim != maxInterviewsLimit || off != 0 {
+		t.Fatalf("clamped = (%d, %d)", lim, off)
+	}
+}

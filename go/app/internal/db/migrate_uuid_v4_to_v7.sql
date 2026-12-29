@@ -106,6 +106,7 @@ BEGIN
           'password_reset_tokens',
           'email_verification_tokens',
           'posts',
+          'post_slug_history',
           'blogs',
           'cvs',
           'interviews',
@@ -181,6 +182,12 @@ BEGIN
         WHERE m_self.new_id IS NOT NULL OR m_user.new_id IS NOT NULL
     ) AS s
     WHERE p.id = s.orig_id;
+
+    -- 2b. post_slug_history
+    UPDATE post_slug_history AS h
+    SET post_id = m.new_id
+    FROM _cnc_uuidv7_map m
+    WHERE m.tbl = 'posts' AND m.old_id = h.post_id;
 
     -- 3. blogs
     UPDATE blogs AS b

@@ -15,6 +15,8 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/postcache"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 )
@@ -351,6 +353,9 @@ func rauthyCallback(w http.ResponseWriter, r *http.Request, st *state.AppState) 
 				return
 			}
 		}
+		st.PostCache.InvalidateUserProfile(existing.ID)
+		st.PostCache.InvalidateCVIndex()
+		st.PostCache.InvalidateCVDetail(existing.Username)
 		if st.Redis != nil {
 			redisclient.Delete(
 				r.Context(),
@@ -361,6 +366,11 @@ func rauthyCallback(w http.ResponseWriter, r *http.Request, st *state.AppState) 
 				redisclient.KeyCVDetail(existing.Username, true),
 			)
 			redisclient.BumpVersion(r.Context(), st.Redis, redisclient.KeyPostsVersion)
+		}
+		if st.Realtime != nil {
+			st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeUserProfile, Keys: []string{existing.ID.String()}})
+			st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCVIndex})
+			st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCVDetail, Keys: []string{existing.Username}})
 		}
 
 		jwtUser = middleware.JwtUser{

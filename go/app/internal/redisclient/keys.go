@@ -17,8 +17,8 @@ const (
 	// TTLCategories caps cached category autocomplete queries.
 	TTLCategories = 24 * time.Hour
 
-	// TTLCV keeps public CV caches indefinitely (TTL = 0) until CV/author content changes.
-	TTLCV time.Duration = 0
+	// TTLCV caps public CV caches at 24 hours so Valkey volatile-lru can evict entries safely under memory pressure.
+	TTLCV = 24 * time.Hour
 
 	// TTLUserProfile caches user profile / avatar metadata briefly across posts, profile, and chat.
 	TTLUserProfile = 10 * time.Minute
@@ -67,6 +67,15 @@ const (
 
 	// KeyPresenceActive indexes users currently holding foreground presence sessions.
 	KeyPresenceActive = "cnc:v1:presence:active"
+
+	// KeyCallsActiveHint marks recent live-call activity across instances so idle call reapers skip PG scans.
+	KeyCallsActiveHint = "cnc:v1:calls:active"
+
+	// KeyJWTRevokedPrefix is the key prefix for revoked JWT jti entries.
+	KeyJWTRevokedPrefix = "cnc:v1:jwt:revoked:"
+
+	// TTLCallsActiveHint bounds the cross-instance active-call hint key.
+	TTLCallsActiveHint = 10 * time.Minute
 )
 
 // CachedUserProfile stores non-sensitive user profile and avatar fields in Valkey (never password hashes).
@@ -161,7 +170,7 @@ func KeyLiveKitEvent(eventID string) string {
 
 // KeyJWTRevoked builds the revocation key for a logged-out JWT jti.
 func KeyJWTRevoked(jti string) string {
-	return "cnc:v1:jwt:revoked:" + jti
+	return KeyJWTRevokedPrefix + jti
 }
 
 // KeyOIDCState builds the short-lived server-side PKCE state key.

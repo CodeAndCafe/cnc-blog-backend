@@ -12,7 +12,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/stickers"
@@ -62,6 +61,7 @@ type TxBeginner interface {
 }
 
 // ChatParticipantJSON is a member entry inside a direct or group conversation.
+// Constructors must initialize OnlineClients to a non-nil slice so JSON always encodes [].
 type ChatParticipantJSON struct {
 	ID            uuid.UUID `json:"id"`
 	Username      string    `json:"username"`
@@ -72,16 +72,6 @@ type ChatParticipantJSON struct {
 	IsOnline      bool      `json:"isOnline"`
 	LastSeenAt    *string   `json:"lastSeenAt"`
 	OnlineClients []string  `json:"onlineClients"`
-}
-
-// MarshalJSON ensures OnlineClients always serializes as [] instead of null.
-func (p ChatParticipantJSON) MarshalJSON() ([]byte, error) {
-	type alias ChatParticipantJSON
-	a := alias(p)
-	if a.OnlineClients == nil {
-		a.OnlineClients = []string{}
-	}
-	return apperr.MarshalJSONNoEscape(a)
 }
 
 // ChatMessageSenderJSON is the sender profile embedded inside ChatMessageViewJSON
@@ -96,6 +86,7 @@ type ChatMessageSenderJSON struct {
 
 // ChatUserDirectoryJSON is a compact user profile for the chat directory, DM peerUser,
 // and call initiator.
+// Constructors must initialize OnlineClients to a non-nil slice so JSON always encodes [].
 type ChatUserDirectoryJSON struct {
 	ID            uuid.UUID `json:"id"`
 	Username      string    `json:"username"`
@@ -104,16 +95,6 @@ type ChatUserDirectoryJSON struct {
 	IsOnline      bool      `json:"isOnline"`
 	LastSeenAt    *string   `json:"lastSeenAt"`
 	OnlineClients []string  `json:"onlineClients"`
-}
-
-// MarshalJSON ensures OnlineClients always serializes as [] instead of null.
-func (u ChatUserDirectoryJSON) MarshalJSON() ([]byte, error) {
-	type alias ChatUserDirectoryJSON
-	a := alias(u)
-	if a.OnlineClients == nil {
-		a.OnlineClients = []string{}
-	}
-	return apperr.MarshalJSONNoEscape(a)
 }
 
 // FromUser converts a user.UserDoc into a safe public directory/sender DTO.
@@ -139,6 +120,7 @@ func FromUser(u *user.UserDoc) ChatUserDirectoryJSON {
 }
 
 // SharedPostPreviewJSON is an embedded shared blog post preview card attached to a forwarded chat message.
+// Constructors must initialize Categories to a non-nil slice so JSON always encodes [].
 type SharedPostPreviewJSON struct {
 	ID             uuid.UUID `json:"id"`
 	Slug           string    `json:"slug"`
@@ -148,16 +130,6 @@ type SharedPostPreviewJSON struct {
 	Categories     []string  `json:"categories"`
 	AuthorUsername string    `json:"authorUsername"`
 	AuthorFullName string    `json:"authorFullName"`
-}
-
-// MarshalJSON ensures Categories always serializes as [] instead of null.
-func (s SharedPostPreviewJSON) MarshalJSON() ([]byte, error) {
-	type alias SharedPostPreviewJSON
-	a := alias(s)
-	if a.Categories == nil {
-		a.Categories = []string{}
-	}
-	return apperr.MarshalJSONNoEscape(a)
 }
 
 // ChatAttachmentViewJSON is private chat file attachment metadata returned by REST and SSE
@@ -173,21 +145,12 @@ type ChatAttachmentViewJSON struct {
 
 // ChatReactionSummaryJSON is an aggregated emoji reaction pill on a chat message
 // (ordered by earliest MIN(created_at) ASC, emoji ASC).
+// Constructors must initialize UserIDs to a non-nil slice so JSON always encodes [].
 type ChatReactionSummaryJSON struct {
 	Emoji       string      `json:"emoji"`
 	Count       int         `json:"count"`
 	UserIDs     []uuid.UUID `json:"userIds"`
 	ReactedByMe bool        `json:"reactedByMe"`
-}
-
-// MarshalJSON ensures UserIDs always serializes as [] instead of null.
-func (r ChatReactionSummaryJSON) MarshalJSON() ([]byte, error) {
-	type alias ChatReactionSummaryJSON
-	a := alias(r)
-	if a.UserIDs == nil {
-		a.UserIDs = []uuid.UUID{}
-	}
-	return apperr.MarshalJSONNoEscape(a)
 }
 
 // ChatReplyAttachmentPreviewJSON is a compact preview of the first attachment on a quoted message.
@@ -227,6 +190,7 @@ type ChatMessageViewJSON struct {
 }
 
 // ChatConversationViewJSON is the viewer-tailored JSON DTO for a direct or group chat conversation.
+// Constructors must initialize Members to a non-nil slice so JSON always encodes [].
 type ChatConversationViewJSON struct {
 	ID                  uuid.UUID              `json:"id"`
 	Kind                string                 `json:"kind"`
@@ -241,16 +205,6 @@ type ChatConversationViewJSON struct {
 	LastMessageAt       string                 `json:"lastMessageAt"`
 	CreatedAt           string                 `json:"createdAt"`
 	UpdatedAt           string                 `json:"updatedAt"`
-}
-
-// MarshalJSON ensures Members always serializes as [] instead of null.
-func (c ChatConversationViewJSON) MarshalJSON() ([]byte, error) {
-	type alias ChatConversationViewJSON
-	a := alias(c)
-	if a.Members == nil {
-		a.Members = []ChatParticipantJSON{}
-	}
-	return apperr.MarshalJSONNoEscape(a)
 }
 
 // ChatConversationDoc is a persistent row inside PostgreSQL chat_conversations.

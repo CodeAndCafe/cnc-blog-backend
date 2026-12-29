@@ -63,9 +63,11 @@ type PostAuthorRow struct {
 }
 
 // PostWithAuthor pairs a PostDoc with its optionally LEFT JOINed author row from a single SQL query.
+// MatchedHistorySlug is populated when the lookup resolved via post_slug_history rather than posts.slug or id.
 type PostWithAuthor struct {
-	Doc    PostDoc
-	Author *PostAuthorRow
+	Doc                PostDoc
+	Author             *PostAuthorRow
+	MatchedHistorySlug string
 }
 
 // PostMeta is a lightweight post metadata projection omitting content and translations JSONB.

@@ -67,10 +67,13 @@ func TestCreateLazyPoolValidatesURIsAndConfig(t *testing.T) {
 
 	// Ensure SchemaSQL and UUIDv7MigrationSQL have no em/en dashes, use cnc_uuidv7 defaults,
 	// and define all 14 tables + ALTER COLUMN DEFAULT statements.
-	if strings.ContainsAny(SchemaSQL, "—–") {
+	if strings.ContainsAny(SchemaSQL, "\u2014\u2013") {
 		t.Fatal("SchemaSQL contains em/en dash")
 	}
-	if strings.ContainsAny(UUIDv7MigrationSQL, "—–") {
+	if strings.ContainsAny(ProfileBackfillSQL, "\u2014\u2013") {
+		t.Fatal("ProfileBackfillSQL contains em/en dash")
+	}
+	if strings.ContainsAny(UUIDv7MigrationSQL, "\u2014\u2013") {
 		t.Fatal("UUIDv7MigrationSQL contains em/en dash")
 	}
 	if !strings.Contains(SchemaSQL, "CREATE OR REPLACE FUNCTION cnc_uuidv7(") {
@@ -84,7 +87,7 @@ func TestCreateLazyPoolValidatesURIsAndConfig(t *testing.T) {
 	}
 	for _, tbl := range []string{
 		"users", "password_reset_tokens", "email_verification_tokens",
-		"posts", "blogs", "cvs", "interviews", "comments", "notifications",
+		"posts", "post_slug_history", "blogs", "cvs", "interviews", "comments", "notifications",
 		"chat_conversations", "chat_members", "chat_messages", "chat_calls",
 		"chat_call_participants", "chat_attachments", "chat_message_reactions",
 	} {
@@ -123,6 +126,9 @@ func TestCreateLazyPoolValidatesURIsAndConfig(t *testing.T) {
 	}
 	if !strings.Contains(SchemaSQL, "CREATE INDEX IF NOT EXISTS idx_chat_messages_reply_to ON chat_messages (reply_to_message_id) WHERE reply_to_message_id IS NOT NULL;") {
 		t.Fatal("SchemaSQL missing partial idx_chat_messages_reply_to index")
+	}
+	if !strings.Contains(SchemaSQL, "CREATE INDEX IF NOT EXISTS idx_post_slug_history_post_id ON post_slug_history (post_id);") {
+		t.Fatal("SchemaSQL missing idx_post_slug_history_post_id index")
 	}
 }
 
@@ -246,6 +252,7 @@ func TestEnsureSchemaMigratesUUIDv4ToV7Idempotently(t *testing.T) {
 		u1, tsU1, u2, customAvatarB, tsU2)
 	seedExec(`INSERT INTO posts (id, user_id, title, content, description, image, categories, slug, created_at, updated_at) VALUES ($1, $2, 'Title', '<p>Body</p>', 'Desc', 'img.png', ARRAY['Go'], 'mig-post', $3, $3)`,
 		p1, u1, tsP1)
+	seedExec(`INSERT INTO post_slug_history (slug, post_id, created_at) VALUES ('mig-post-old', $1, $2)`, p1, tsP1)
 	seedExec(`INSERT INTO blogs (id, user_id, name, description, level, slug, created_at, updated_at) VALUES ($1, $2, 'Blog A', 'Desc', 'beginner', 'mig-blog', $3, $3)`,
 		b1, u1, tsB1)
 	seedExec(`INSERT INTO cvs (user_id, username, username_lower, is_published, profile, created_at, updated_at) VALUES ($1, 'mig_user_a', 'mig_user_a', TRUE, jsonb_build_object('avatarUrl', $2::text), $3, $3)`,
@@ -315,6 +322,10 @@ func TestEnsureSchemaMigratesUUIDv4ToV7Idempotently(t *testing.T) {
 	assertV7("p1", p1, newP1, tsP1)
 	if p1User != newU1 {
 		t.Fatalf("posts.user_id = %s, want %s", p1User, newU1)
+	}
+	var histPostID uuid.UUID
+	if err := conn.QueryRow(ctx, `SELECT post_id FROM post_slug_history WHERE slug = 'mig-post-old'`).Scan(&histPostID); err != nil || histPostID != newP1 {
+		t.Fatalf("post_slug_history.post_id = %s (err=%v), want %s", histPostID, err, newP1)
 	}
 
 	var newB1, b1User uuid.UUID
@@ -473,10 +484,10 @@ func TestEnsureSchemaMigratesUUIDv4ToV7Idempotently(t *testing.T) {
 		t.Fatalf("email_verification_tokens.user_id = %s, want %s", evtUser, newU2)
 	}
 
-	// Verify all 32 FKs are restored cleanly in temp schema.
+	// Verify all 33 FKs are restored cleanly in temp schema.
 	var fkCount int
-	if err := conn.QueryRow(ctx, `SELECT count(*) FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND con.contype = 'f'`).Scan(&fkCount); err != nil || fkCount != 32 {
-		t.Fatalf("FK count = %d (err=%v), want 32", fkCount, err)
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND con.contype = 'f'`).Scan(&fkCount); err != nil || fkCount != 33 {
+		t.Fatalf("FK count = %d (err=%v), want 33", fkCount, err)
 	}
 
 	// Verify column default cnc_uuidv7() produces a v7 UUID when inserting without explicit id.
@@ -504,6 +515,7 @@ func TestEnsureSchemaMigratesUUIDv4ToV7Idempotently(t *testing.T) {
 	checkSame("u2", `SELECT id FROM users WHERE username = 'mig_user_b'`, newU2)
 	checkSame("defaultUser", `SELECT id FROM users WHERE username = 'default_v7'`, defaultUserID)
 	checkSame("p1", `SELECT id FROM posts WHERE slug = 'mig-post'`, newP1)
+	checkSame("p1_hist", `SELECT post_id FROM post_slug_history WHERE slug = 'mig-post-old'`, newP1)
 	checkSame("b1", `SELECT id FROM blogs WHERE slug = 'mig-blog'`, newB1)
 	checkSame("iv1", `SELECT id FROM interviews WHERE slug = 'mig-iv'`, newIv1)
 	checkSame("c1", `SELECT id FROM comments WHERE content = 'Root'`, newC1)
@@ -631,4 +643,176 @@ func TestEnsureSchemaEmailVerifiedMigrationPreservesExistingUsers(t *testing.T) 
 	if err := conn.QueryRow(ctx, `SELECT email_verified, email_verified_at FROM users WHERE username = 'fresh_local_user'`).Scan(&newVerified, &newVerifiedAt); err != nil || newVerified || newVerifiedAt != nil {
 		t.Fatalf("fresh user after rerun: verified=%v verifiedAt=%v err=%v", newVerified, newVerifiedAt, err)
 	}
+}
+
+func TestEnsureSchemaWarmBootZeroTableScansAndCoveringIndexes(t *testing.T) {
+	dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
+	if dbURL == "" {
+		dbURL = "postgres://cnc_blog:cnc_blog_pw@127.0.0.1:54329/cnc_blog?connect_timeout=2"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	pool, err := CreateLazyPool(ctx, dbURL)
+	if err != nil {
+		t.Skipf("skipping live PostgreSQL index/warm-boot test: %v", err)
+	}
+	t.Cleanup(func() { pool.Close() })
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Skipf("skipping live PostgreSQL index/warm-boot test (DB unreachable): %v", err)
+	}
+
+	tmpSchema := fmt.Sprintf("test_warm_boot_%d", time.Now().UnixNano())
+	t.Cleanup(func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanCancel()
+		_, _ = conn.Exec(cleanCtx, "SET search_path TO public")
+		_, _ = conn.Exec(cleanCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", tmpSchema))
+		conn.Release()
+	})
+
+	if _, err := conn.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %s", tmpSchema)); err != nil {
+		t.Fatalf("create temp schema: %v", err)
+	}
+	if _, err := conn.Exec(ctx, fmt.Sprintf("SET search_path TO %s", tmpSchema)); err != nil {
+		t.Fatalf("set search_path: %v", err)
+	}
+
+	if err := EnsureSchema(ctx, conn); err != nil {
+		t.Fatalf("EnsureSchema #1: %v", err)
+	}
+
+	// Verify all required covering and missing FK indexes exist.
+	wantIndexes := []string{
+		"idx_chat_messages_conv_created_sender",
+		"idx_chat_members_user_last_read",
+		"idx_chat_messages_sender_id",
+		"idx_notifications_actor_user_id",
+		"idx_interviews_user_id",
+		"idx_interviews_active_stats",
+		"idx_interviews_tags_gin",
+		"idx_users_verified_directory_order",
+		"idx_cvs_user_published",
+	}
+	for _, idxName := range wantIndexes {
+		var exists bool
+		if err := conn.QueryRow(
+			ctx,
+			`SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1)`,
+			idxName,
+		).Scan(&exists); err != nil || !exists {
+			t.Fatalf("expected index %s to exist (err=%v)", idxName, err)
+		}
+	}
+
+	// Verify pg_trgm indexes exist whenever pg_trgm extension is installed.
+	var hasTrgm bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm')`).Scan(&hasTrgm); err == nil && hasTrgm {
+		for _, idxName := range []string{
+			"idx_users_username_trgm",
+			"idx_users_full_name_trgm",
+			"idx_posts_categories_trgm",
+			"idx_interviews_search_trgm",
+		} {
+			var exists bool
+			if err := conn.QueryRow(
+				ctx,
+				`SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1)`,
+				idxName,
+			).Scan(&exists); err != nil || !exists {
+				t.Fatalf("expected pg_trgm index %s to exist (err=%v)", idxName, err)
+			}
+		}
+	}
+
+	// Seed rows so one-time data migrations execute and record themselves in schema_migrations.
+	var uid uuid.UUID
+	if err := conn.QueryRow(ctx, `INSERT INTO users (username, email, full_name, email_verified) VALUES ('warm_u', 'warm@test.local', 'Warm User', TRUE) RETURNING id`).Scan(&uid); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	var p1, p2 uuid.UUID
+	if err := conn.QueryRow(ctx, `INSERT INTO posts (user_id, title, content, description, image, categories, slug) VALUES ($1, 'P1', 'C1', 'D1', 'I1', ARRAY['Go'], 'p1') RETURNING id`, uid).Scan(&p1); err != nil {
+		t.Fatalf("seed p1: %v", err)
+	}
+	if err := conn.QueryRow(ctx, `INSERT INTO posts (user_id, title, content, description, image, categories, slug) VALUES ($1, 'P2', 'C2', 'D2', 'I2', ARRAY['Rust'], 'p2') RETURNING id`, uid).Scan(&p2); err != nil {
+		t.Fatalf("seed p2: %v", err)
+	}
+
+	// Verify active_row_counts trigger tracks INSERT, no-op UPDATE, soft-delete, restore, and DELETE.
+	assertPostCount := func(want int64) {
+		t.Helper()
+		var got int64
+		if err := conn.QueryRow(ctx, `SELECT row_count FROM active_row_counts WHERE table_name = 'posts'`).Scan(&got); err != nil || got != want {
+			t.Fatalf("active_row_counts(posts) = %d (err=%v), want %d", got, err, want)
+		}
+	}
+	assertPostCount(2)
+	if _, err := conn.Exec(ctx, `UPDATE posts SET title = 'P1 Edited' WHERE id = $1`, p1); err != nil {
+		t.Fatalf("edit post: %v", err)
+	}
+	assertPostCount(2)
+	if _, err := conn.Exec(ctx, `UPDATE posts SET deleted = TRUE WHERE id = $1`, p1); err != nil {
+		t.Fatalf("soft-delete post: %v", err)
+	}
+	assertPostCount(1)
+	if _, err := conn.Exec(ctx, `UPDATE posts SET deleted = FALSE WHERE id = $1`, p1); err != nil {
+		t.Fatalf("restore post: %v", err)
+	}
+	assertPostCount(2)
+	if _, err := conn.Exec(ctx, `DELETE FROM posts WHERE id = $1`, p2); err != nil {
+		t.Fatalf("delete post: %v", err)
+	}
+	assertPostCount(1)
+
+	// Run #2 completes and records all 3 migrations in schema_migrations.
+	if err := EnsureSchema(ctx, conn); err != nil {
+		t.Fatalf("EnsureSchema #2: %v", err)
+	}
+	var migCount int
+	if err := conn.QueryRow(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = ANY($1)`, []string{
+		MigrationSchemaDDL,
+		MigrationUUIDv7Backfill,
+		MigrationProfileBackfill,
+	}).Scan(&migCount); err != nil || migCount != 3 {
+		t.Fatalf("schema_migrations count = %d (err=%v), want 3", migCount, err)
+	}
+
+	// Flush backend-local cumulative stats from Run #2 before snapshotting baseline counts
+	// (PostgreSQL 15+ batches stat flushes on a 500ms timer unless pg_stat_force_next_flush() is called).
+	const seqScanQuery = `SELECT COALESCE(SUM(seq_scan), 0) FROM pg_stat_user_tables WHERE schemaname = current_schema() AND relname IN ('users', 'posts', 'chat_messages', 'comments', 'notifications', 'interviews')`
+	flushAndReadScans := func(label string) int64 {
+		t.Helper()
+		if _, err := conn.Exec(ctx, `SELECT pg_stat_force_next_flush()`); err != nil {
+			t.Fatalf("%s pg_stat_force_next_flush: %v", label, err)
+		}
+		if _, err := conn.Exec(ctx, `SELECT pg_stat_clear_snapshot()`); err != nil {
+			t.Fatalf("%s pg_stat_clear_snapshot: %v", label, err)
+		}
+		var scans int64
+		if err := conn.QueryRow(ctx, seqScanQuery).Scan(&scans); err != nil {
+			t.Fatalf("%s seq_scan query: %v", label, err)
+		}
+		return scans
+	}
+
+	// Run #3 is a warm boot and must execute zero scans on users/posts/chat_messages/etc.
+	beforeScans := flushAndReadScans("before warm boot")
+	if beforeScans == 0 {
+		t.Fatalf("expected non-zero baseline seq_scan count after EnsureSchema #2 flush, got 0")
+	}
+
+	warmStart := time.Now()
+	if err := EnsureSchema(ctx, conn); err != nil {
+		t.Fatalf("EnsureSchema #3 warm boot: %v", err)
+	}
+	warmElapsed := time.Since(warmStart)
+
+	afterScans := flushAndReadScans("after warm boot")
+	if afterScans != beforeScans {
+		t.Fatalf("warm boot EnsureSchema caused seq_scan delta %d (before=%d after=%d)", afterScans-beforeScans, beforeScans, afterScans)
+	}
+	t.Logf("Warm boot EnsureSchema completed in %v with 0 table scans (baseline=%d after=%d)", warmElapsed, beforeScans, afterScans)
 }

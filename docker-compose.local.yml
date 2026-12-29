@@ -162,6 +162,7 @@ services:
       - "127.0.0.1:3001:3001"
     environment:
       NODE_ENV: "development"
+      GOMEMLIMIT: "${GOMEMLIMIT:-512MiB}"
       PORT: "3001"
       HOST_NAME: "0.0.0.0"
       IMAGES_DIR: "/app/data/images"
@@ -192,7 +193,7 @@ services:
     volumes:
       - cnc_blog_images:/app/data/images
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3001/health >/dev/null || exit 1"]
+      test: ["CMD", "/usr/local/bin/server", "--healthcheck"]
       interval: 10s
       timeout: 5s
       retries: 6

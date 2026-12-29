@@ -3,7 +3,6 @@ package middleware
 import (
 	"bufio"
 	"context"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -11,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
@@ -571,13 +571,31 @@ func RedactURIToken(rawURI string) string {
 		return rawURI
 	}
 	query, fragment, hasFrag := strings.Cut(rest, "#")
+	// Fast scan avoids allocating strings.Split when no token parameter or percent-encoded key is present.
+	hasCandidate := false
+	scan := query
+	for scan != "" {
+		var part string
+		part, scan, _ = strings.Cut(scan, "&")
+		if k, _, hasEq := strings.Cut(part, "="); hasEq {
+			if strings.EqualFold(k, "token") || strings.IndexByte(k, '%') >= 0 {
+				hasCandidate = true
+				break
+			}
+		}
+	}
+	if !hasCandidate {
+		return rawURI
+	}
 	parts := strings.Split(query, "&")
 	changed := false
 	for i, part := range parts {
 		if k, _, hasEq := strings.Cut(part, "="); hasEq {
-			decodedK, err := url.QueryUnescape(k)
-			if err != nil {
-				decodedK = k
+			decodedK := k
+			if strings.IndexByte(k, '%') >= 0 || strings.IndexByte(k, '+') >= 0 {
+				if u, err := url.QueryUnescape(k); err == nil {
+					decodedK = u
+				}
 			}
 			if strings.EqualFold(decodedK, "token") {
 				parts[i] = k + "=[REDACTED]"
@@ -634,16 +652,77 @@ func extractRemoteIP(remoteAddr string) string {
 	if remoteAddr == "" {
 		return "-"
 	}
+	// Zero-allocation fast path for standard IPv4:port addresses (e.g. "192.0.2.1:1234").
+	if remoteAddr[0] != '[' {
+		if colon := strings.LastIndexByte(remoteAddr, ':'); colon > 0 && strings.IndexByte(remoteAddr[:colon], ':') < 0 {
+			return remoteAddr[:colon]
+		}
+	}
 	if host, _, err := net.SplitHostPort(remoteAddr); err == nil && host != "" {
 		return host
 	}
 	return remoteAddr
 }
 
+const morganLogQueueCapacity = 2048
+
+type morganLogEntry struct {
+	logger *slog.Logger
+	line   string
+}
+
+var (
+	morganCachedSec atomic.Int64
+	morganCachedTS  atomic.Pointer[string]
+	morganBufPool   = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 256)
+			return &b
+		},
+	}
+	morganLogOnce sync.Once
+	morganLogCh   chan morganLogEntry
+)
+
+func cachedMorganTimestamp() string {
+	nowSec := time.Now().Unix()
+	if morganCachedSec.Load() == nowSec {
+		if p := morganCachedTS.Load(); p != nil {
+			return *p
+		}
+	}
+	formatted := time.Unix(nowSec, 0).UTC().Format("02/Jan/2006:15:04:05 +0000")
+	morganCachedTS.Store(&formatted)
+	morganCachedSec.Store(nowSec)
+	return formatted
+}
+
+func enqueueMorganLog(logger *slog.Logger, line string) {
+	morganLogOnce.Do(func() {
+		morganLogCh = make(chan morganLogEntry, morganLogQueueCapacity)
+		go func(ch <-chan morganLogEntry) {
+			for entry := range ch {
+				entry.logger.Info(entry.line)
+			}
+		}(morganLogCh)
+	})
+	select {
+	case morganLogCh <- morganLogEntry{logger: logger, line: line}:
+	default:
+		// Drop access log line instead of stalling HTTP request goroutines when stdout backs up.
+	}
+}
+
 // MorganCombinedMiddleware emits Morgan "combined"-style access logs via slog (with ?token= redacted).
 // Apply ONLY to non-/images routes.
 func MorganCombinedMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		logger := slog.Default()
+		if !logger.Enabled(r.Context(), slog.LevelInfo) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		sw := statusLenWriterPool.Get().(*statusLenWriter)
 		*sw = statusLenWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(sw, r)
@@ -654,9 +733,6 @@ func MorganCombinedMiddleware(next http.Handler) http.Handler {
 		sw.ResponseWriter = nil
 		statusLenWriterPool.Put(sw)
 
-		if !slog.Default().Enabled(r.Context(), slog.LevelInfo) {
-			return
-		}
 		rawURI, ok := OriginalRawURIFromContext(r.Context())
 		if !ok || rawURI == "" {
 			rawURI = r.URL.RequestURI()
@@ -673,17 +749,40 @@ func MorganCombinedMiddleware(next http.Handler) http.Handler {
 		}
 
 		contentLen := header.Get("Content-Length")
-		if contentLen == "" {
-			if wroteHeader {
-				contentLen = strconv.FormatInt(writtenBytes, 10)
-			} else {
-				contentLen = "-"
-			}
+		ts := cachedMorganTimestamp()
+
+		bp := morganBufPool.Get().(*[]byte)
+		buf := (*bp)[:0]
+		buf = append(buf, remoteIP...)
+		buf = append(buf, ` - - [`...)
+		buf = append(buf, ts...)
+		buf = append(buf, `] "`...)
+		buf = append(buf, r.Method...)
+		buf = append(buf, ' ')
+		buf = append(buf, uri...)
+		buf = append(buf, ' ')
+		buf = append(buf, r.Proto...)
+		buf = append(buf, `" `...)
+		buf = strconv.AppendInt(buf, int64(status), 10)
+		buf = append(buf, ' ')
+		if contentLen != "" {
+			buf = append(buf, contentLen...)
+		} else if wroteHeader {
+			buf = strconv.AppendInt(buf, writtenBytes, 10)
+		} else {
+			buf = append(buf, '-')
 		}
-		ts := time.Now().UTC().Format("02/Jan/2006:15:04:05 +0000")
-		slog.Info(fmt.Sprintf(
-			`%s - - [%s] "%s %s %s" %d %s "%s" "%s"`,
-			remoteIP, ts, r.Method, uri, r.Proto, status, contentLen, referer, userAgent,
-		))
+		buf = append(buf, ` "`...)
+		buf = append(buf, referer...)
+		buf = append(buf, `" "`...)
+		buf = append(buf, userAgent...)
+		buf = append(buf, '"')
+		line := string(buf)
+		if cap(buf) <= 4096 {
+			*bp = buf[:0]
+			morganBufPool.Put(bp)
+		}
+
+		enqueueMorganLog(logger, line)
 	})
 }

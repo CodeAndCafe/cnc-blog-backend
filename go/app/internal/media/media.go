@@ -5,6 +5,7 @@ package media
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"image"
@@ -12,6 +13,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"math"
+	"runtime"
 	"strconv"
 	"strings"
 	"unicode"
@@ -71,7 +73,39 @@ var (
 
 	// ErrImageTooLarge indicates the source image exceeds byte or pixel safety limits.
 	ErrImageTooLarge = errors.New("source image exceeds maximum allowed dimensions or size")
+
+	// mediaTransformSem bounds concurrent full-image decode/resize/encode operations
+	// to cap peak RGBA heap spikes under cold bursts.
+	mediaTransformSem = make(chan struct{}, defaultMediaConcurrency())
 )
+
+func defaultMediaConcurrency() int {
+	n := runtime.GOMAXPROCS(0)
+	if n < 2 {
+		return 2
+	}
+	if n > 4 {
+		return 4
+	}
+	return n
+}
+
+func acquireMediaSlot(ctx context.Context) error {
+	if ctx == nil {
+		mediaTransformSem <- struct{}{}
+		return nil
+	}
+	select {
+	case mediaTransformSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func releaseMediaSlot() {
+	<-mediaTransformSem
+}
 
 // TransformedImage holds an encoded image variant and its HTTP metadata.
 type TransformedImage struct {
@@ -319,6 +353,12 @@ func encodeWebP(img image.Image) ([]byte, error) {
 // the source width), and encodes an optimized image variant respecting transparency and WebP support.
 // If targetWidth <= 0, the source dimensions are preserved (while still optimizing format).
 func TransformImage(srcBytes []byte, targetWidth int, quality int, acceptWebP bool) (TransformedImage, error) {
+	return TransformImageContext(context.Background(), srcBytes, targetWidth, quality, acceptWebP)
+}
+
+// TransformImageContext behaves identically to TransformImage while honoring ctx cancellation
+// when waiting for the global bounded media transform concurrency semaphore.
+func TransformImageContext(ctx context.Context, srcBytes []byte, targetWidth int, quality int, acceptWebP bool) (TransformedImage, error) {
 	if len(srcBytes) == 0 {
 		return TransformedImage{}, ErrUnsupportedImage
 	}
@@ -340,6 +380,11 @@ func TransformImage(srcBytes []byte, targetWidth int, quality int, acceptWebP bo
 		int64(cfg.Width)*int64(cfg.Height) > MaxSourcePixels {
 		return TransformedImage{}, ErrImageTooLarge
 	}
+
+	if err := acquireMediaSlot(ctx); err != nil {
+		return TransformedImage{}, err
+	}
+	defer releaseMediaSlot()
 
 	// Preserve animated GIFs untouched so animation frames are not lost.
 	if format == "gif" {
@@ -394,18 +439,21 @@ func TransformImage(srcBytes []byte, targetWidth int, quality int, acceptWebP bo
 	var bestCT string
 
 	if transparent {
-		pngBytes, pErr := encodePNG(outImg)
-		if pErr != nil {
-			return TransformedImage{}, pErr
-		}
-		bestBytes = pngBytes
-		bestCT = "image/png"
-
-		if acceptWebP && int64(newW)*int64(newH) <= maxTransparentWebPPixels {
-			if webpBytes, wErr := encodeWebP(outImg); wErr == nil && len(webpBytes) > 0 && len(webpBytes) < len(bestBytes) {
+		// Avoid wasteful serial PNG + VP8L WebP double-encoding and skip slow pure-Go VP8L
+		// on complex/gradient transparent images where stdlib PNG is 4x-6x faster and uses ~3x less RAM.
+		if acceptWebP && int64(newW)*int64(newH) <= maxTransparentWebPPixels && shouldTryLosslessWebP(outImg, decodedFmt) {
+			if webpBytes, wErr := encodeWebP(outImg); wErr == nil && len(webpBytes) > 0 {
 				bestBytes = webpBytes
 				bestCT = "image/webp"
 			}
+		}
+		if len(bestBytes) == 0 {
+			pngBytes, pErr := encodePNG(outImg)
+			if pErr != nil {
+				return TransformedImage{}, pErr
+			}
+			bestBytes = pngBytes
+			bestCT = "image/png"
 		}
 	} else {
 		jpgBytes, jErr := encodeJPEG(outImg, q)
@@ -472,6 +520,10 @@ func CapAvatarUpload(srcBytes []byte, maxDim int) (data []byte, contentType stri
 		int64(cfg.Width)*int64(cfg.Height) > MaxSourcePixels {
 		return srcBytes, "", "", false
 	}
+
+	_ = acquireMediaSlot(nil)
+	defer releaseMediaSlot()
+
 	if format == "gif" {
 		if g, gErr := gif.DecodeAll(bytes.NewReader(srcBytes)); gErr == nil && len(g.Image) > 1 {
 			return srcBytes, "", "", false

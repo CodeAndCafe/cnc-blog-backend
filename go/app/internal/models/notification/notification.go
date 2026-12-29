@@ -152,11 +152,86 @@ func (d *NotificationDoc) Insert(ctx context.Context, q base.DBTX) *apperr.AppEr
 	return nil
 }
 
+// InsertBatch bulk-inserts multiple notification rows in 1 roundtrip using unnest().
+func InsertBatch(ctx context.Context, q base.DBTX, docs []NotificationDoc) *apperr.AppError {
+	if len(docs) == 0 {
+		return nil
+	}
+	if len(docs) == 1 {
+		return docs[0].Insert(ctx, q)
+	}
+	n := len(docs)
+	ids := make([]uuid.UUID, n)
+	recipientIDs := make([]uuid.UUID, n)
+	actorIDs := make([]uuid.UUID, n)
+	actorUsernames := make([]string, n)
+	actorFullNames := make([]string, n)
+	actorAvatars := make([]string, n)
+	kinds := make([]string, n)
+	postIDs := make([]uuid.UUID, n)
+	postSlugs := make([]string, n)
+	postTitles := make([]string, n)
+	commentIDs := make([]uuid.UUID, n)
+	previews := make([]string, n)
+	isReads := make([]bool, n)
+	createdAts := make([]time.Time, n)
+	for i := range docs {
+		d := &docs[i]
+		ids[i] = d.ID
+		recipientIDs[i] = d.RecipientUserID
+		actorIDs[i] = d.ActorUserID
+		actorUsernames[i] = d.ActorUsername
+		actorFullNames[i] = d.ActorFullName
+		actorAvatars[i] = d.ActorAvatarURL
+		kinds[i] = d.Kind
+		postIDs[i] = d.PostID
+		postSlugs[i] = d.PostSlug
+		postTitles[i] = d.PostTitle
+		commentIDs[i] = d.CommentID
+		previews[i] = d.Preview
+		isReads[i] = d.IsRead
+		createdAts[i] = d.CreatedAt
+	}
+	_, err := q.Exec(
+		ctx,
+		"INSERT INTO notifications ( "+
+			"id, recipient_user_id, actor_user_id, actor_username, actor_full_name, "+
+			"actor_avatar_url, kind, post_id, post_slug, post_title, comment_id, "+
+			"preview, is_read, created_at "+
+			") "+
+			"SELECT * FROM unnest( "+
+			"$1::uuid[], $2::uuid[], $3::uuid[], $4::text[], $5::text[], "+
+			"$6::text[], $7::text[], $8::uuid[], $9::text[], $10::text[], $11::uuid[], "+
+			"$12::text[], $13::bool[], $14::timestamptz[] "+
+			")",
+		ids, recipientIDs, actorIDs, actorUsernames, actorFullNames,
+		actorAvatars, kinds, postIDs, postSlugs, postTitles, commentIDs,
+		previews, isReads, createdAts,
+	)
+	if err != nil {
+		return apperr.Internal(err.Error())
+	}
+	return nil
+}
+
 // ListForRecipient lists up to limit newest notifications for userID (created_at DESC, id DESC).
+// Wraps LIMIT in a CTE before LEFT JOIN users so PostgreSQL avoids hashing the entire users table.
 func ListForRecipient(ctx context.Context, q base.DBTX, userID uuid.UUID, limit int64) ([]NotificationDoc, *apperr.AppError) {
 	rows, err := q.Query(
 		ctx,
-		"SELECT "+notificationSelectColumnsJoined+" FROM notifications n LEFT JOIN users u ON u.id = n.actor_user_id WHERE n.recipient_user_id = $1 ORDER BY n.created_at DESC, n.id DESC LIMIT $2",
+		"WITH page AS ( "+
+			"SELECT id, recipient_user_id, actor_user_id, actor_username, actor_full_name, "+
+			"actor_avatar_url, kind, post_id, post_slug, post_title, comment_id, "+
+			"preview, is_read, created_at "+
+			"FROM notifications "+
+			"WHERE recipient_user_id = $1 "+
+			"ORDER BY created_at DESC, id DESC "+
+			"LIMIT $2 "+
+			") "+
+			"SELECT "+notificationSelectColumnsJoined+" "+
+			"FROM page n "+
+			"LEFT JOIN users u ON u.id = n.actor_user_id "+
+			"ORDER BY n.created_at DESC, n.id DESC",
 		userID, limit,
 	)
 	if err != nil {
@@ -171,6 +246,43 @@ func ListForRecipient(ctx context.Context, q base.DBTX, userID uuid.UUID, limit 
 			return nil, apperr.Internal(scanErr.Error())
 		}
 		out = append(out, *d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	return out, nil
+}
+
+// CountUnreadForUsers batch-counts unread notifications for userIDs in 1 query.
+func CountUnreadForUsers(ctx context.Context, q base.DBTX, userIDs []uuid.UUID) (map[uuid.UUID]uint64, *apperr.AppError) {
+	out := make(map[uuid.UUID]uint64, len(userIDs))
+	if len(userIDs) == 0 {
+		return out, nil
+	}
+	rows, err := q.Query(
+		ctx,
+		"SELECT recipient_user_id, COUNT(*)::BIGINT "+
+			"FROM notifications "+
+			"WHERE recipient_user_id = ANY($1) AND is_read = FALSE "+
+			"GROUP BY recipient_user_id",
+		userIDs,
+	)
+	if err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			uid uuid.UUID
+			cnt int64
+		)
+		if scanErr := rows.Scan(&uid, &cnt); scanErr != nil {
+			return nil, apperr.Internal(scanErr.Error())
+		}
+		if cnt > 0 {
+			out[uid] = uint64(cnt)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, apperr.Internal(err.Error())

@@ -10,6 +10,7 @@ import (
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/utilrs"
 )
 
@@ -66,10 +67,36 @@ func queryActiveByIDOrSlug[T any](
 		sql := "SELECT " + columns + " FROM posts WHERE slug = $1 AND deleted = FALSE LIMIT 1"
 		row = q.QueryRow(ctx, sql, trimmed)
 	} else {
-		sql := "SELECT " + columns + " FROM posts WHERE deleted = FALSE AND slug IN ($1, $2) LIMIT 1"
+		sql := "SELECT " + columns + " FROM posts WHERE deleted = FALSE AND slug IN ($1, $2) ORDER BY (slug = $1) DESC LIMIT 1"
 		row = q.QueryRow(ctx, sql, trimmed, formattedSlug)
 	}
 	res, err := scan(row)
+	if err == nil {
+		return res, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, apperr.Internal(err.Error())
+	}
+
+	// 1-hop fallback via post_slug_history (soft-deleted posts are strictly excluded).
+	var histRow pgx.Row
+	if formattedSlug == trimmed {
+		sql := "SELECT " + columns + " FROM posts WHERE deleted = FALSE AND id = ( " +
+			"SELECT h.post_id FROM post_slug_history h " +
+			"JOIN posts p ON p.id = h.post_id " +
+			"WHERE h.slug = $1 AND p.deleted = FALSE LIMIT 1" +
+			") LIMIT 1"
+		histRow = q.QueryRow(ctx, sql, trimmed)
+	} else {
+		sql := "SELECT " + columns + " FROM posts WHERE deleted = FALSE AND id = ( " +
+			"SELECT h.post_id FROM post_slug_history h " +
+			"JOIN posts p ON p.id = h.post_id " +
+			"WHERE h.slug IN ($1, $2) AND p.deleted = FALSE " +
+			"ORDER BY (h.slug = $1) DESC LIMIT 1" +
+			") LIMIT 1"
+		histRow = q.QueryRow(ctx, sql, trimmed, formattedSlug)
+	}
+	res, err = scan(histRow)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -201,10 +228,17 @@ func (p *PostDoc) Insert(ctx context.Context, q base.DBTX) *apperr.AppError {
 	return nil
 }
 
-// CountActive counts active (non-deleted) posts via the partial index.
+// CountActive returns the exact active (non-deleted) post count using the trigger-maintained
+// O(1) active_row_counts table (falling back to COUNT(*) if uninitialized).
 func CountActive(ctx context.Context, q base.DBTX) (int64, *apperr.AppError) {
 	var count int64
-	if err := q.QueryRow(ctx, "SELECT COUNT(*)::BIGINT FROM posts WHERE deleted = FALSE").Scan(&count); err != nil {
+	if err := q.QueryRow(
+		ctx,
+		"SELECT COALESCE( "+
+			"(SELECT row_count FROM active_row_counts WHERE table_name = 'posts'), "+
+			"(SELECT COUNT(*)::BIGINT FROM posts WHERE deleted = FALSE) "+
+			")",
+	).Scan(&count); err != nil {
 		return 0, apperr.Internal(err.Error())
 	}
 	if count < 0 {
@@ -281,7 +315,7 @@ func ListActiveSummariesPage(ctx context.Context, q base.DBTX, limit, offset int
 	return []PostDoc{}, fallbackTotal, nil
 }
 
-func scanPostWithAuthorRow(row pgx.Row, requireTranslationContent bool, withTotal *int64) (*PostWithAuthor, error) {
+func scanPostWithAuthorRow(row pgx.Row, requireTranslationContent bool, withTotal *int64, withHistorySlug bool) (*PostWithAuthor, error) {
 	var p PostDoc
 	var rawLocale string
 	var rawTranslations []byte
@@ -290,6 +324,7 @@ func scanPostWithAuthorRow(row pgx.Row, requireTranslationContent bool, withTota
 	var authorUsername *string
 	var authorFullName *string
 	var authorAvatar *string
+	var matchedHistorySlug string
 
 	dest := []any{
 		&p.ID,
@@ -312,6 +347,9 @@ func scanPostWithAuthorRow(row pgx.Row, requireTranslationContent bool, withTota
 		dest = append(dest, withTotal)
 	}
 	dest = append(dest, &authorID, &authorUsername, &authorFullName, &authorAvatar)
+	if withHistorySlug {
+		dest = append(dest, &matchedHistorySlug)
+	}
 
 	if err := row.Scan(dest...); err != nil {
 		return nil, err
@@ -343,7 +381,7 @@ func scanPostWithAuthorRow(row pgx.Row, requireTranslationContent bool, withTota
 			AvatarImageURL: authorAvatar,
 		}
 	}
-	return &PostWithAuthor{Doc: p, Author: author}, nil
+	return &PostWithAuthor{Doc: p, Author: author, MatchedHistorySlug: matchedHistorySlug}, nil
 }
 
 func queryPostsWithAuthor(ctx context.Context, q base.DBTX, requireTranslationContent bool, sql string, args ...any) ([]PostWithAuthor, *apperr.AppError) {
@@ -355,7 +393,7 @@ func queryPostsWithAuthor(ctx context.Context, q base.DBTX, requireTranslationCo
 
 	out := []PostWithAuthor{}
 	for rows.Next() {
-		item, scanErr := scanPostWithAuthorRow(rows, requireTranslationContent, nil)
+		item, scanErr := scanPostWithAuthorRow(rows, requireTranslationContent, nil, false)
 		if scanErr != nil {
 			return nil, apperr.Internal(scanErr.Error())
 		}
@@ -369,8 +407,8 @@ func queryPostsWithAuthor(ctx context.Context, q base.DBTX, requireTranslationCo
 
 // ListActiveSummariesWithAuthorPage fetches one paginated page of post summaries, joined author
 // profiles, and exact total active count in a single PostgreSQL round-trip.
-// Wrapping LIMIT/OFFSET inside a CTE ensures jsonb_each(translations) only runs on returned rows
-// and total_count uses an index-only count on idx_posts_active_created.
+// Wrapping LIMIT/OFFSET inside a CTE ensures only returned rows are joined with users, while
+// total_count reads the trigger-maintained O(1) active_row_counts row instead of scanning posts.
 func ListActiveSummariesWithAuthorPage(ctx context.Context, q base.DBTX, limit, offset int64) ([]PostWithAuthor, int64, *apperr.AppError) {
 	if limit <= 0 {
 		total, appErr := CountActive(ctx, q)
@@ -388,7 +426,10 @@ func ListActiveSummariesWithAuthorPage(ctx context.Context, q base.DBTX, limit, 
 		"FROM posts WHERE deleted = FALSE ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2 " +
 		") " +
 		"SELECT " + postSummarySelectColumnsAliased + ", " +
-		"(SELECT COUNT(*)::BIGINT FROM posts WHERE deleted = FALSE) AS total_count, " +
+		"COALESCE( " +
+		"(SELECT row_count FROM active_row_counts WHERE table_name = 'posts'), " +
+		"(SELECT COUNT(*)::BIGINT FROM posts WHERE deleted = FALSE) " +
+		") AS total_count, " +
 		joinedAuthorColumns + " " +
 		"FROM page p LEFT JOIN users u ON u.id = p.user_id " +
 		"ORDER BY p.created_at DESC, p.id DESC"
@@ -403,7 +444,7 @@ func ListActiveSummariesWithAuthorPage(ctx context.Context, q base.DBTX, limit, 
 	hasTotal := false
 	for rows.Next() {
 		var rowTotal int64
-		item, scanErr := scanPostWithAuthorRow(rows, false, &rowTotal)
+		item, scanErr := scanPostWithAuthorRow(rows, false, &rowTotal, false)
 		if scanErr != nil {
 			return nil, 0, apperr.Internal(scanErr.Error())
 		}
@@ -455,7 +496,8 @@ func ListActiveSummariesWithAuthor(ctx context.Context, q base.DBTX, lo *LimitOf
 	return queryPostsWithAuthor(ctx, q, false, sql)
 }
 
-// FindActiveWithAuthorByIDOrSlug fetches an active post and its author profile in a single SQL query.
+// FindActiveWithAuthorByIDOrSlug fetches an active post and its author profile in a single SQL query,
+// falling back 1-hop via post_slug_history when no active canonical slug matches.
 func FindActiveWithAuthorByIDOrSlug(ctx context.Context, q base.DBTX, raw string) (*PostWithAuthor, *apperr.AppError) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -465,7 +507,7 @@ func FindActiveWithAuthorByIDOrSlug(ctx context.Context, q base.DBTX, raw string
 		sql := "SELECT " + postSelectColumnsAliased + ", " + joinedAuthorColumns + " " +
 			"FROM posts p LEFT JOIN users u ON u.id = p.user_id " +
 			"WHERE p.id = $1 AND p.deleted = FALSE LIMIT 1"
-		res, scanErr := scanPostWithAuthorRow(q.QueryRow(ctx, sql, id), true, nil)
+		res, scanErr := scanPostWithAuthorRow(q.QueryRow(ctx, sql, id), true, nil, false)
 		if scanErr == nil {
 			return res, nil
 		}
@@ -483,10 +525,36 @@ func FindActiveWithAuthorByIDOrSlug(ctx context.Context, q base.DBTX, raw string
 	} else {
 		sql := "SELECT " + postSelectColumnsAliased + ", " + joinedAuthorColumns + " " +
 			"FROM posts p LEFT JOIN users u ON u.id = p.user_id " +
-			"WHERE p.deleted = FALSE AND p.slug IN ($1, $2) LIMIT 1"
+			"WHERE p.deleted = FALSE AND p.slug IN ($1, $2) " +
+			"ORDER BY (p.slug = $1) DESC LIMIT 1"
 		row = q.QueryRow(ctx, sql, trimmed, formattedSlug)
 	}
-	res, err := scanPostWithAuthorRow(row, true, nil)
+	res, err := scanPostWithAuthorRow(row, true, nil, false)
+	if err == nil {
+		return res, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, apperr.Internal(err.Error())
+	}
+
+	var histRow pgx.Row
+	if formattedSlug == trimmed {
+		sql := "SELECT " + postSelectColumnsAliased + ", " + joinedAuthorColumns + ", h.slug " +
+			"FROM post_slug_history h " +
+			"JOIN posts p ON p.id = h.post_id " +
+			"LEFT JOIN users u ON u.id = p.user_id " +
+			"WHERE h.slug = $1 AND p.deleted = FALSE LIMIT 1"
+		histRow = q.QueryRow(ctx, sql, trimmed)
+	} else {
+		sql := "SELECT " + postSelectColumnsAliased + ", " + joinedAuthorColumns + ", h.slug " +
+			"FROM post_slug_history h " +
+			"JOIN posts p ON p.id = h.post_id " +
+			"LEFT JOIN users u ON u.id = p.user_id " +
+			"WHERE h.slug IN ($1, $2) AND p.deleted = FALSE " +
+			"ORDER BY (h.slug = $1) DESC LIMIT 1"
+		histRow = q.QueryRow(ctx, sql, trimmed, formattedSlug)
+	}
+	res, err = scanPostWithAuthorRow(histRow, true, nil, true)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -514,10 +582,20 @@ func ListActive(ctx context.Context, q base.DBTX) ([]PostDoc, *apperr.AppError) 
 	return queryPosts(ctx, q, true, sql)
 }
 
-// FindActiveBySlug finds a single active (non-deleted) post by exact slug.
+// FindActiveBySlug finds a single active (non-deleted) post by exact canonical or historical slug.
 func FindActiveBySlug(ctx context.Context, q base.DBTX, slug string) (*PostDoc, *apperr.AppError) {
 	sql := "SELECT " + postSelectColumns + " FROM posts WHERE slug = $1 AND deleted = FALSE LIMIT 1"
 	p, err := scanPostRow(q.QueryRow(ctx, sql, slug), true, nil)
+	if err == nil {
+		return p, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, apperr.Internal(err.Error())
+	}
+	histSQL := "SELECT " + postSelectColumnsAliased + " " +
+		"FROM post_slug_history h JOIN posts p ON p.id = h.post_id " +
+		"WHERE h.slug = $1 AND p.deleted = FALSE LIMIT 1"
+	p, err = scanPostRow(q.QueryRow(ctx, histSQL, slug), true, nil)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -581,16 +659,27 @@ func ListAllActiveByUser(ctx context.Context, q base.DBTX, userID uuid.UUID) ([]
 	return ListActiveByUser(ctx, q, userID, maxMyPostsLimit)
 }
 
-// UpdateActiveByIDAndUser updates an active post owned by userID (slug, id, user_id, created_at stay immutable).
+// UpdateActiveByIDAndUser updates an active post owned by userID using the atomic slug lifecycle
+// transaction (keeping id, user_id, and created_at strictly immutable).
 func UpdateActiveByIDAndUser(ctx context.Context, q base.DBTX, id, userID uuid.UUID, input PostUpdateInput) (*PostDoc, *apperr.AppError) {
-	defLoc, ok := NormalizePostLocale(input.DefaultLocale)
-	if !ok {
-		defLoc = DefaultPostLocale
+	buildInput := func(_ *PostDoc) (PostUpdateInput, *apperr.AppError) {
+		return input, nil
 	}
-	tr := input.Translations
-	if tr == nil {
-		tr = PostTranslations{}
+	if tx, ok := q.(pgx.Tx); ok {
+		res, appErr := updateActiveTx(ctx, tx, id, userID, buildInput)
+		if appErr != nil || res == nil {
+			return nil, appErr
+		}
+		return res.Post, nil
 	}
+	if tb, ok := q.(TxBeginner); ok {
+		res, appErr := UpdateActiveWithSlugLifecycle(ctx, tb, id, userID, buildInput)
+		if appErr != nil || res == nil {
+			return nil, appErr
+		}
+		return res.Post, nil
+	}
+	defLoc, tr := normalizeInputTranslations(input)
 	trBytes, err := apperr.MarshalJSONNoEscape(tr)
 	if err != nil {
 		return nil, apperr.Internal(err.Error())
@@ -626,17 +715,75 @@ func SoftDeleteByIDAndUser(ctx context.Context, q base.DBTX, id, userID uuid.UUI
 	return p, nil
 }
 
-// DistinctMatchingCategories returns distinct categories from all posts having at least one category
-// matching pattern case-insensitively (PostgreSQL ~*).
+func isPlainCategoryLiteral(pattern string) bool {
+	if pattern == "" {
+		return false
+	}
+	return !strings.ContainsAny(pattern, `.*+?^$()[]{}|\`)
+}
+
+func hasRegexAnchor(pattern string) bool {
+	return strings.ContainsAny(pattern, "^$") ||
+		strings.Contains(pattern, `\A`) ||
+		strings.Contains(pattern, `\Z`) ||
+		strings.Contains(pattern, `\z`)
+}
+
+// DistinctMatchingCategories returns distinct categories from active (non-deleted) posts having at
+// least one category matching pattern case-insensitively (PostgreSQL ~*).
+// Uses idx_posts_categories_trgm GIN trigram index prefiltering when safe to avoid full-table Seq Scans.
 func DistinctMatchingCategories(ctx context.Context, q base.DBTX, pattern string) ([]string, *apperr.AppError) {
-	rows, err := q.Query(
-		ctx,
-		"SELECT DISTINCT unnest(p.categories) AS cat "+
-			"FROM posts p "+
-			"WHERE EXISTS (SELECT 1 FROM unnest(p.categories) AS c WHERE c ~* $1) "+
-			"ORDER BY cat ASC",
-		pattern,
+	var (
+		rows pgx.Rows
+		err  error
 	)
+	switch {
+	case isPlainCategoryLiteral(pattern):
+		likePattern := "%" + user.EscapeLikePattern(pattern) + "%"
+		rows, err = q.Query(
+			ctx,
+			"WITH matched AS ( "+
+				"SELECT p.categories "+
+				"FROM posts p "+
+				"WHERE p.deleted = FALSE "+
+				`AND cnc_categories_search_text(p.categories) ILIKE $1 ESCAPE '\' `+
+				`AND EXISTS (SELECT 1 FROM unnest(p.categories) AS c WHERE c ILIKE $1 ESCAPE '\') `+
+				") "+
+				"SELECT DISTINCT cat "+
+				"FROM matched, LATERAL unnest(matched.categories) AS cat "+
+				"ORDER BY cat ASC",
+			likePattern,
+		)
+	case !hasRegexAnchor(pattern):
+		rows, err = q.Query(
+			ctx,
+			"WITH matched AS ( "+
+				"SELECT p.categories "+
+				"FROM posts p "+
+				"WHERE p.deleted = FALSE "+
+				"AND cnc_categories_search_text(p.categories) ~* $1 "+
+				"AND EXISTS (SELECT 1 FROM unnest(p.categories) AS c WHERE c ~* $1) "+
+				") "+
+				"SELECT DISTINCT cat "+
+				"FROM matched, LATERAL unnest(matched.categories) AS cat "+
+				"ORDER BY cat ASC",
+			pattern,
+		)
+	default:
+		rows, err = q.Query(
+			ctx,
+			"WITH matched AS ( "+
+				"SELECT p.categories "+
+				"FROM posts p "+
+				"WHERE p.deleted = FALSE "+
+				"AND EXISTS (SELECT 1 FROM unnest(p.categories) AS c WHERE c ~* $1) "+
+				") "+
+				"SELECT DISTINCT cat "+
+				"FROM matched, LATERAL unnest(matched.categories) AS cat "+
+				"ORDER BY cat ASC",
+			pattern,
+		)
+	}
 	if err != nil {
 		return nil, apperr.Internal(err.Error())
 	}

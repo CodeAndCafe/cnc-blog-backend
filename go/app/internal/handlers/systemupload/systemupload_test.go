@@ -25,6 +25,7 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/config"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/media"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/postcache"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/s3"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
@@ -1503,5 +1504,103 @@ func TestUploadImageCapsNewlyUploadedAvatarTo512OnS3AndLocal(t *testing.T) {
 	localCfg, _, err := image.DecodeConfig(bytes.NewReader(diskBytes))
 	if err != nil || localCfg.Width != 512 || localCfg.Height != 512 {
 		t.Fatalf("local avatar dims = (%dx%d, err=%v), want 512x512", localCfg.Width, localCfg.Height, err)
+	}
+}
+
+func TestMobileAppReleaseL1PrecompressedAndSingleflight(t *testing.T) {
+	const manifest = `{"version":"2.5.0","downloadUrl":"https://s3.codeandcafe.com/cnc-blog/releases/android/cnc-2.5.0.apk","notes":"Fast release"}`
+	var mu sync.Mutex
+	s3Hits := 0
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	mockS3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		s3Hits++
+		first := s3Hits == 1
+		mu.Unlock()
+		if first {
+			close(started)
+			<-release
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, manifest)
+	}))
+	defer mockS3.Close()
+
+	s3Cfg := config.S3Config{
+		Endpoint:        mockS3.URL,
+		PublicURL:       "https://s3.codeandcafe.com/cnc-blog",
+		Bucket:          "cnc-blog",
+		ChatBucket:      "cnc-blog-chat",
+		Region:          "us-east-1",
+		AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+		SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+	}
+	s3Client, err := s3.NewS3Client(s3Cfg)
+	if err != nil {
+		t.Fatalf("NewS3Client: %v", err)
+	}
+	st := newTestState(t, t.TempDir(), nil, s3Client)
+	st.PostCache = postcache.New()
+	app := buildTestApp(t, st)
+
+	const callers = 16
+	var wg sync.WaitGroup
+	codes := make([]int, callers)
+	for i := 0; i < callers; i++ {
+		idx := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/api/mobile-app/release", nil)
+			req.Header.Set("Accept-Encoding", "br")
+			rec := httptest.NewRecorder()
+			app.ServeHTTP(rec, req)
+			codes[idx] = rec.Code
+		}()
+	}
+
+	<-started
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	for i, code := range codes {
+		if code != http.StatusOK {
+			t.Fatalf("caller %d status = %d, want 200", i, code)
+		}
+	}
+	mu.Lock()
+	afterBurst := s3Hits
+	mu.Unlock()
+	if afterBurst != 1 {
+		t.Fatalf("expected singleflight to coalesce %d concurrent requests into 1 S3 GET, got %d", callers, afterBurst)
+	}
+
+	// Warm L1 precompressed hit serves br directly and never calls S3 again.
+	warmReq := httptest.NewRequest(http.MethodGet, "/api/mobile-app/release", nil)
+	warmReq.Header.Set("Accept-Encoding", "br")
+	warmRec := httptest.NewRecorder()
+	app.ServeHTTP(warmRec, warmReq)
+	if warmRec.Code != http.StatusOK || warmRec.Header().Get("Content-Encoding") != "br" || warmRec.Header().Get("ETag") == "" {
+		t.Fatalf("warm L1 br = %d hdr=%v", warmRec.Code, warmRec.Header())
+	}
+
+	// Warm L1 304 Not Modified without calling S3.
+	condReq := httptest.NewRequest(http.MethodGet, "/api/mobile-app/release", nil)
+	condReq.Header.Set("If-None-Match", warmRec.Header().Get("ETag"))
+	condRec := httptest.NewRecorder()
+	app.ServeHTTP(condRec, condReq)
+	if condRec.Code != http.StatusNotModified || condRec.Body.Len() != 0 {
+		t.Fatalf("warm L1 304 = %d len=%d", condRec.Code, condRec.Body.Len())
+	}
+
+	mu.Lock()
+	finalHits := s3Hits
+	mu.Unlock()
+	if finalHits != 1 {
+		t.Fatalf("expected 0 extra S3 calls on warm L1 hits, got total %d", finalHits)
 	}
 }

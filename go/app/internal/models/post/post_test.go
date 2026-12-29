@@ -3,14 +3,19 @@ package post
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/db"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
 )
 
 func TestPostCreateAndReadJSONExactKeyOrder(t *testing.T) {
@@ -180,5 +185,93 @@ func TestPostMetaAndEmptyLookupShortCircuit(t *testing.T) {
 	}
 	if list, appErr := ListActiveSummaries(ctx, pool, &LimitOffset{Limit: 0, Offset: 0}); appErr != nil || list == nil || len(list) != 0 {
 		t.Fatalf("limit 0 = (%#v, %v)", list, appErr)
+	}
+}
+
+func TestDistinctMatchingCategoriesAndActiveCountLivePostgreSQL(t *testing.T) {
+	dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
+	if dbURL == "" {
+		dbURL = "postgres://cnc_blog:cnc_blog_pw@127.0.0.1:54329/cnc_blog?connect_timeout=2"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	adminPool, err := db.CreateLazyPool(ctx, dbURL)
+	if err != nil {
+		t.Skipf("skipping live post SQL test: %v", err)
+	}
+	conn, err := adminPool.Acquire(ctx)
+	if err != nil {
+		adminPool.Close()
+		t.Skipf("skipping live post SQL test (DB unreachable): %v", err)
+	}
+
+	tmpSchema := fmt.Sprintf("test_post_sql_%d", time.Now().UnixNano())
+	if _, err := conn.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %s", tmpSchema)); err != nil {
+		conn.Release()
+		adminPool.Close()
+		t.Fatalf("create schema: %v", err)
+	}
+	if _, err := conn.Exec(ctx, fmt.Sprintf("SET search_path TO %s", tmpSchema)); err != nil {
+		conn.Release()
+		adminPool.Close()
+		t.Fatalf("set search_path: %v", err)
+	}
+	if err := db.EnsureSchema(ctx, conn); err != nil {
+		conn.Release()
+		adminPool.Close()
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+	conn.Release()
+
+	poolCfg, err := db.BuildPoolConfig(dbURL)
+	if err != nil {
+		adminPool.Close()
+		t.Fatalf("BuildPoolConfig: %v", err)
+	}
+	poolCfg.ConnConfig.RuntimeParams["search_path"] = tmpSchema
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	if err != nil {
+		adminPool.Close()
+		t.Fatalf("pgxpool.NewWithConfig: %v", err)
+	}
+	t.Cleanup(func() {
+		pool.Close()
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanCancel()
+		_, _ = adminPool.Exec(cleanCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", tmpSchema))
+		adminPool.Close()
+	})
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	p1 := PostDoc{ID: base.GenerateUUID(), Title: "Go Guide", Content: "C", Description: "D", Image: "I", Categories: []string{"Go", "Docker"}, Slug: "go-guide", DefaultLocale: "vi", CreatedAt: now.Add(-2 * time.Minute), UpdatedAt: now}
+	p2 := PostDoc{ID: base.GenerateUUID(), Title: "Rust Guide", Content: "C", Description: "D", Image: "I", Categories: []string{"Rust", "Systems"}, Slug: "rust-guide", DefaultLocale: "vi", CreatedAt: now.Add(-1 * time.Minute), UpdatedAt: now}
+	p3 := PostDoc{ID: base.GenerateUUID(), Title: "Deleted Post", Content: "C", Description: "D", Image: "I", Categories: []string{"RustLegacy"}, Slug: "deleted-post", DefaultLocale: "vi", Deleted: true, CreatedAt: now, UpdatedAt: now}
+	for _, p := range []*PostDoc{&p1, &p2, &p3} {
+		if appErr := p.Insert(ctx, pool); appErr != nil {
+			t.Fatalf("insert %s: %v", p.Slug, appErr)
+		}
+	}
+
+	// Plain literal search excludes deleted posts and returns all categories of matching active posts.
+	cats, appErr := DistinctMatchingCategories(ctx, pool, "rust")
+	if appErr != nil || !slices.Equal(cats, []string{"Rust", "Systems"}) {
+		t.Fatalf("DistinctMatchingCategories(rust) = (%v, %v), want [Rust Systems]", cats, appErr)
+	}
+	// Regex with alternation (no anchors).
+	catsOr, appErr := DistinctMatchingCategories(ctx, pool, "go|rust")
+	if appErr != nil || !slices.Equal(catsOr, []string{"Docker", "Go", "Rust", "Systems"}) {
+		t.Fatalf("DistinctMatchingCategories(go|rust) = (%v, %v)", catsOr, appErr)
+	}
+	// Regex with anchors.
+	catsAnchor, appErr := DistinctMatchingCategories(ctx, pool, "^Rust$")
+	if appErr != nil || !slices.Equal(catsAnchor, []string{"Rust", "Systems"}) {
+		t.Fatalf("DistinctMatchingCategories(^Rust$) = (%v, %v)", catsAnchor, appErr)
+	}
+
+	// Paginated active summaries returns exact active_row_counts total (2, excluding p3).
+	rows, total, appErr := ListActiveSummariesWithAuthorPage(ctx, pool, 1, 0)
+	if appErr != nil || len(rows) != 1 || total != 2 {
+		t.Fatalf("ListActiveSummariesWithAuthorPage = (len=%d, total=%d, err=%v), want (1, 2, nil)", len(rows), total, appErr)
 	}
 }

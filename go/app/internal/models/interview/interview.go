@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -366,6 +367,164 @@ func scanInterviewRow(row pgx.Row) (*InterviewDoc, error) {
 	d.CreatedAt = d.CreatedAt.UTC()
 	d.UpdatedAt = d.UpdatedAt.UTC()
 	return &d, nil
+}
+
+// InterviewStats aggregates global active interview counts for GET /api/interviews.
+type InterviewStats struct {
+	Total          int    `json:"total"`
+	CompaniesCount int    `json:"companiesCount"`
+	OfferRate      uint64 `json:"offerRate"`
+}
+
+// InterviewFilterOptions configures SQL-pushed filtering, search, sorting, and pagination.
+type InterviewFilterOptions struct {
+	Search     string
+	Difficulty string
+	Outcome    string
+	Tag        string
+	SortMode   string
+	MineUserID *uuid.UUID
+	Limit      int64
+	Offset     int64
+}
+
+// ComputeStats computes aggregate stats across all active interviews directly in PostgreSQL
+// using idx_interviews_active_stats without loading interview content or JSONB columns.
+func ComputeStats(ctx context.Context, q base.DBTX) (InterviewStats, *apperr.AppError) {
+	var (
+		total          int
+		companiesCount int
+		offers         int64
+	)
+	err := q.QueryRow(
+		ctx,
+		"SELECT "+
+			"COUNT(*)::INT, "+
+			"COUNT(DISTINCT NULLIF(LOWER(BTRIM(company)), ''))::INT, "+
+			"COUNT(*) FILTER (WHERE LOWER(outcome) IN ('offer', 'passed'))::BIGINT "+
+			"FROM interviews "+
+			"WHERE deleted = FALSE",
+	).Scan(&total, &companiesCount, &offers)
+	if err != nil {
+		return InterviewStats{}, apperr.Internal(err.Error())
+	}
+	var offerRate uint64
+	if total > 0 && offers > 0 {
+		offerRate = (uint64(offers) * 100) / uint64(total)
+	}
+	return InterviewStats{
+		Total:          total,
+		CompaniesCount: companiesCount,
+		OfferRate:      offerRate,
+	}, nil
+}
+
+// ListFiltered queries active interviews with all filtering, trigram-assisted search, sorting,
+// and LIMIT/OFFSET pagination executed inside PostgreSQL, wrapping pagination in a CTE before
+// LEFT JOIN users so only returned rows join users.
+func ListFiltered(ctx context.Context, q base.DBTX, opts InterviewFilterOptions) ([]InterviewDoc, *apperr.AppError) {
+	var (
+		whereClauses = []string{"deleted = FALSE"}
+		args         = make([]any, 0, 8)
+		argIdx       = 1
+	)
+	addArg := func(v any) string {
+		args = append(args, v)
+		ph := fmt.Sprintf("$%d", argIdx)
+		argIdx++
+		return ph
+	}
+
+	if strings.EqualFold(opts.SortMode, "mine") && opts.MineUserID != nil {
+		whereClauses = append(whereClauses, "user_id = "+addArg(*opts.MineUserID))
+	}
+	if opts.Difficulty != "" {
+		whereClauses = append(whereClauses, "LOWER(difficulty) = LOWER("+addArg(opts.Difficulty)+")")
+	}
+	if opts.Outcome != "" {
+		whereClauses = append(whereClauses, "LOWER(outcome) = LOWER("+addArg(opts.Outcome)+")")
+	}
+	if opts.Tag != "" {
+		ph := addArg(opts.Tag)
+		whereClauses = append(whereClauses, "EXISTS (SELECT 1 FROM unnest(tags) AS t WHERE LOWER(t) = LOWER("+ph+"))")
+	}
+	if opts.Search != "" {
+		if !strings.Contains(opts.Search, "\n") {
+			// search_text stores LOWER() of every searchable field joined with '\n', so a newline-free
+			// substring cannot cross field boundaries and uses fast bytewise LIKE + pg_trgm GIN.
+			lowerPattern := "%" + user.EscapeLikePattern(strings.ToLower(opts.Search)) + "%"
+			ph := addArg(lowerPattern)
+			whereClauses = append(whereClauses, "search_text LIKE "+ph+` ESCAPE '\'`)
+		} else {
+			likePattern := "%" + user.EscapeLikePattern(opts.Search) + "%"
+			lowerPattern := "%" + user.EscapeLikePattern(strings.ToLower(opts.Search)) + "%"
+			phLower := addArg(lowerPattern)
+			ph := addArg(likePattern)
+			whereClauses = append(
+				whereClauses,
+				"(search_text LIKE "+phLower+` ESCAPE '\' `+
+					"AND ("+
+					"company ILIKE "+ph+` ESCAPE '\' `+
+					"OR role ILIKE "+ph+` ESCAPE '\' `+
+					"OR level ILIKE "+ph+` ESCAPE '\' `+
+					"OR location ILIKE "+ph+` ESCAPE '\' `+
+					"OR rounds_summary ILIKE "+ph+` ESCAPE '\' `+
+					"OR content ILIKE "+ph+` ESCAPE '\' `+
+					"OR tips ILIKE "+ph+` ESCAPE '\' `+
+					"OR EXISTS (SELECT 1 FROM unnest(tags) AS t WHERE t ILIKE "+ph+` ESCAPE '\') `+
+					"OR EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(questions) = 'array' THEN questions ELSE '[]'::jsonb END) AS q WHERE COALESCE(q->>'question', '') ILIKE "+ph+` ESCAPE '\')`+
+					"))",
+			)
+		}
+	}
+
+	orderClause := "created_at DESC, id DESC"
+	outerOrder := "i.created_at DESC, i.id DESC"
+	if strings.EqualFold(opts.SortMode, "helpful") {
+		orderClause = "cardinality(helpful_user_ids) DESC, created_at DESC, id DESC"
+		outerOrder = "cardinality(i.helpful_user_ids) DESC, i.created_at DESC, i.id DESC"
+	}
+
+	var limitOffset string
+	if opts.Limit > 0 {
+		limitOffset = " LIMIT " + addArg(opts.Limit)
+		if opts.Offset > 0 {
+			limitOffset += " OFFSET " + addArg(opts.Offset)
+		}
+	} else if opts.Offset > 0 {
+		limitOffset = " OFFSET " + addArg(opts.Offset)
+	}
+
+	sql := "WITH page AS ( " +
+		"SELECT " + selectColumns + " " +
+		"FROM interviews " +
+		"WHERE " + strings.Join(whereClauses, " AND ") + " " +
+		"ORDER BY " + orderClause +
+		limitOffset + " " +
+		") " +
+		"SELECT " + selectColumnsJoined + " " +
+		"FROM page i " +
+		"LEFT JOIN users u ON u.id = i.user_id " +
+		"ORDER BY " + outerOrder
+
+	rows, err := q.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	defer rows.Close()
+
+	out := []InterviewDoc{}
+	for rows.Next() {
+		d, scanErr := scanInterviewRow(rows)
+		if scanErr != nil {
+			return nil, apperr.Internal(scanErr.Error())
+		}
+		out = append(out, *d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, apperr.Internal(err.Error())
+	}
+	return out, nil
 }
 
 // ListActive fetches all active (non-deleted) interview experiences ordered newest first.

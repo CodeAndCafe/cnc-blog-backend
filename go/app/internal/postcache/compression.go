@@ -3,6 +3,7 @@ package postcache
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"io"
 	"sync"
 
@@ -204,4 +205,49 @@ func NewOwnedCachedPayload(body []byte, etag string, ownerIDs []uuid.UUID) Cache
 	p := NewCachedPayload(body, etag, ownerIDs...)
 	p.HasOwnerMeta = true
 	return p
+}
+
+// ExtractPostListOwners parses only the user_id fields from a cached posts-list JSON body
+// once on L2->L1 backfill so authenticated non-owner readers hit the precompressed L1 fast path.
+func ExtractPostListOwners(body []byte) ([]uuid.UUID, bool) {
+	var parsed struct {
+		Posts []struct {
+			UserID *string `json:"user_id"`
+		} `json:"posts"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, false
+	}
+	if len(parsed.Posts) == 0 {
+		return nil, true
+	}
+	owners := make([]uuid.UUID, 0, len(parsed.Posts))
+	for i := range parsed.Posts {
+		if parsed.Posts[i].UserID == nil || *parsed.Posts[i].UserID == "" {
+			continue
+		}
+		if id, err := uuid.Parse(*parsed.Posts[i].UserID); err == nil && id != uuid.Nil {
+			owners = append(owners, id)
+		}
+	}
+	return owners, true
+}
+
+// ExtractPostDetailOwners parses only the top-level user_id field from a cached post-detail JSON body
+// once on L2->L1 backfill so authenticated non-owner readers hit the precompressed L1 fast path.
+func ExtractPostDetailOwners(body []byte) ([]uuid.UUID, bool) {
+	var parsed struct {
+		UserID *string `json:"user_id"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, false
+	}
+	if parsed.UserID == nil || *parsed.UserID == "" {
+		return nil, true
+	}
+	id, err := uuid.Parse(*parsed.UserID)
+	if err != nil || id == uuid.Nil {
+		return nil, true
+	}
+	return []uuid.UUID{id}, true
 }

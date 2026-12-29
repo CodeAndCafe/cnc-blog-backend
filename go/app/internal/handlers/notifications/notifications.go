@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -90,19 +91,36 @@ func listNotifications(w http.ResponseWriter, r *http.Request, st *state.AppStat
 	}
 
 	ctx := r.Context()
-	docs, appErr := notification.ListForRecipient(ctx, st.DB, authUser.ID, limit)
-	if appErr != nil {
-		appErr.WriteResponse(w)
+	var (
+		docs        []notification.NotificationDoc
+		listErr     *apperr.AppError
+		unreadCount uint64
+		unreadErr   *apperr.AppError
+		wg          sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var ok bool
+		unreadCount, ok = redisclient.GetUint64(ctx, st.Redis, redisclient.KeyNotifUnread(authUser.ID))
+		if !ok {
+			unreadCount, unreadErr = notification.CountUnread(ctx, st.DB, authUser.ID)
+			if unreadErr == nil {
+				redisclient.SetUint64(ctx, st.Redis, redisclient.KeyNotifUnread(authUser.ID), unreadCount, redisclient.TTLUnread)
+			}
+		}
+	}()
+
+	docs, listErr = notification.ListForRecipient(ctx, st.DB, authUser.ID, limit)
+	wg.Wait()
+
+	if listErr != nil {
+		listErr.WriteResponse(w)
 		return
 	}
-	unreadCount, ok := redisclient.GetUint64(ctx, st.Redis, redisclient.KeyNotifUnread(authUser.ID))
-	if !ok {
-		unreadCount, appErr = notification.CountUnread(ctx, st.DB, authUser.ID)
-		if appErr != nil {
-			appErr.WriteResponse(w)
-			return
-		}
-		redisclient.SetUint64(ctx, st.Redis, redisclient.KeyNotifUnread(authUser.ID), unreadCount, redisclient.TTLUnread)
+	if unreadErr != nil {
+		unreadErr.WriteResponse(w)
+		return
 	}
 	views := make([]notification.NotificationViewJSON, 0, len(docs))
 	for i := range docs {
@@ -215,7 +233,7 @@ func streamNotifications(w http.ResponseWriter, r *http.Request, st *state.AppSt
 
 	ctx := r.Context()
 	// Subscribe BEFORE querying unread_count to match Rust ordering and avoid missing events.
-	sub := st.Realtime.SubscribeNotifications()
+	sub := st.Realtime.SubscribeNotificationsForUser(authUser.ID)
 	defer sub.Close()
 	unreadCount, ok := redisclient.GetUint64(ctx, st.Redis, redisclient.KeyNotifUnread(authUser.ID))
 	if !ok {

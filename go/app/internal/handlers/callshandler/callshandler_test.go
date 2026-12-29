@@ -483,3 +483,41 @@ func TestWebhookParticipantLeftVsExplicitLeaveHandlerOutcomes(t *testing.T) {
 		t.Errorf("expected (ended, completed, true), got (%q, %q, %v)", s, r, fin)
 	}
 }
+
+func TestCallReaperActivityTrackingWakesOnlyOnCallEvents(t *testing.T) {
+	hub := realtime.NewRealtimeHub()
+	uid := base.GenerateUUID()
+	startSeq := hub.CallActivitySeq()
+
+	// Normal chat message must NOT wake idle call reaper.
+	hub.PublishChat(realtime.ChatStreamEvent{
+		RecipientUserID: uid,
+		Kind:            "message_created",
+	})
+	if hub.CallActivitySeq() != startSeq {
+		t.Fatalf("message_created should not increment CallActivitySeq: got %d, want %d", hub.CallActivitySeq(), startSeq)
+	}
+
+	// call_started / call_updated MUST increment CallActivitySeq.
+	hub.PublishChat(realtime.ChatStreamEvent{
+		RecipientUserID: uid,
+		Kind:            "call_started",
+	})
+	if hub.CallActivitySeq() != startSeq+1 {
+		t.Fatalf("call_started should increment CallActivitySeq: got %d, want %d", hub.CallActivitySeq(), startSeq+1)
+	}
+	hub.PublishChat(realtime.ChatStreamEvent{
+		RecipientUserID: uid,
+		Kind:            "call_updated",
+	})
+	if hub.CallActivitySeq() != startSeq+2 {
+		t.Fatalf("call_updated should increment CallActivitySeq: got %d, want %d", hub.CallActivitySeq(), startSeq+2)
+	}
+
+	// Webhook activity sequence also advances cleanly.
+	beforeWH := webhookCallActivitySeq.Load()
+	markWebhookCallActivity()
+	if webhookCallActivitySeq.Load() != beforeWH+1 {
+		t.Fatal("expected markWebhookCallActivity to increment webhookCallActivitySeq")
+	}
+}

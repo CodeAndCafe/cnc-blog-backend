@@ -306,3 +306,96 @@ func TestEmailVerificationLifecycleSearchDirectoryAndAntiSquatting(t *testing.T)
 		t.Fatalf("pending verification token must be invalidated after SSO upgrade: (%+v, %v)", got, appErr)
 	}
 }
+
+func TestSearchDirectoryOmitsPasswordAndUpdateProfileSyncLivePostgreSQL(t *testing.T) {
+	pool := openIsolatedUserSchemaPool(t)
+	ctx := context.Background()
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	verifiedAt := now.Add(-time.Hour)
+	pwHash := "$2b$10$supersecretbcrypthashvalue"
+	local := "local"
+	avatarOld := "https://example.com/old.png"
+	avatarNew := "https://example.com/new.png"
+
+	viewer := UserDoc{
+		ID:              base.GenerateUUID(),
+		Username:        "dir_viewer",
+		Email:           "dir_viewer@example.com",
+		Password:        &pwHash,
+		FullName:        "Dir Viewer",
+		AuthProvider:    &local,
+		EmailVerified:   true,
+		EmailVerifiedAt: &verifiedAt,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	if appErr := viewer.Insert(ctx, pool); appErr != nil {
+		t.Fatalf("insert viewer: %v", appErr)
+	}
+
+	peer := UserDoc{
+		ID:              base.GenerateUUID(),
+		Username:        "trgm_alice",
+		Email:           "trgm_alice@example.com",
+		Password:        &pwHash,
+		FullName:        "Alice Nguyen",
+		AvatarImageURL:  &avatarOld,
+		AuthProvider:    &local,
+		EmailVerified:   true,
+		EmailVerifiedAt: &verifiedAt,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	if appErr := peer.Insert(ctx, pool); appErr != nil {
+		t.Fatalf("insert peer: %v", appErr)
+	}
+
+	// SearchDirectory must NOT return bcrypt password hash.
+	q := "alice"
+	found, appErr := SearchDirectory(ctx, pool, viewer.ID, &q, 20)
+	if appErr != nil || len(found) != 1 || found[0].ID != peer.ID {
+		t.Fatalf("SearchDirectory(%q) = (%+v, %v)", q, found, appErr)
+	}
+	if found[0].Password != nil {
+		t.Fatalf("SearchDirectory leaked password hash: %v", *found[0].Password)
+	}
+
+	// Seed a chat_messages and interviews row for peer with old profile fields.
+	convID := base.GenerateUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO chat_conversations (id, kind, title, creator_id) VALUES ($1, 'group', 'SyncGrp', $2)`, convID, peer.ID); err != nil {
+		t.Fatalf("seed conv: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO chat_messages (conversation_id, sender_id, sender_username, sender_full_name, sender_avatar_url, content) VALUES ($1, $2, $3, 'Alice Nguyen', $4, 'hi')`, convID, peer.ID, peer.Username, avatarOld); err != nil {
+		t.Fatalf("seed msg: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO interviews (user_id, author_username, author_full_name, author_avatar_url, company, role, content, slug) VALUES ($1, $2, 'Alice Nguyen', $3, 'CNC', 'Go', 'Great', 'sync-iv-1')`, peer.ID, peer.Username, avatarOld); err != nil {
+		t.Fatalf("seed interview: %v", err)
+	}
+
+	// No-op UpdateProfileSyncClient (same fullName & avatar) succeeds cleanly without modifying denormalized snapshots.
+	sameName := "Alice Nguyen"
+	if appErr := UpdateProfileSyncClient(ctx, pool, peer.ID, &sameName, &avatarOld); appErr != nil {
+		t.Fatalf("no-op UpdateProfileSyncClient: %v", appErr)
+	}
+
+	// Real update propagates both name and avatar across tables.
+	newName := "Alice Tran"
+	if appErr := UpdateProfileSyncClient(ctx, pool, peer.ID, &newName, &avatarNew); appErr != nil {
+		t.Fatalf("real UpdateProfileSyncClient: %v", appErr)
+	}
+
+	var msgName, msgAvatar, ivName, ivAvatar string
+	if err := pool.QueryRow(ctx, `SELECT sender_full_name, sender_avatar_url FROM chat_messages WHERE sender_id = $1`, peer.ID).Scan(&msgName, &msgAvatar); err != nil {
+		t.Fatalf("query chat_messages: %v", err)
+	}
+	if msgName != newName || msgAvatar != avatarNew {
+		t.Fatalf("chat_messages sync = (%q, %q), want (%q, %q)", msgName, msgAvatar, newName, avatarNew)
+	}
+	if err := pool.QueryRow(ctx, `SELECT author_full_name, author_avatar_url FROM interviews WHERE user_id = $1`, peer.ID).Scan(&ivName, &ivAvatar); err != nil {
+		t.Fatalf("query interviews: %v", err)
+	}
+	if ivName != newName || ivAvatar != avatarNew {
+		t.Fatalf("interviews sync = (%q, %q), want (%q, %q)", ivName, ivAvatar, newName, avatarNew)
+	}
+}

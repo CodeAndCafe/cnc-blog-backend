@@ -143,24 +143,42 @@ func uploadImage(w http.ResponseWriter, r *http.Request, st *state.AppState) *ap
 			}
 
 			declaredCT := part.Header.Get("Content-Type")
-			data, appErr := readBoundedPart(part, MaxBlogImageUploadBytes)
-			_ = part.Close()
-			if appErr != nil {
-				return appErr
-			}
-
-			contentType := SniffOrFallbackContentType(data, declaredCT, originalName)
 			if isAvatarUpload(r, originalName, formPurpose) {
+				data, appErr := readBoundedPart(part, MaxBlogImageUploadBytes)
+				_ = part.Close()
+				if appErr != nil {
+					return appErr
+				}
+				contentType := SniffOrFallbackContentType(data, declaredCT, originalName)
 				if capped, cappedCT, cappedExt, resized := media.CapAvatarUpload(data, media.MaxAvatarUploadDimension); resized {
 					data = capped
 					contentType = cappedCT
 					originalName = replaceFilenameExt(originalName, cappedExt)
 				}
+				nowMs := time.Now().UnixMilli()
+				key := fmt.Sprintf("blog/images/%d-%s", nowMs, originalName)
+
+				if putErr := st.S3.PutObjectWithCacheControl(r.Context(), st.S3.BlogBucket(), key, data, contentType, s3pkg.CacheControlImmutable); putErr != nil {
+					return apperr.Internal(putErr.Error())
+				}
+				uploadedKey = key
+				continue
 			}
+
+			tmpFile, sniffHead, size, streamErr := streamBoundedPartToTempFile(part, MaxBlogImageUploadBytes)
+			_ = part.Close()
+			if streamErr != nil {
+				return streamErr
+			}
+			tmpPath := tmpFile.Name()
+			contentType := SniffOrFallbackContentType(sniffHead, declaredCT, originalName)
 			nowMs := time.Now().UnixMilli()
 			key := fmt.Sprintf("blog/images/%d-%s", nowMs, originalName)
 
-			if putErr := st.S3.PutObjectWithCacheControl(r.Context(), st.S3.BlogBucket(), key, data, contentType, s3pkg.CacheControlImmutable); putErr != nil {
+			putErr := st.S3.PutObjectReaderWithCacheControl(r.Context(), st.S3.BlogBucket(), key, tmpFile, size, contentType, s3pkg.CacheControlImmutable)
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			if putErr != nil {
 				return apperr.Internal(putErr.Error())
 			}
 
@@ -302,6 +320,61 @@ func parsePartDisposition(part *multipart.Part) (fieldName, rawFileName string, 
 	fieldName = params["name"]
 	rawFileName, hasFileName = params["filename"]
 	return fieldName, rawFileName, hasFileName
+}
+
+func streamBoundedPartToTempFile(r io.Reader, limit int64) (*os.File, []byte, int64, *apperr.AppError) {
+	tmpFile, err := os.CreateTemp("", "cnc-blog-upload-*")
+	if err != nil {
+		return nil, nil, 0, apperr.Internal(err.Error())
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}
+
+	writer := bufio.NewWriterSize(tmpFile, uploadChunkBytes)
+	chunk := make([]byte, uploadChunkBytes)
+	sniff := make([]byte, 0, 512)
+	var total int64
+
+	for {
+		n, readErr := r.Read(chunk)
+		if n > 0 {
+			if total+int64(n) > limit {
+				cleanup()
+				return nil, nil, 0, apperr.PayloadTooLarge("Uploaded image exceeds 20 MB limit")
+			}
+			if len(sniff) < 512 {
+				need := 512 - len(sniff)
+				if n < need {
+					need = n
+				}
+				sniff = append(sniff, chunk[:need]...)
+			}
+			if _, wErr := writer.Write(chunk[:n]); wErr != nil {
+				cleanup()
+				return nil, nil, 0, apperr.Internal(wErr.Error())
+			}
+			total += int64(n)
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			cleanup()
+			return nil, nil, 0, multipartReadError(readErr)
+		}
+	}
+	if err := writer.Flush(); err != nil {
+		cleanup()
+		return nil, nil, 0, apperr.Internal(err.Error())
+	}
+	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return nil, nil, 0, apperr.Internal(err.Error())
+	}
+	return tmpFile, sniff, total, nil
 }
 
 func readBoundedPart(r io.Reader, limit int) ([]byte, *apperr.AppError) {

@@ -641,35 +641,69 @@ func InsertMessageWithAttachmentsAndTouchConversationClient(
 		return nil, nil, nil, apperr.Internal(err.Error())
 	}
 
-	attSQL := "INSERT INTO chat_attachments ( " +
-		"id, conversation_id, message_id, uploader_id, storage_backend, storage_bucket, " +
-		"storage_key, file_name, mime_type, size_bytes, kind, created_at " +
-		") VALUES ( " +
-		"$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, clock_timestamp() " +
-		") " +
-		"RETURNING " + attachmentSelectColumns
 	insertedAttachments := make([]ChatAttachmentDoc, 0, len(attachments))
-	for i := range attachments {
-		att := &attachments[i]
-		attDoc, err := scanAttachmentRow(tx.QueryRow(
+	if len(attachments) > 0 {
+		attIDs := make([]uuid.UUID, len(attachments))
+		backends := make([]string, len(attachments))
+		buckets := make([]string, len(attachments))
+		keys := make([]string, len(attachments))
+		fileNames := make([]string, len(attachments))
+		mimeTypes := make([]string, len(attachments))
+		sizeBytes := make([]int64, len(attachments))
+		kinds := make([]string, len(attachments))
+		for i := range attachments {
+			att := &attachments[i]
+			attIDs[i] = att.ID
+			backends[i] = att.StorageBackend
+			buckets[i] = att.StorageBucket
+			keys[i] = att.StorageKey
+			fileNames[i] = att.FileName
+			mimeTypes[i] = att.MimeType
+			sizeBytes[i] = att.SizeBytes
+			kinds[i] = att.Kind
+		}
+
+		attSQL := "INSERT INTO chat_attachments ( " +
+			"id, conversation_id, message_id, uploader_id, storage_backend, storage_bucket, " +
+			"storage_key, file_name, mime_type, size_bytes, kind, created_at " +
+			") " +
+			"SELECT a.id, $1, $2, $3, a.storage_backend, a.storage_bucket, " +
+			"a.storage_key, a.file_name, a.mime_type, a.size_bytes, a.kind, clock_timestamp() " +
+			"FROM unnest($4::uuid[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[], $10::bigint[], $11::text[]) " +
+			"WITH ORDINALITY AS a(id, storage_backend, storage_bucket, storage_key, file_name, mime_type, size_bytes, kind, ord) " +
+			"ORDER BY a.ord ASC " +
+			"RETURNING " + attachmentSelectColumns
+		attRows, err := tx.Query(
 			ctx,
 			attSQL,
-			att.ID,
 			conversationID,
 			doc.ID,
 			sender.ID,
-			att.StorageBackend,
-			att.StorageBucket,
-			att.StorageKey,
-			att.FileName,
-			att.MimeType,
-			att.SizeBytes,
-			att.Kind,
-		))
+			attIDs,
+			backends,
+			buckets,
+			keys,
+			fileNames,
+			mimeTypes,
+			sizeBytes,
+			kinds,
+		)
 		if err != nil {
 			return nil, nil, nil, apperr.Internal(err.Error())
 		}
-		insertedAttachments = append(insertedAttachments, *attDoc)
+		for attRows.Next() {
+			attDoc, scanErr := scanAttachmentRow(attRows)
+			if scanErr != nil {
+				attRows.Close()
+				return nil, nil, nil, apperr.Internal(scanErr.Error())
+			}
+			insertedAttachments = append(insertedAttachments, *attDoc)
+		}
+		if err := attRows.Err(); err != nil {
+			attRows.Close()
+			return nil, nil, nil, apperr.Internal(err.Error())
+		}
+		attRows.Close()
 	}
 
 	updateConvSQL := "UPDATE chat_conversations " +

@@ -30,6 +30,7 @@ const (
 	s3RequestTimeout      = 120 * time.Second
 	S3UserAgent           = "cnc-blog-api/1.0"
 	awsEmptySHA256        = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	UnsignedPayloadHash   = "UNSIGNED-PAYLOAD"
 	CacheControlImmutable = "public, max-age=31536000, immutable"
 )
 
@@ -203,10 +204,29 @@ func SignS3RequestWithCacheControl(
 	cacheControl *string,
 	now time.Time,
 ) SignedS3Headers {
+	return SignS3RequestWithPayloadHash(
+		cfg, hostHeader, basePath, method, bucket, key,
+		sha256Hex(payload), contentType, cacheControl, now,
+	)
+}
+
+// SignS3RequestWithPayloadHash computes AWS SigV4 headers using an explicit x-amz-content-sha256
+// value (either a hex SHA-256 digest or UnsignedPayloadHash for streaming uploads).
+// Excludes user-agent from SignedHeaders intentionally.
+func SignS3RequestWithPayloadHash(
+	cfg *config.S3Config,
+	hostHeader, basePath, method, bucket, key string,
+	payloadHash string,
+	contentType *string,
+	cacheControl *string,
+	now time.Time,
+) SignedS3Headers {
 	utcNow := now.UTC()
 	amzDate := utcNow.Format("20060102T150405Z")
 	dateStamp := utcNow.Format("20060102")
-	payloadHash := sha256Hex(payload)
+	if payloadHash == "" {
+		payloadHash = awsEmptySHA256
+	}
 	canonicalURI := BuildPathStyleURI(basePath, bucket, key)
 	trimmedEndpoint := strings.TrimRight(cfg.Endpoint, "/")
 	origin := strings.TrimSuffix(trimmedEndpoint, basePath)
@@ -403,6 +423,61 @@ func (c *S3Client) PutObjectWithCacheControl(ctx context.Context, bucket, key st
 		return fmt.Errorf("S3 PUT request failed: %w", err)
 	}
 	req.ContentLength = int64(len(body))
+	req.Header.Set("Content-Type", contentType)
+	if ccPtr != nil {
+		req.Header.Set("Cache-Control", *ccPtr)
+	}
+	req.Header.Set("x-amz-content-sha256", signed.PayloadHash)
+	req.Header.Set("x-amz-date", signed.AmzDate)
+	req.Header.Set("Authorization", signed.Authorization)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("S3 PUT request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("S3 PUT returned HTTP %s: %s", resp.Status, readErrorSnippet(resp.Body))
+	}
+	return nil
+}
+
+// PutObjectReaderWithCacheControl streams an object from an io.ReadSeeker via SigV4-signed
+// path-style PUT /{bucket}/{key} using UNSIGNED-PAYLOAD so large files never buffer in RAM.
+func (c *S3Client) PutObjectReaderWithCacheControl(
+	ctx context.Context,
+	bucket, key string,
+	body io.ReadSeeker,
+	size int64,
+	contentType, cacheControl string,
+) error {
+	if body == nil {
+		return c.PutObjectWithCacheControl(ctx, bucket, key, nil, contentType, cacheControl)
+	}
+	if _, err := body.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("S3 PUT seek failed: %w", err)
+	}
+	var ccPtr *string
+	if trimmedCC := strings.TrimSpace(cacheControl); trimmedCC != "" {
+		ccPtr = &trimmedCC
+	}
+	signed := SignS3RequestWithPayloadHash(
+		&c.config, c.hostHeader, c.basePath,
+		http.MethodPut, bucket, key,
+		UnsignedPayloadHash, &contentType, ccPtr, time.Now(),
+	)
+	req, err := newRawRequest(ctx, http.MethodPut, signed.URL, signed.Host, io.NopCloser(body))
+	if err != nil {
+		return fmt.Errorf("S3 PUT request failed: %w", err)
+	}
+	req.ContentLength = size
+	req.GetBody = func() (io.ReadCloser, error) {
+		if _, sErr := body.Seek(0, io.SeekStart); sErr != nil {
+			return nil, sErr
+		}
+		return io.NopCloser(body), nil
+	}
 	req.Header.Set("Content-Type", contentType)
 	if ccPtr != nil {
 		req.Header.Set("Cache-Control", *ccPtr)

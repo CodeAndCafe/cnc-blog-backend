@@ -284,7 +284,7 @@ func serveMediaImage(
 			srcBytes = raw
 		}
 
-		transformed, tErr := media.TransformImage(srcBytes, targetW, quality, acceptWebP)
+		transformed, tErr := media.TransformImageContext(sfCtx, srcBytes, targetW, quality, acceptWebP)
 		if tErr != nil {
 			if errors.Is(tErr, media.ErrImageTooLarge) {
 				return media.CachedVariant{}, apperr.PayloadTooLarge("Source image exceeds maximum dimensions")

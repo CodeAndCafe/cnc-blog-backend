@@ -7,6 +7,8 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -67,9 +69,34 @@ func NewChatBridge() callshandler.ChatBridge {
 
 // routeGroup pairs a per-group Go 1.22+ ServeMux with its wrapped http.Handler.
 type routeGroup struct {
-	name    string
-	mux     *http.ServeMux
-	handler http.Handler
+	name          string
+	mux           *http.ServeMux
+	handler       http.Handler
+	directHandler http.Handler
+	wrapStatic    func(http.Handler) http.Handler
+}
+
+// bodyLimitIfHasBody avoids allocating http.MaxBytesReader on empty-body GET/HEAD requests.
+func bodyLimitIfHasBody(maxBytes int64) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if maxBytes > 0 && r.Body != nil && r.Body != http.NoBody {
+				r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+type cachedPatternTarget struct {
+	group         *routeGroup
+	staticHandler http.Handler
+}
+
+var methodProbeWriterPool = sync.Pool{
+	New: func() any {
+		return &methodProbeWriter{header: make(http.Header, 4)}
+	},
 }
 
 // BuildAppHandler composes all 10 handler packages and middleware groups into an http.Handler
@@ -133,47 +160,81 @@ func buildAppHandlerWithGroups(st *state.AppState) ([]routeGroup, http.Handler) 
 	// Per-group middleware stacks matching rust/app/src/units/util.rs:38-89.
 	// Note: in Axum/Tower, later .layer() calls wrap earlier ones, so RequestDecompression runs outermost,
 	// then BodyLimit on the decompressed body, then Compression around the response.
-	jsonHandler := middleware.RequestDecompressionMiddleware(
-		middleware.BodyLimitMiddleware(middleware.JSONBodyLimitBytes)(
-			middleware.CompressionMiddleware(middleware.WrapServeMux(jsonMux)),
-		),
-	)
-	sseHandler := middleware.WrapServeMux(sseMux)
-	downloadHandler := middleware.WrapServeMux(downloadMux)
-	richHandler := middleware.RequestDecompressionMiddleware(
-		middleware.BodyLimitMiddleware(middleware.RichContentBodyLimitBytes)(
-			middleware.CompressionMiddleware(middleware.WrapServeMux(richMux)),
-		),
-	)
-	uploadHandler := middleware.WrapServeMux(uploadMux)
-	webhookHandler := middleware.BodyLimitMiddleware(middleware.LiveKitWebhookBodyLimitBytes)(
-		middleware.WrapServeMux(webhookMux),
-	)
-
-	groups := []routeGroup{
-		{name: "json_api_routes", mux: jsonMux, handler: jsonHandler},
-		{name: "rich_content_routes", mux: richMux, handler: richHandler},
-		{name: "sse_routes", mux: sseMux, handler: sseHandler},
-		{name: "download_routes", mux: downloadMux, handler: downloadHandler},
-		{name: "upload_routes", mux: uploadMux, handler: uploadHandler},
-		{name: "webhook_routes", mux: webhookMux, handler: webhookHandler},
+	wrapJSON := func(inner http.Handler) http.Handler {
+		return middleware.RequestDecompressionMiddleware(
+			bodyLimitIfHasBody(middleware.JSONBodyLimitBytes)(
+				middleware.CompressionMiddleware(inner),
+			),
+		)
+	}
+	wrapRich := func(inner http.Handler) http.Handler {
+		return middleware.RequestDecompressionMiddleware(
+			bodyLimitIfHasBody(middleware.RichContentBodyLimitBytes)(
+				middleware.CompressionMiddleware(inner),
+			),
+		)
+	}
+	wrapIdentity := func(inner http.Handler) http.Handler { return inner }
+	wrapWebhook := func(inner http.Handler) http.Handler {
+		return bodyLimitIfHasBody(middleware.LiveKitWebhookBodyLimitBytes)(inner)
 	}
 
-	// Dispatch each request to the matching group's wrapped handler, falling through to Express 404 HTML.
-	// Guard against Go ServeMux's automatic 301 clean-path redirects on "//", "/./", or "/../" segments.
-	// When no group matches the (method, path) pair, probe combinedMux to preserve Axum's Allow header
-	// (e.g. POST /health -> 404 HTML with Allow: GET,HEAD) on method-not-allowed fallbacks.
+	jsonHandler := wrapJSON(middleware.WrapServeMux(jsonMux))
+	sseHandler := middleware.WrapServeMux(sseMux)
+	downloadHandler := middleware.WrapServeMux(downloadMux)
+	richHandler := wrapRich(middleware.WrapServeMux(richMux))
+	uploadHandler := middleware.WrapServeMux(uploadMux)
+	webhookHandler := wrapWebhook(middleware.WrapServeMux(webhookMux))
+
+	groups := []routeGroup{
+		{name: "json_api_routes", mux: jsonMux, handler: jsonHandler, directHandler: wrapJSON(jsonMux), wrapStatic: wrapJSON},
+		{name: "rich_content_routes", mux: richMux, handler: richHandler, directHandler: wrapRich(richMux), wrapStatic: wrapRich},
+		{name: "sse_routes", mux: sseMux, handler: sseHandler, directHandler: sseMux, wrapStatic: wrapIdentity},
+		{name: "download_routes", mux: downloadMux, handler: downloadHandler, directHandler: downloadMux, wrapStatic: wrapIdentity},
+		{name: "upload_routes", mux: uploadMux, handler: uploadHandler, directHandler: uploadMux, wrapStatic: wrapIdentity},
+		{name: "webhook_routes", mux: webhookMux, handler: webhookHandler, directHandler: wrapWebhook(webhookMux), wrapStatic: wrapWebhook},
+	}
+
+	// Single-mux dispatch cache: combinedMux.Handler(r) resolves any request in 1 ServeMux lookup.
+	// Static patterns (no '{') invoke their pre-wrapped handler directly with 0 secondary mux lookups;
+	// parameterized patterns invoke directHandler (bypassing WrapServeMux) so r.PathValue is populated;
+	// unmatched 404/405 routes probe the already-resolved handler once instead of scanning 7 muxes.
+	var patternCache sync.Map // map[string]cachedPatternTarget
+
 	loggedDispatch := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if hasServeMuxRedirectPath(r.URL.Path) {
 			middleware.ExpressNotFoundHandler(w, r)
 			return
 		}
-		if g := matchGroup(groups, r); g != nil {
-			g.handler.ServeHTTP(w, r)
+		h, pattern := combinedMux.Handler(r)
+		if pattern == "" {
+			if allow := probeMethodNotAllowedAllowHandler(h, r); allow != "" {
+				w.Header().Set("Allow", allow)
+			}
+			middleware.ExpressNotFoundHandler(w, r)
 			return
 		}
-		if allow := probeMethodNotAllowedAllow(combinedMux, r); allow != "" {
-			w.Header().Set("Allow", allow)
+		if cached, ok := patternCache.Load(pattern); ok {
+			target := cached.(cachedPatternTarget)
+			if target.staticHandler != nil {
+				target.staticHandler.ServeHTTP(w, r)
+				return
+			}
+			target.group.directHandler.ServeHTTP(w, r)
+			return
+		}
+		if g := matchGroup(groups, r); g != nil {
+			target := cachedPatternTarget{group: g}
+			if !strings.ContainsRune(pattern, '{') {
+				target.staticHandler = g.wrapStatic(h)
+			}
+			patternCache.Store(pattern, target)
+			if target.staticHandler != nil {
+				target.staticHandler.ServeHTTP(w, r)
+				return
+			}
+			g.directHandler.ServeHTTP(w, r)
+			return
 		}
 		middleware.ExpressNotFoundHandler(w, r)
 	})
@@ -257,20 +318,23 @@ func (w *methodProbeWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// probeMethodNotAllowedAllow checks whether combinedMux rejects r with 405 Method Not Allowed
-// and returns the space-stripped Allow header value (e.g. "GET,HEAD") matching Axum's
-// method_not_allowed_fallback parity.
-func probeMethodNotAllowedAllow(mux *http.ServeMux, r *http.Request) string {
-	h, pattern := mux.Handler(r)
-	if pattern != "" || h == nil {
+// probeMethodNotAllowedAllowHandler checks whether an unmatched ServeMux handler rejects r with
+// 405 Method Not Allowed and returns the space-stripped Allow header value (e.g. "GET,HEAD").
+func probeMethodNotAllowedAllowHandler(h http.Handler, r *http.Request) string {
+	if h == nil {
 		return ""
 	}
-	probe := &methodProbeWriter{}
+	probe := methodProbeWriterPool.Get().(*methodProbeWriter)
+	clear(probe.header)
+	probe.status = 0
 	h.ServeHTTP(probe, r)
-	if probe.status != http.StatusMethodNotAllowed {
-		return ""
+	status := probe.status
+	allow := ""
+	if status == http.StatusMethodNotAllowed {
+		allow = probe.header.Get("Allow")
 	}
-	allow := probe.Header().Get("Allow")
+	clear(probe.header)
+	methodProbeWriterPool.Put(probe)
 	if allow == "" {
 		return ""
 	}
@@ -299,12 +363,49 @@ func InitExpressApp(ctx context.Context) (*middleware.ExpressApp, *state.AppStat
 		return nil, nil, nil, err
 	}
 	if st.Redis != nil {
-		st.Realtime.StartRedisBridge(ctx, st.Redis)
 		rc := st.Redis
+		hub := st.Realtime
+		middleware.ResetRevokedJTICache()
+
+		syncRevokedJTIs := func(syncParent context.Context) {
+			if syncParent == nil {
+				syncParent = context.Background()
+			}
+			scanCtx, cancel := context.WithTimeout(syncParent, 2*time.Second)
+			defer cancel()
+			keys, ok := redisclient.ScanKeysWithTTL(scanCtx, rc, redisclient.KeyJWTRevokedPrefix+"*", 50_000)
+			if !ok {
+				middleware.SetRevokedJTISynced(false)
+				return
+			}
+			now := time.Now()
+			snapshot := make(map[string]int64, len(keys))
+			for k, ttl := range keys {
+				jti := strings.TrimPrefix(k, redisclient.KeyJWTRevokedPrefix)
+				if jti != "" && ttl > 0 {
+					snapshot[jti] = now.Add(ttl).Unix()
+				}
+			}
+			middleware.LoadRevokedJTIs(snapshot)
+		}
+
+		hub.RegisterJWTRevoker(func(ev realtime.JWTRevocationEvent) {
+			middleware.MarkJTIRevoked(ev.Jti, ev.ExpUnix)
+		})
+		hub.RegisterPubSubReconnectHook(func() {
+			go syncRevokedJTIs(ctx)
+		})
+		hub.StartRedisBridge(ctx, rc)
+		syncRevokedJTIs(ctx)
+
 		middleware.SetTokenRevocationChecker(func(checkCtx context.Context, jti string) bool {
+			if middleware.IsRevokedJTISynced() && hub.IsPubSubConnected() {
+				return false
+			}
 			return redisclient.Exists(checkCtx, rc, redisclient.KeyJWTRevoked(jti))
 		})
 	} else {
+		middleware.ResetRevokedJTICache()
 		middleware.SetTokenRevocationChecker(nil)
 	}
 	bridge := NewChatBridge()

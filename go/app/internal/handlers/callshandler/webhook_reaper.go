@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,6 +26,13 @@ import (
 )
 
 type webhookActionKind int
+
+var webhookCallActivitySeq atomic.Uint64
+
+// markWebhookCallActivity records live call webhook activity so idle reapers resume PG sweeps.
+func markWebhookCallActivity() {
+	webhookCallActivitySeq.Add(1)
+}
 
 const (
 	webhookActionParticipantJoined webhookActionKind = iota + 1
@@ -174,6 +182,7 @@ func livekitWebhook(w http.ResponseWriter, r *http.Request, st *state.AppState, 
 
 	switch action.kind {
 	case webhookActionParticipantJoined:
+		markWebhookCallActivity()
 		isMember, appErr := chat.IsMemberClient(ctx, conn, conv.ID, action.userID)
 		if appErr != nil {
 			appErr.WriteResponse(w)
@@ -195,6 +204,7 @@ func livekitWebhook(w http.ResponseWriter, r *http.Request, st *state.AppState, 
 			}
 		}
 	case webhookActionParticipantLeft:
+		markWebhookCallActivity()
 		outcome, appErr := call.LeaveClient(ctx, conn, callDoc.ID, conv.Kind, action.userID, call.CallLeaveWebhook)
 		if appErr != nil {
 			appErr.WriteResponse(w)
@@ -227,8 +237,15 @@ func livekitWebhook(w http.ResponseWriter, r *http.Request, st *state.AppState, 
 
 // reapStaleCalls sweeps stale ringing calls (>45s -> missed / timeout) and zombie empty active calls (>120s -> ended / empty_timeout).
 func reapStaleCalls(ctx context.Context, st *state.AppState, bridge ChatBridge) {
+	_ = reapStaleCallsCheckLive(ctx, st, bridge)
+}
+
+// reapStaleCallsCheckLive executes one stale-call sweep and reports whether any live
+// (ringing or active) calls remain in PostgreSQL (returning true conservatively on errors
+// or lock contention so the reaper never misses a live call).
+func reapStaleCallsCheckLive(ctx context.Context, st *state.AppState, bridge ChatBridge) bool {
 	if st == nil || st.DB == nil {
-		return
+		return false
 	}
 	owner := ""
 	if st.Realtime != nil {
@@ -239,31 +256,31 @@ func reapStaleCalls(ctx context.Context, st *state.AppState, bridge ChatBridge) 
 	}
 	release, run := redisclient.AcquireLock(ctx, st.Redis, "call_reaper", owner, 12*time.Second)
 	if !run {
-		return
+		return true
 	}
 	defer release()
 
 	conn, err := db.AcquireWithTimeout(ctx, st.DB)
 	if err != nil {
 		slog.Warn("Call reaper failed to acquire DB connection", "error", err)
-		return
+		return true
 	}
 	defer conn.Release()
 
 	ringingIDs, appErr := call.ListStaleRingingIDsClient(ctx, conn, ringingTimeoutSecs)
 	if appErr != nil {
 		slog.Warn("Call reaper failed to query stale ringing calls", "error", appErr)
-	} else {
-		for _, callID := range ringingIDs {
-			finalized, reapErr := call.ReapStaleRingingClient(ctx, conn, callID, ringingTimeoutSecs)
-			if reapErr != nil {
-				slog.Warn("Call reaper failed to timeout ringing call", "call_id", callID.String(), "error", reapErr)
-				continue
-			}
-			if finalized != nil {
-				if conv, convErr := chat.FindConversationByIDClient(ctx, conn, finalized.ConversationID); convErr == nil && conv != nil {
-					_ = finalizeAndBroadcastCall(ctx, st, bridge, conn, conv, finalized, nil)
-				}
+		return true
+	}
+	for _, callID := range ringingIDs {
+		finalized, reapErr := call.ReapStaleRingingClient(ctx, conn, callID, ringingTimeoutSecs)
+		if reapErr != nil {
+			slog.Warn("Call reaper failed to timeout ringing call", "call_id", callID.String(), "error", reapErr)
+			continue
+		}
+		if finalized != nil {
+			if conv, convErr := chat.FindConversationByIDClient(ctx, conn, finalized.ConversationID); convErr == nil && conv != nil {
+				_ = finalizeAndBroadcastCall(ctx, st, bridge, conn, conv, finalized, nil)
 			}
 		}
 	}
@@ -271,25 +288,32 @@ func reapStaleCalls(ctx context.Context, st *state.AppState, bridge ChatBridge) 
 	emptyActiveIDs, appErr := call.ListStaleEmptyActiveIDsClient(ctx, conn, emptyActiveTimeoutSecs)
 	if appErr != nil {
 		slog.Warn("Call reaper failed to query empty active calls", "error", appErr)
-	} else {
-		for _, callID := range emptyActiveIDs {
-			finalized, reapErr := call.ReapStaleEmptyActiveClient(ctx, conn, callID, emptyActiveTimeoutSecs)
-			if reapErr != nil {
-				slog.Warn("Call reaper failed to close empty active call", "call_id", callID.String(), "error", reapErr)
-				continue
-			}
-			if finalized != nil {
-				if conv, convErr := chat.FindConversationByIDClient(ctx, conn, finalized.ConversationID); convErr == nil && conv != nil {
-					_ = finalizeAndBroadcastCall(ctx, st, bridge, conn, conv, finalized, nil)
-				}
+		return true
+	}
+	for _, callID := range emptyActiveIDs {
+		finalized, reapErr := call.ReapStaleEmptyActiveClient(ctx, conn, callID, emptyActiveTimeoutSecs)
+		if reapErr != nil {
+			slog.Warn("Call reaper failed to close empty active call", "call_id", callID.String(), "error", reapErr)
+			continue
+		}
+		if finalized != nil {
+			if conv, convErr := chat.FindConversationByIDClient(ctx, conn, finalized.ConversationID); convErr == nil && conv != nil {
+				_ = finalizeAndBroadcastCall(ctx, st, bridge, conn, conv, finalized, nil)
 			}
 		}
 	}
+
+	var hasLive bool
+	if qErr := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM chat_calls WHERE status IN ('ringing', 'active'))`).Scan(&hasLive); qErr != nil {
+		return true
+	}
+	return hasLive
 }
 
 // SpawnCallReaper starts the shutdown-aware background call reaper goroutine (15s interval,
-// 45s ringing timeout, 120s empty active timeout). Exits promptly on ctx cancellation or
-// st.Realtime.TriggerShutdown().
+// 45s ringing timeout, 120s empty active timeout). Skips PostgreSQL polling while 0 calls are active
+// and wakes immediately on any local or cross-instance call activity. Exits promptly on ctx
+// cancellation or st.Realtime.TriggerShutdown().
 func SpawnCallReaper(ctx context.Context, st *state.AppState, bridge ChatBridge) {
 	_ = spawnCallReaperWithDone(ctx, st, bridge)
 }
@@ -318,8 +342,16 @@ func spawnCallReaperWithDone(ctx context.Context, st *state.AppState, bridge Cha
 		if st == nil || isStopped() {
 			return
 		}
-		// Use a reset-after-sweep timer to match tokio::time::MissedTickBehavior::Delay
-		// with an initial delay of reaperInterval (15s).
+		// Perform one initial sweep after the first interval to catch any orphaned calls from
+		// before process startup; once PG confirms 0 live calls, skip idle sweeps until new
+		// local or Pub/Sub call activity arrives.
+		activeLikely := true
+		var lastRTSeq uint64
+		if st.Realtime != nil {
+			lastRTSeq = st.Realtime.CallActivitySeq()
+		}
+		lastWHSeq := webhookCallActivitySeq.Load()
+
 		timer := time.NewTimer(reaperInterval)
 		defer timer.Stop()
 
@@ -333,7 +365,26 @@ func spawnCallReaperWithDone(ctx context.Context, st *state.AppState, bridge Cha
 				if isStopped() {
 					return
 				}
-				runReapWithShutdown(ctx, shutdownCh, st, bridge)
+				var curRTSeq uint64
+				if st.Realtime != nil {
+					curRTSeq = st.Realtime.CallActivitySeq()
+				}
+				curWHSeq := webhookCallActivitySeq.Load()
+				if activeLikely || curRTSeq != lastRTSeq || curWHSeq != lastWHSeq {
+					lastRTSeq = curRTSeq
+					lastWHSeq = curWHSeq
+					stillLive := runReapWithShutdown(ctx, shutdownCh, st, bridge)
+					if stillLive {
+						activeLikely = true
+					} else {
+						var afterRTSeq uint64
+						if st.Realtime != nil {
+							afterRTSeq = st.Realtime.CallActivitySeq()
+						}
+						afterWHSeq := webhookCallActivitySeq.Load()
+						activeLikely = afterRTSeq != lastRTSeq || afterWHSeq != lastWHSeq
+					}
+				}
 				if isStopped() {
 					return
 				}
@@ -344,10 +395,9 @@ func spawnCallReaperWithDone(ctx context.Context, st *state.AppState, bridge Cha
 	return done
 }
 
-func runReapWithShutdown(ctx context.Context, shutdownCh <-chan struct{}, st *state.AppState, bridge ChatBridge) {
+func runReapWithShutdown(ctx context.Context, shutdownCh <-chan struct{}, st *state.AppState, bridge ChatBridge) bool {
 	if shutdownCh == nil {
-		reapStaleCalls(ctx, st, bridge)
-		return
+		return reapStaleCallsCheckLive(ctx, st, bridge)
 	}
 	reapCtx, cancel := context.WithCancel(ctx)
 	finished := make(chan struct{})
@@ -358,7 +408,8 @@ func runReapWithShutdown(ctx context.Context, shutdownCh <-chan struct{}, st *st
 		case <-finished:
 		}
 	}()
-	reapStaleCalls(reapCtx, st, bridge)
+	hasLive := reapStaleCallsCheckLive(reapCtx, st, bridge)
 	close(finished)
 	cancel()
+	return hasLive
 }

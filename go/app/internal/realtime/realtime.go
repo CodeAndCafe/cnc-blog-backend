@@ -14,8 +14,10 @@ import (
 )
 
 const (
-	// StreamChannelCapacity is the ring-buffer capacity per topic (matching Rust STREAM_CHANNEL_CAPACITY).
-	StreamChannelCapacity = 512
+	// StreamChannelCapacity is the ring-buffer capacity per subscriber channel.
+	// Partitioned per-user/per-post delivery ensures subscribers only receive their own events,
+	// keeping 1,000 concurrent SSE connections well below 25 MiB heap.
+	StreamChannelCapacity = 48
 
 	// SSEResyncEvent is the SSE event name emitted when a slow subscriber lags and should resync via REST.
 	SSEResyncEvent = "resync"
@@ -79,6 +81,12 @@ type PresenceStreamEvent struct {
 type CacheInvalidationEvent struct {
 	Scope string   `json:"scope"`
 	Keys  []string `json:"keys,omitempty"`
+}
+
+// JWTRevocationEvent notifies peer API instances of a newly revoked JWT jti and its expiration timestamp.
+type JWTRevocationEvent struct {
+	Jti     string `json:"jti"`
+	ExpUnix int64  `json:"expUnix"`
 }
 
 // Subscription delivers broadcast events for a single subscriber and signals lag if
@@ -165,20 +173,23 @@ func (s *Subscription[T]) push(ev T) {
 }
 
 type topic[T any] struct {
-	mu       sync.RWMutex
-	nextID   uint64
-	subs     map[uint64]*Subscription[T]
-	capacity int
+	mu         sync.RWMutex
+	nextID     uint64
+	global     map[uint64]*Subscription[T]
+	byKey      map[uuid.UUID]map[uint64]*Subscription[T]
+	totalCount atomic.Int64
+	capacity   int
 }
 
 func newTopic[T any](capacity int) *topic[T] {
 	return &topic[T]{
-		subs:     make(map[uint64]*Subscription[T]),
+		global:   make(map[uint64]*Subscription[T]),
+		byKey:    make(map[uuid.UUID]map[uint64]*Subscription[T]),
 		capacity: capacity,
 	}
 }
 
-func (t *topic[T]) subscribe() *Subscription[T] {
+func (t *topic[T]) subscribeGlobal() *Subscription[T] {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.nextID++
@@ -190,17 +201,87 @@ func (t *topic[T]) subscribe() *Subscription[T] {
 	}
 	sub.onClose = func() {
 		t.mu.Lock()
-		delete(t.subs, id)
+		if _, exists := t.global[id]; exists {
+			delete(t.global, id)
+			t.totalCount.Add(-1)
+		}
 		t.mu.Unlock()
 	}
-	t.subs[id] = sub
+	t.global[id] = sub
+	t.totalCount.Add(1)
 	return sub
 }
 
-func (t *topic[T]) publish(ev T) {
+func (t *topic[T]) subscribeKey(key uuid.UUID) *Subscription[T] {
+	if key == uuid.Nil {
+		return t.subscribeGlobal()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.nextID++
+	id := t.nextID
+	sub := &Subscription[T]{
+		events:   make(chan T, t.capacity),
+		notify:   make(chan struct{}, 1),
+		capacity: t.capacity,
+	}
+	bucket := t.byKey[key]
+	if bucket == nil {
+		bucket = make(map[uint64]*Subscription[T], 1)
+		t.byKey[key] = bucket
+	}
+	bucket[id] = sub
+	t.totalCount.Add(1)
+
+	sub.onClose = func() {
+		t.mu.Lock()
+		if b := t.byKey[key]; b != nil {
+			if _, exists := b[id]; exists {
+				delete(b, id)
+				t.totalCount.Add(-1)
+				if len(b) == 0 {
+					delete(t.byKey, key)
+				}
+			}
+		}
+		t.mu.Unlock()
+	}
+	return sub
+}
+
+func (t *topic[T]) publishKey(key uuid.UUID, ev T) {
+	if t.totalCount.Load() == 0 {
+		return
+	}
+	var stack [8]*Subscription[T]
 	t.mu.RLock()
-	subs := make([]*Subscription[T], 0, len(t.subs))
-	for _, sub := range t.subs {
+	keyBucket := t.byKey[key]
+	total := len(keyBucket) + len(t.global)
+	if total == 0 {
+		t.mu.RUnlock()
+		return
+	}
+	if total <= len(stack) {
+		n := 0
+		for _, sub := range keyBucket {
+			stack[n] = sub
+			n++
+		}
+		for _, sub := range t.global {
+			stack[n] = sub
+			n++
+		}
+		t.mu.RUnlock()
+		for i := 0; i < n; i++ {
+			stack[i].push(ev)
+		}
+		return
+	}
+	subs := make([]*Subscription[T], 0, total)
+	for _, sub := range keyBucket {
+		subs = append(subs, sub)
+	}
+	for _, sub := range t.global {
 		subs = append(subs, sub)
 	}
 	t.mu.RUnlock()
@@ -210,13 +291,14 @@ func (t *topic[T]) publish(ev T) {
 }
 
 func (t *topic[T]) count() int {
-	t.mu.RLock()
-	n := len(t.subs)
-	t.mu.RUnlock()
-	return n
+	n := t.totalCount.Load()
+	if n < 0 {
+		return 0
+	}
+	return int(n)
 }
 
-// RealtimeHub is the shared fan-out pub/sub hub injected into AppState.
+// RealtimeHub is the shared partitioned fan-out pub/sub hub injected into AppState.
 type RealtimeHub struct {
 	instanceID    string
 	comments      *topic[CommentStreamEvent]
@@ -224,20 +306,29 @@ type RealtimeHub struct {
 	chat          *topic[ChatStreamEvent]
 	presence      *topic[PresenceStreamEvent]
 
-	redis        *redisclient.Client
-	bridgeActive atomic.Bool
-	bridgeOnce   sync.Once
-	outbox       chan pubsubOutbound
+	redis           *redisclient.Client
+	bridgeActive    atomic.Bool
+	pubsubConnected atomic.Bool
+	bridgeOnce      sync.Once
+	outbox          chan pubsubOutbound
 
 	cacheInvMu   sync.RWMutex
 	cacheInvSubs []func(CacheInvalidationEvent)
+
+	jwtRevMu   sync.RWMutex
+	jwtRevSubs []func(JWTRevocationEvent)
+
+	reconnectMu   sync.RWMutex
+	reconnectSubs []func()
+
+	callActivitySeq atomic.Uint64
 
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{}
 	shuttingDown atomic.Bool
 }
 
-// NewRealtimeHub constructs a fresh broadcast hub with capacity 512 per channel.
+// NewRealtimeHub constructs a fresh partitioned broadcast hub.
 func NewRealtimeHub() *RealtimeHub {
 	instID := ""
 	if v7, err := uuid.NewV7(); err == nil {
@@ -273,39 +364,83 @@ func (h *RealtimeHub) IsShuttingDown() bool {
 	return h.shuttingDown.Load()
 }
 
-// PublishComment broadcasts a comment mutation event to all active subscribers.
+// IsPubSubConnected reports whether the Redis Pub/Sub subscriber loop is currently connected.
+func (h *RealtimeHub) IsPubSubConnected() bool {
+	if h == nil {
+		return false
+	}
+	return h.pubsubConnected.Load()
+}
+
+// CallActivitySeq returns a monotonic counter incremented on local and remote call start/update events.
+func (h *RealtimeHub) CallActivitySeq() uint64 {
+	if h == nil {
+		return 0
+	}
+	return h.callActivitySeq.Load()
+}
+
+func (h *RealtimeHub) recordCallActivityIfRelevant(kind string) {
+	if kind == "call_started" || kind == "call_updated" {
+		h.callActivitySeq.Add(1)
+	}
+}
+
+// PublishComment broadcasts a comment mutation event to subscribers of event.PostID (plus wildcard subscribers).
 func (h *RealtimeHub) PublishComment(event CommentStreamEvent) {
-	h.comments.publish(event)
-	h.enqueuePubSub(ChannelComments, nil, event)
+	h.comments.publishKey(event.PostID, event)
+	if h.bridgeActive.Load() {
+		h.enqueuePubSub(ChannelComments, nil, event)
+	}
 }
 
-// SubscribeComments subscribes to the live comment broadcast channel.
+// SubscribeComments subscribes to all live comment broadcast events (wildcard).
 func (h *RealtimeHub) SubscribeComments() *Subscription[CommentStreamEvent] {
-	return h.comments.subscribe()
+	return h.comments.subscribeGlobal()
 }
 
-// PublishNotification broadcasts a notification event to all active subscribers.
+// SubscribeCommentsForPost subscribes only to live comment events for postID in O(1).
+func (h *RealtimeHub) SubscribeCommentsForPost(postID uuid.UUID) *Subscription[CommentStreamEvent] {
+	return h.comments.subscribeKey(postID)
+}
+
+// PublishNotification broadcasts a notification event to subscribers of event.RecipientUserID.
 func (h *RealtimeHub) PublishNotification(event NotificationStreamEvent) {
-	h.notifications.publish(event)
-	recip := event.RecipientUserID
-	h.enqueuePubSub(ChannelNotifications, &recip, event)
+	h.notifications.publishKey(event.RecipientUserID, event)
+	if h.bridgeActive.Load() {
+		recip := event.RecipientUserID
+		h.enqueuePubSub(ChannelNotifications, &recip, event)
+	}
 }
 
-// SubscribeNotifications subscribes to the live notification broadcast channel.
+// SubscribeNotifications subscribes to all live notification broadcast events (wildcard).
 func (h *RealtimeHub) SubscribeNotifications() *Subscription[NotificationStreamEvent] {
-	return h.notifications.subscribe()
+	return h.notifications.subscribeGlobal()
 }
 
-// PublishChat broadcasts a chat event to all active subscribers.
+// SubscribeNotificationsForUser subscribes only to live notification events for userID in O(1).
+func (h *RealtimeHub) SubscribeNotificationsForUser(userID uuid.UUID) *Subscription[NotificationStreamEvent] {
+	return h.notifications.subscribeKey(userID)
+}
+
+// PublishChat broadcasts a chat event to subscribers of event.RecipientUserID.
 func (h *RealtimeHub) PublishChat(event ChatStreamEvent) {
-	h.chat.publish(event)
-	recip := event.RecipientUserID
-	h.enqueuePubSub(ChannelChat, &recip, event)
+	h.recordCallActivityIfRelevant(event.Kind)
+	h.chat.publishKey(event.RecipientUserID, event)
+	if h.bridgeActive.Load() {
+		recip := event.RecipientUserID
+		h.enqueuePubSub(ChannelChat, &recip, event)
+	}
 }
 
-// SubscribeChat subscribes to the live chat broadcast channel.
+// SubscribeChat subscribes to all live chat broadcast events (wildcard).
 func (h *RealtimeHub) SubscribeChat() *Subscription[ChatStreamEvent] {
-	return h.chat.subscribe()
+	return h.chat.subscribeGlobal()
+}
+
+// SubscribeChatForUser subscribes only to live chat events for userID in O(1).
+func (h *RealtimeHub) SubscribeChatForUser(userID uuid.UUID) *Subscription[ChatStreamEvent] {
+	return h.chat.subscribeKey(userID)
 }
 
 // HasChatSubscribers reports whether at least one live chat SSE stream is subscribed
@@ -314,19 +449,26 @@ func (h *RealtimeHub) HasChatSubscribers() bool {
 	return h.bridgeActive.Load() || h.chat.count() > 0
 }
 
-// PublishPresence broadcasts a presence transition event to active subscribers.
+// PublishPresence broadcasts a presence transition event to subscribers of event.RecipientUserID.
 func (h *RealtimeHub) PublishPresence(event PresenceStreamEvent) {
 	if event.OnlineClients == nil {
 		event.OnlineClients = []string{}
 	}
-	h.presence.publish(event)
-	recip := event.RecipientUserID
-	h.enqueuePubSub(ChannelPresence, &recip, event)
+	h.presence.publishKey(event.RecipientUserID, event)
+	if h.bridgeActive.Load() {
+		recip := event.RecipientUserID
+		h.enqueuePubSub(ChannelPresence, &recip, event)
+	}
 }
 
-// SubscribePresence subscribes to the live presence broadcast channel.
+// SubscribePresence subscribes to all live presence broadcast events (wildcard).
 func (h *RealtimeHub) SubscribePresence() *Subscription[PresenceStreamEvent] {
-	return h.presence.subscribe()
+	return h.presence.subscribeGlobal()
+}
+
+// SubscribePresenceForUser subscribes only to live presence events for userID in O(1).
+func (h *RealtimeHub) SubscribePresenceForUser(userID uuid.UUID) *Subscription[PresenceStreamEvent] {
+	return h.presence.subscribeKey(userID)
 }
 
 // HasPresenceSubscribers reports whether at least one live SSE stream listens for presence updates
@@ -360,6 +502,57 @@ func (h *RealtimeHub) dispatchCacheInvalidation(event CacheInvalidationEvent) {
 	h.cacheInvMu.RUnlock()
 	for _, fn := range subs {
 		fn(event)
+	}
+}
+
+// RegisterJWTRevoker registers a callback invoked when a peer instance broadcasts a revoked JWT jti.
+func (h *RealtimeHub) RegisterJWTRevoker(fn func(JWTRevocationEvent)) {
+	if h == nil || fn == nil {
+		return
+	}
+	h.jwtRevMu.Lock()
+	h.jwtRevSubs = append(h.jwtRevSubs, fn)
+	h.jwtRevMu.Unlock()
+}
+
+// PublishJWTRevocation broadcasts a revoked JWT jti and expiry to peer instances over Redis Pub/Sub.
+func (h *RealtimeHub) PublishJWTRevocation(event JWTRevocationEvent) {
+	if h == nil || event.Jti == "" {
+		return
+	}
+	h.enqueuePubSub(ChannelJWTRevoked, nil, event)
+}
+
+func (h *RealtimeHub) dispatchJWTRevocation(event JWTRevocationEvent) {
+	if event.Jti == "" {
+		return
+	}
+	h.jwtRevMu.RLock()
+	subs := make([]func(JWTRevocationEvent), len(h.jwtRevSubs))
+	copy(subs, h.jwtRevSubs)
+	h.jwtRevMu.RUnlock()
+	for _, fn := range subs {
+		fn(event)
+	}
+}
+
+// RegisterPubSubReconnectHook registers a callback invoked whenever the Redis Pub/Sub subscriber connects or reconnects.
+func (h *RealtimeHub) RegisterPubSubReconnectHook(fn func()) {
+	if h == nil || fn == nil {
+		return
+	}
+	h.reconnectMu.Lock()
+	h.reconnectSubs = append(h.reconnectSubs, fn)
+	h.reconnectMu.Unlock()
+}
+
+func (h *RealtimeHub) dispatchPubSubReconnect() {
+	h.reconnectMu.RLock()
+	subs := make([]func(), len(h.reconnectSubs))
+	copy(subs, h.reconnectSubs)
+	h.reconnectMu.RUnlock()
+	for _, fn := range subs {
+		fn()
 	}
 }
 

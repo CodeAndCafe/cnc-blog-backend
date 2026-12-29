@@ -199,17 +199,22 @@ func ListConversationsForUser(
 	return ListConversationsForUserClient(ctx, q, userID, limit)
 }
 
-// CountTotalUnreadClient counts total unread messages across ALL conversations for userID.
+// CountTotalUnreadClient counts total unread messages across ALL conversations for userID
+// using CROSS JOIN LATERAL over covering indexes (idx_chat_members_user_last_read +
+// idx_chat_messages_conv_created_sender) to avoid full-table chat_messages Seq Scans.
 func CountTotalUnreadClient(ctx context.Context, q base.DBTX, userID uuid.UUID) (uint64, *apperr.AppError) {
 	var count int64
 	err := q.QueryRow(
 		ctx,
-		"SELECT COUNT(msg.id)::BIGINT "+
+		"SELECT COALESCE(SUM(u.cnt), 0)::BIGINT "+
 			"FROM chat_members m "+
-			"JOIN chat_messages msg "+
-			"ON msg.conversation_id = m.conversation_id "+
+			"CROSS JOIN LATERAL ( "+
+			"SELECT COUNT(*) AS cnt "+
+			"FROM chat_messages msg "+
+			"WHERE msg.conversation_id = m.conversation_id "+
 			"AND msg.created_at > m.last_read_at "+
 			"AND msg.sender_id <> m.user_id "+
+			") u "+
 			"WHERE m.user_id = $1",
 		userID,
 	).Scan(&count)
@@ -224,7 +229,8 @@ func CountTotalUnread(ctx context.Context, q base.DBTX, userID uuid.UUID) (uint6
 	return CountTotalUnreadClient(ctx, q, userID)
 }
 
-// CountTotalUnreadForUsersClient batch-computes total unread messages across all conversations for userIDs.
+// CountTotalUnreadForUsersClient batch-computes total unread messages across all conversations for userIDs
+// using CROSS JOIN LATERAL over covering indexes.
 func CountTotalUnreadForUsersClient(
 	ctx context.Context,
 	q base.DBTX,
@@ -236,14 +242,18 @@ func CountTotalUnreadForUsersClient(
 	}
 	rows, err := q.Query(
 		ctx,
-		"SELECT m.user_id, COUNT(msg.id)::BIGINT AS unread_count "+
+		"SELECT m.user_id, COALESCE(SUM(u.cnt), 0)::BIGINT AS unread_count "+
 			"FROM chat_members m "+
-			"JOIN chat_messages msg "+
-			"ON msg.conversation_id = m.conversation_id "+
+			"CROSS JOIN LATERAL ( "+
+			"SELECT COUNT(*) AS cnt "+
+			"FROM chat_messages msg "+
+			"WHERE msg.conversation_id = m.conversation_id "+
 			"AND msg.created_at > m.last_read_at "+
 			"AND msg.sender_id <> m.user_id "+
+			") u "+
 			"WHERE m.user_id = ANY($1) "+
-			"GROUP BY m.user_id",
+			"GROUP BY m.user_id "+
+			"HAVING COALESCE(SUM(u.cnt), 0) > 0",
 		userIDs,
 	)
 	if err != nil {
@@ -277,7 +287,7 @@ func CountTotalUnreadForUsers(
 }
 
 // CountConvAndTotalUnreadForUsersClient batch-computes per-conversation and total unread counts
-// for each user in userIDs in a single roundtrip.
+// for each user in userIDs in a single roundtrip using CROSS JOIN LATERAL over covering indexes.
 func CountConvAndTotalUnreadForUsersClient(
 	ctx context.Context,
 	q base.DBTX,
@@ -291,15 +301,19 @@ func CountConvAndTotalUnreadForUsersClient(
 	rows, err := q.Query(
 		ctx,
 		"SELECT m.user_id, "+
-			"COUNT(msg.id) FILTER (WHERE m.conversation_id = $1)::BIGINT AS conv_unread, "+
-			"COUNT(msg.id)::BIGINT AS total_unread "+
+			"COALESCE(SUM(u.cnt) FILTER (WHERE m.conversation_id = $1), 0)::BIGINT AS conv_unread, "+
+			"COALESCE(SUM(u.cnt), 0)::BIGINT AS total_unread "+
 			"FROM chat_members m "+
-			"JOIN chat_messages msg "+
-			"ON msg.conversation_id = m.conversation_id "+
+			"CROSS JOIN LATERAL ( "+
+			"SELECT COUNT(*) AS cnt "+
+			"FROM chat_messages msg "+
+			"WHERE msg.conversation_id = m.conversation_id "+
 			"AND msg.created_at > m.last_read_at "+
 			"AND msg.sender_id <> m.user_id "+
+			") u "+
 			"WHERE m.user_id = ANY($2) "+
-			"GROUP BY m.user_id",
+			"GROUP BY m.user_id "+
+			"HAVING COALESCE(SUM(u.cnt), 0) > 0",
 		conversationID,
 		userIDs,
 	)
@@ -328,6 +342,38 @@ func CountConvAndTotalUnreadForUsersClient(
 	return counts, nil
 }
 
+// CountUnreadForUserInConversationClient computes unread message count within conversationID
+// for a single caller without scanning other group members.
+func CountUnreadForUserInConversationClient(
+	ctx context.Context,
+	q base.DBTX,
+	conversationID, userID uuid.UUID,
+) (uint64, *apperr.AppError) {
+	var cnt int64
+	err := q.QueryRow(
+		ctx,
+		"SELECT COALESCE(u.cnt, 0)::BIGINT "+
+			"FROM chat_members m "+
+			"CROSS JOIN LATERAL ( "+
+			"SELECT COUNT(*) AS cnt "+
+			"FROM chat_messages msg "+
+			"WHERE msg.conversation_id = m.conversation_id "+
+			"AND msg.created_at > m.last_read_at "+
+			"AND msg.sender_id <> m.user_id "+
+			") u "+
+			"WHERE m.conversation_id = $1 AND m.user_id = $2",
+		conversationID,
+		userID,
+	).Scan(&cnt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, apperr.Internal(err.Error())
+	}
+	return i64ToU64Clamped(cnt), nil
+}
+
 // CountUnreadPerMemberClient computes unread message count within conversationID for each member.
 func CountUnreadPerMemberClient(
 	ctx context.Context,
@@ -337,14 +383,17 @@ func CountUnreadPerMemberClient(
 	counts := make(map[uuid.UUID]uint64)
 	rows, err := q.Query(
 		ctx,
-		"SELECT m.user_id, COUNT(msg.id)::BIGINT AS unread_count "+
+		"SELECT m.user_id, u.cnt::BIGINT AS unread_count "+
 			"FROM chat_members m "+
-			"JOIN chat_messages msg "+
-			"ON msg.conversation_id = m.conversation_id "+
+			"CROSS JOIN LATERAL ( "+
+			"SELECT COUNT(*) AS cnt "+
+			"FROM chat_messages msg "+
+			"WHERE msg.conversation_id = m.conversation_id "+
 			"AND msg.created_at > m.last_read_at "+
 			"AND msg.sender_id <> m.user_id "+
+			") u "+
 			"WHERE m.conversation_id = $1 "+
-			"GROUP BY m.user_id",
+			"AND u.cnt > 0",
 		conversationID,
 	)
 	if err != nil {
@@ -449,7 +498,8 @@ func FindOrCreateDirect(
 	return convID, false, nil
 }
 
-// CreateGroup atomically creates a new group conversation with creatorID ("admin") and otherMemberIDs ("member").
+// CreateGroup atomically creates a new group conversation with creatorID ("admin") and otherMemberIDs ("member")
+// in a single bulk unnest() writable CTE statement (1 DB roundtrip instead of N+1 INSERTs).
 func CreateGroup(
 	ctx context.Context,
 	db TxBeginner,
@@ -458,54 +508,37 @@ func CreateGroup(
 	otherMemberIDs []uuid.UUID,
 ) (uuid.UUID, *apperr.AppError) {
 	convID := base.GenerateUUID()
-
-	tx, err := db.Begin(ctx)
-	if err != nil {
-		return uuid.Nil, apperr.Internal(err.Error())
+	allUserIDs := make([]uuid.UUID, 0, 1+len(otherMemberIDs))
+	allRoles := make([]string, 0, 1+len(otherMemberIDs))
+	allUserIDs = append(allUserIDs, creatorID)
+	allRoles = append(allRoles, "admin")
+	for _, memberID := range otherMemberIDs {
+		allUserIDs = append(allUserIDs, memberID)
+		allRoles = append(allRoles, "member")
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(
+	if _, err := db.Exec(
 		ctx,
-		"INSERT INTO chat_conversations ( "+
+		"WITH ins_conv AS ( "+
+			"INSERT INTO chat_conversations ( "+
 			"id, kind, title, direct_pair_key, creator_id, last_message_preview, "+
 			"last_message_at, created_at, updated_at "+
 			") VALUES ( "+
 			"$1, 'group', $2, NULL, $3, '', "+
 			"clock_timestamp(), clock_timestamp(), clock_timestamp() "+
-			")",
+			") RETURNING id "+
+			") "+
+			"INSERT INTO chat_members (conversation_id, user_id, role, joined_at, last_read_at) "+
+			"SELECT ic.id, u.user_id, u.role, clock_timestamp(), clock_timestamp() - INTERVAL '1 millisecond' "+
+			"FROM ins_conv ic "+
+			"CROSS JOIN unnest($4::uuid[], $5::text[]) AS u(user_id, role) "+
+			"ON CONFLICT (conversation_id, user_id) DO NOTHING",
 		convID,
 		title,
 		creatorID,
+		allUserIDs,
+		allRoles,
 	); err != nil {
-		return uuid.Nil, apperr.Internal(err.Error())
-	}
-
-	if _, err := tx.Exec(
-		ctx,
-		"INSERT INTO chat_members (conversation_id, user_id, role, joined_at, last_read_at) "+
-			"VALUES ($1, $2, 'admin', clock_timestamp(), clock_timestamp() - INTERVAL '1 millisecond') "+
-			"ON CONFLICT (conversation_id, user_id) DO NOTHING",
-		convID,
-		creatorID,
-	); err != nil {
-		return uuid.Nil, apperr.Internal(err.Error())
-	}
-
-	for _, memberID := range otherMemberIDs {
-		if _, err := tx.Exec(
-			ctx,
-			"INSERT INTO chat_members (conversation_id, user_id, role, joined_at, last_read_at) "+
-				"VALUES ($1, $2, 'member', clock_timestamp(), clock_timestamp() - INTERVAL '1 millisecond') "+
-				"ON CONFLICT (conversation_id, user_id) DO NOTHING",
-			convID,
-			memberID,
-		); err != nil {
-			return uuid.Nil, apperr.Internal(err.Error())
-		}
-	}
-
-	if err := tx.Commit(ctx); err != nil {
 		return uuid.Nil, apperr.Internal(err.Error())
 	}
 	return convID, nil

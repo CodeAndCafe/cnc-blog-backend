@@ -29,13 +29,13 @@ const (
 	// DefaultSingleflightTimeout bounds shared DB fetch execution inside singleflight coalescers.
 	DefaultSingleflightTimeout = 10 * time.Second
 
-	listsMaxBytes    = 8 * 1024 * 1024
+	listsMaxBytes    = 16 * 1024 * 1024
 	listsMaxEntries  = 128
-	listsMaxItemSize = 512 * 1024
+	listsMaxItemSize = 4 * 1024 * 1024
 
 	detailsMaxBytes    = 16 * 1024 * 1024
 	detailsMaxEntries  = 128
-	detailsMaxItemSize = 1024 * 1024
+	detailsMaxItemSize = 2 * 1024 * 1024
 
 	commentsMaxBytes    = 4 * 1024 * 1024
 	commentsMaxEntries  = 128
@@ -53,7 +53,17 @@ const (
 	cvDetailsMaxEntries  = 256
 	cvDetailsMaxItemSize = 512 * 1024
 
-	cvIndexCacheKey = "index"
+	userProfilesMaxBytes    = 2 * 1024 * 1024
+	userProfilesMaxEntries  = 2048
+	userProfilesMaxItemSize = 4 * 1024
+	defaultUserProfileL1TTL = 30 * time.Second
+
+	mobileReleaseMaxBytes    = 256 * 1024
+	mobileReleaseMaxEntries  = 4
+	mobileReleaseMaxItemSize = 128 * 1024
+
+	cvIndexCacheKey       = "index"
+	mobileReleaseCacheKey = "android"
 
 	ScopePostsLists   = "posts_lists"
 	ScopePostDetail   = "post_detail"
@@ -63,6 +73,7 @@ const (
 	ScopeCVIndex      = "cv_index"
 	ScopeCVDetail     = "cv_detail"
 	ScopeCVAll        = "cv_all"
+	ScopeUserProfile  = "user_profile"
 )
 
 // CachedPayload holds pre-serialized public anonymous JSON bytes, a pre-computed weak ETag,
@@ -298,24 +309,27 @@ func (e *cachedEpoch) reset() {
 
 // Cache coordinates bounded in-process L1 storage, singleflight coalescing, and Valkey epoch caching.
 type Cache struct {
-	lists      *boundedLRU
-	details    *boundedLRU
-	comments   *boundedLRU
-	categories *boundedLRU
-	cvIndex    *boundedLRU
-	cvDetails  *boundedLRU
+	lists         *boundedLRU
+	details       *boundedLRU
+	comments      *boundedLRU
+	categories    *boundedLRU
+	cvIndex       *boundedLRU
+	cvDetails     *boundedLRU
+	userProfiles  *boundedLRU
+	mobileRelease *boundedLRU
 
 	listEpoch     cachedEpoch
 	detailEpoch   cachedEpoch
 	commentsEpoch cachedEpoch
 	versionTTL    time.Duration
 
-	listSF     singleflight.Group
-	detailSF   singleflight.Group
-	commentsSF singleflight.Group
-	catSF      singleflight.Group
-	cvIndexSF  singleflight.Group
-	cvDetailSF singleflight.Group
+	listSF          singleflight.Group
+	detailSF        singleflight.Group
+	commentsSF      singleflight.Group
+	catSF           singleflight.Group
+	cvIndexSF       singleflight.Group
+	cvDetailSF      singleflight.Group
+	mobileReleaseSF singleflight.Group
 }
 
 // New constructs a bounded Cache with production-safe memory limits and TTLs.
@@ -331,14 +345,20 @@ func NewWithTTL(l1TTL, versionTTL time.Duration) *Cache {
 	if versionTTL <= 0 {
 		versionTTL = DefaultVersionCacheTTL
 	}
+	profileTTL := defaultUserProfileL1TTL
+	if l1TTL < profileTTL {
+		profileTTL = l1TTL
+	}
 	return &Cache{
-		lists:      newBoundedLRU(listsMaxBytes, listsMaxEntries, listsMaxItemSize, l1TTL),
-		details:    newBoundedLRU(detailsMaxBytes, detailsMaxEntries, detailsMaxItemSize, l1TTL),
-		comments:   newBoundedLRU(commentsMaxBytes, commentsMaxEntries, commentsMaxItemSize, l1TTL),
-		categories: newBoundedLRU(categoriesMaxBytes, categoriesMaxEntries, categoriesMaxItemSize, l1TTL),
-		cvIndex:    newBoundedLRU(cvIndexMaxBytes, cvIndexMaxEntries, cvIndexMaxItemSize, l1TTL),
-		cvDetails:  newBoundedLRU(cvDetailsMaxBytes, cvDetailsMaxEntries, cvDetailsMaxItemSize, l1TTL),
-		versionTTL: versionTTL,
+		lists:         newBoundedLRU(listsMaxBytes, listsMaxEntries, listsMaxItemSize, l1TTL),
+		details:       newBoundedLRU(detailsMaxBytes, detailsMaxEntries, detailsMaxItemSize, l1TTL),
+		comments:      newBoundedLRU(commentsMaxBytes, commentsMaxEntries, commentsMaxItemSize, l1TTL),
+		categories:    newBoundedLRU(categoriesMaxBytes, categoriesMaxEntries, categoriesMaxItemSize, l1TTL),
+		cvIndex:       newBoundedLRU(cvIndexMaxBytes, cvIndexMaxEntries, cvIndexMaxItemSize, l1TTL),
+		cvDetails:     newBoundedLRU(cvDetailsMaxBytes, cvDetailsMaxEntries, cvDetailsMaxItemSize, l1TTL),
+		userProfiles:  newBoundedLRU(userProfilesMaxBytes, userProfilesMaxEntries, userProfilesMaxItemSize, profileTTL),
+		mobileRelease: newBoundedLRU(mobileReleaseMaxBytes, mobileReleaseMaxEntries, mobileReleaseMaxItemSize, l1TTL),
+		versionTTL:    versionTTL,
 	}
 }
 
@@ -670,6 +690,72 @@ func (c *Cache) InvalidateCommentsForPost(refs ...string) {
 	c.comments.delete(norm...)
 }
 
+// GetUserProfile retrieves a cached user profile from short-TTL L1 storage.
+func (c *Cache) GetUserProfile(userID uuid.UUID) (redisclient.CachedUserProfile, bool) {
+	if c == nil || userID == uuid.Nil {
+		return redisclient.CachedUserProfile{}, false
+	}
+	v, ok := c.userProfiles.get(userID.String())
+	if !ok {
+		return redisclient.CachedUserProfile{}, false
+	}
+	p, ok := v.(redisclient.CachedUserProfile)
+	return p, ok
+}
+
+// PutUserProfile stores a user profile in short-TTL L1 storage.
+func (c *Cache) PutUserProfile(p redisclient.CachedUserProfile) {
+	if c == nil || p.ID == uuid.Nil {
+		return
+	}
+	sz := 128 + len(p.Username) + len(p.Email) + len(p.FullName) + len(p.AvatarImageURL)
+	c.userProfiles.put(p.ID.String(), p, sz)
+}
+
+// InvalidateUserProfile evicts cached L1 user profiles by UUID.
+func (c *Cache) InvalidateUserProfile(userIDs ...uuid.UUID) {
+	if c == nil || len(userIDs) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(userIDs))
+	for _, id := range userIDs {
+		if id != uuid.Nil {
+			keys = append(keys, id.String())
+		}
+	}
+	c.userProfiles.delete(keys...)
+}
+
+// GetMobileRelease retrieves the cached precompressed Android release manifest from L1.
+func (c *Cache) GetMobileRelease() (CachedPayload, bool) {
+	if c == nil {
+		return CachedPayload{}, false
+	}
+	v, ok := c.mobileRelease.get(mobileReleaseCacheKey)
+	if !ok {
+		return CachedPayload{}, false
+	}
+	p, ok := v.(CachedPayload)
+	return p, ok
+}
+
+// PutMobileRelease stores the precompressed Android release manifest in L1.
+func (c *Cache) PutMobileRelease(p CachedPayload) {
+	if c == nil || len(p.Body) == 0 {
+		return
+	}
+	p.ensureReady()
+	c.mobileRelease.put(mobileReleaseCacheKey, p, payloadAccountedSize(p))
+}
+
+// InvalidateMobileRelease clears the cached Android release manifest from L1.
+func (c *Cache) InvalidateMobileRelease() {
+	if c == nil {
+		return
+	}
+	c.mobileRelease.clear()
+}
+
 // InvalidateAll clears all L1 caches and resets locally cached Valkey epochs.
 func (c *Cache) InvalidateAll() {
 	if c == nil {
@@ -681,6 +767,7 @@ func (c *Cache) InvalidateAll() {
 	c.categories.clear()
 	c.cvIndex.clear()
 	c.cvDetails.clear()
+	c.userProfiles.clear()
 	c.listEpoch.reset()
 	c.detailEpoch.reset()
 	c.commentsEpoch.reset()
@@ -714,6 +801,12 @@ func (c *Cache) ApplyRemoteInvalidation(ev realtime.CacheInvalidationEvent) {
 		c.InvalidateCVDetail(ev.Keys...)
 	case ScopeCVAll:
 		c.InvalidateCVAll()
+	case ScopeUserProfile:
+		if len(ev.Keys) == 0 {
+			c.userProfiles.clear()
+			return
+		}
+		c.userProfiles.delete(ev.Keys...)
 	}
 }
 
@@ -764,6 +857,14 @@ func (c *Cache) DoCVDetail(ctx context.Context, username string, includePosts bo
 	}
 	key := cvDetailKey(username, includePosts)
 	return doCoalesced(ctx, &c.cvDetailSF, key, fn)
+}
+
+// DoMobileRelease coalesces concurrent uncached mobile release fetches using singleflight.
+func (c *Cache) DoMobileRelease(ctx context.Context, fn func(context.Context) (CachedPayload, *apperr.AppError)) (CachedPayload, *apperr.AppError) {
+	if c == nil {
+		return fn(ctx)
+	}
+	return doCoalesced(ctx, &c.mobileReleaseSF, mobileReleaseCacheKey, fn)
 }
 
 func doCoalesced[T any](

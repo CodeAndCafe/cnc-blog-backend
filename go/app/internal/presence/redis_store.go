@@ -378,21 +378,60 @@ func (h *PresenceHub) redisSweepExpiredAt(rc *redisclient.Client, now time.Time)
 		return nil, true
 	}
 
-	var transitions []PresenceTransition
+	validIDs := make([]uuid.UUID, 0, len(candidates))
+	var invalidIDs []any
 	for _, uidStr := range candidates {
 		uid, parseErr := uuid.Parse(uidStr)
 		if parseErr != nil {
-			_ = raw.ZRem(ctx, redisclient.KeyPresenceActive, uidStr).Err()
+			invalidIDs = append(invalidIDs, uidStr)
 			continue
 		}
-		res, pruneErr := presencePruneScript.Run(
-			ctx,
-			raw,
-			[]string{redisclient.KeyPresenceUser(uid), redisclient.KeyPresenceActive},
-			uid.String(),
-			nowMs,
-			ttlMs,
-		).Result()
+		validIDs = append(validIDs, uid)
+	}
+
+	if len(invalidIDs) > 0 {
+		_ = raw.ZRem(ctx, redisclient.KeyPresenceActive, invalidIDs...).Err()
+	}
+	if len(validIDs) == 0 {
+		return nil, true
+	}
+
+	runPrunePipeline := func() ([]*goredis.Cmd, bool) {
+		pipe := raw.Pipeline()
+		cmds := make([]*goredis.Cmd, len(validIDs))
+		for i, uid := range validIDs {
+			cmds[i] = presencePruneScript.EvalSha(
+				ctx,
+				pipe,
+				[]string{redisclient.KeyPresenceUser(uid), redisclient.KeyPresenceActive},
+				uid.String(),
+				nowMs,
+				ttlMs,
+			)
+		}
+		_, execErr := pipe.Exec(ctx)
+		if execErr != nil {
+			for _, cmd := range cmds {
+				if cmdErr := cmd.Err(); cmdErr != nil && strings.Contains(cmdErr.Error(), "NOSCRIPT") {
+					return cmds, true
+				}
+			}
+		}
+		return cmds, false
+	}
+
+	cmds, needLoad := runPrunePipeline()
+	if needLoad {
+		if _, loadErr := presencePruneScript.Load(ctx, raw).Result(); loadErr != nil {
+			slog.Warn("Redis presence prune script load failed", "error", loadErr)
+			return nil, false
+		}
+		cmds, _ = runPrunePipeline()
+	}
+
+	var transitions []PresenceTransition
+	for i, uid := range validIDs {
+		res, pruneErr := cmds[i].Result()
 		if pruneErr != nil {
 			slog.Warn("Redis presence prune failed", "user_id", uid, "error", pruneErr)
 			continue

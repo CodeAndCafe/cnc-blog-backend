@@ -32,11 +32,11 @@ func loadConversationViewForViewerClient(
 	}
 	chat.HydrateParticipantsMap(hub, membersMap)
 	members := membersMap[conv.ID]
-	unreadMap, appErr := chat.CountUnreadPerMemberClient(ctx, q, conv.ID)
+	unread, appErr := chat.CountUnreadForUserInConversationClient(ctx, q, conv.ID, viewerUserID)
 	if appErr != nil {
 		return chat.ChatConversationViewJSON{}, appErr
 	}
-	return conv.ToViewJSON(viewerUserID, members, unreadMap[viewerUserID]), nil
+	return conv.ToViewJSON(viewerUserID, members, unread), nil
 }
 
 func loadConversationViewForViewer(
@@ -127,10 +127,12 @@ func BroadcastAndLoadConversationWithClient(
 	if appErr != nil {
 		return chat.ChatConversationViewJSON{}, appErr
 	}
-	if kind == "message_created" && st != nil && st.Redis != nil {
+	if kind == "message_created" && st != nil && st.Redis != nil && len(memberIDs) > 0 {
+		entries := make(map[string]uint64, len(memberIDs))
 		for _, uid := range memberIDs {
-			redisclient.SetUint64(ctx, st.Redis, redisclient.KeyChatUnread(uid), unreadMap[uid].Total, redisclient.TTLUnread)
+			entries[redisclient.KeyChatUnread(uid)] = unreadMap[uid].Total
 		}
+		redisclient.SetUint64Batch(ctx, st.Redis, entries, redisclient.TTLUnread)
 	}
 	return publishConversationEvents(st.Realtime, conv, members, unreadMap, callerID, kind, message), nil
 }
@@ -266,11 +268,11 @@ func loadConversationAndMembersForCallerClient(
 		members = []chat.ChatParticipantJSON{}
 	}
 	chat.HydrateParticipants(hub, members)
-	unreadMap, appErr := chat.CountUnreadPerMemberClient(ctx, q, conv.ID)
+	unread, appErr := chat.CountUnreadForUserInConversationClient(ctx, q, conv.ID, callerID)
 	if appErr != nil {
 		return nil, chat.ChatConversationViewJSON{}, appErr
 	}
-	return members, conv.ToViewJSON(callerID, members, unreadMap[callerID]), nil
+	return members, conv.ToViewJSON(callerID, members, unread), nil
 }
 
 // spawnConversationUpdatedBroadcast takes ownership of conn and releases it when finished.

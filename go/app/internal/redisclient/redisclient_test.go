@@ -141,6 +141,17 @@ func TestClientRedactionNilSafetyAndPingError(t *testing.T) {
 	if elapsed := time.Since(tFast); elapsed > 50*time.Millisecond {
 		t.Fatalf("expected circuit-open GetBytesFast to return immediately, took %v", elapsed)
 	}
+	// Cache circuit breaker also protects Exists so auth fallback fails fast on Valkey outage.
+	tExists := time.Now()
+	if Exists(context.Background(), c, KeyJWTRevoked("jti-circuit-open")) {
+		t.Fatal("expected Exists fail-open false when circuit open")
+	}
+	if elapsed := time.Since(tExists); elapsed > 50*time.Millisecond {
+		t.Fatalf("expected circuit-open Exists to return immediately, took %v", elapsed)
+	}
+	// Pipelined batch helpers fail open cleanly when circuit is open.
+	SetUint64Batch(context.Background(), c, map[string]uint64{"k1": 1}, TTLUnread)
+	SetJSONBatch(context.Background(), c, map[string]any{"k2": map[string]int{"a": 1}}, TTLUserProfile)
 }
 
 func TestKeyBuildersClientIPAndNilFailOpen(t *testing.T) {
@@ -181,6 +192,9 @@ func TestKeyBuildersClientIPAndNilFailOpen(t *testing.T) {
 	}
 	if ck := KeyPostComments(2, " my-slug "); !strings.HasPrefix(ck, "cnc:v1:comments:v2:") || ck != KeyPostComments(2, "my-slug") {
 		t.Fatalf("unexpected KeyPostComments: %q", ck)
+	}
+	if TTLCV != 24*time.Hour {
+		t.Fatalf("expected finite TTLCV=24h to prevent Valkey volatile-lru OOM, got %v", TTLCV)
 	}
 	if CacheReadOpTimeout <= 0 || CacheReadOpTimeout >= DefaultOpTimeout {
 		t.Fatalf("expected CacheReadOpTimeout < DefaultOpTimeout, got %v vs %v", CacheReadOpTimeout, DefaultOpTimeout)
@@ -265,8 +279,34 @@ func TestRedisPrimitivesIntegration(t *testing.T) {
 	uid := uuid.Must(uuid.NewV7())
 	SetJSONExact(ctx, rc, cvKey, CachedUserProfile{ID: uid, Username: "Alice"}, TTLCV)
 	cvTTL, err := rc.Raw().TTL(ctx, cvKey).Result()
-	if err != nil || cvTTL != -1 {
-		t.Fatalf("expected indefinite CV TTL=-1, got %v (err=%v)", cvTTL, err)
+	if err != nil || cvTTL <= 0 || cvTTL > TTLCV {
+		t.Fatalf("expected finite CV TTL in (0, %v], got %v (err=%v)", TTLCV, cvTTL, err)
+	}
+
+	// Pipelined SetUint64Batch and SetJSONBatch persist all keys in one round-trip.
+	u1 := uuid.Must(uuid.NewV7())
+	u2 := uuid.Must(uuid.NewV7())
+	SetUint64Batch(ctx, rc, map[string]uint64{
+		KeyChatUnread(u1): 4,
+		KeyChatUnread(u2): 9,
+	}, TTLUnread)
+	if v1, ok := GetUint64(ctx, rc, KeyChatUnread(u1)); !ok || v1 != 4 {
+		t.Fatalf("SetUint64Batch u1 = (%d, %v), want (4, true)", v1, ok)
+	}
+	if v2, ok := GetUint64(ctx, rc, KeyChatUnread(u2)); !ok || v2 != 9 {
+		t.Fatalf("SetUint64Batch u2 = (%d, %v), want (9, true)", v2, ok)
+	}
+
+	verTrue := true
+	SetJSONBatch(ctx, rc, map[string]any{
+		KeyUserProfile(u1): CachedUserProfile{ID: u1, Username: "batch1", EmailVerified: &verTrue},
+		KeyUserProfile(u2): CachedUserProfile{ID: u2, Username: "batch2", EmailVerified: &verTrue},
+	}, TTLUserProfile)
+	if p1, ok := GetJSON[CachedUserProfile](ctx, rc, KeyUserProfile(u1)); !ok || p1.Username != "batch1" || p1.EmailVerified == nil || !*p1.EmailVerified {
+		t.Fatalf("SetJSONBatch u1 = (%+v, %v)", p1, ok)
+	}
+	if p2, ok := GetJSON[CachedUserProfile](ctx, rc, KeyUserProfile(u2)); !ok || p2.Username != "batch2" || p2.EmailVerified == nil || !*p2.EmailVerified {
+		t.Fatalf("SetJSONBatch u2 = (%+v, %v)", p2, ok)
 	}
 	gotCV, ok := GetJSON[CachedUserProfile](ctx, rc, cvKey)
 	if !ok || gotCV.ID != uid || gotCV.Username != "Alice" {

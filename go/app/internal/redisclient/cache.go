@@ -334,6 +334,69 @@ func SetUint64(ctx context.Context, c *Client, key string, val uint64, ttl time.
 	_ = SetString(ctx, c, key, strconv.FormatUint(val, 10), ttl)
 }
 
+// SetUint64Batch writes multiple decimal uint64 entries in a single Redis pipeline,
+// respecting the cache circuit breaker and failing open on error.
+func SetUint64Batch(ctx context.Context, c *Client, entries map[string]uint64, ttl time.Duration) {
+	if len(entries) == 0 || !c.allowCacheOp() {
+		return
+	}
+	cctx, cancel := opCtx(ctx)
+	defer cancel()
+
+	pipe := c.Raw().Pipeline()
+	queued := 0
+	for k, v := range entries {
+		if k == "" {
+			continue
+		}
+		pipe.Set(cctx, k, strconv.FormatUint(v, 10), ttl)
+		queued++
+	}
+	if queued == 0 {
+		return
+	}
+	if _, err := pipe.Exec(cctx); err != nil {
+		c.recordCacheFailure()
+		warnRedisErr("SET_UINT64_BATCH", "", err)
+		return
+	}
+	c.recordCacheSuccess()
+}
+
+// SetJSONBatch marshals and writes multiple JSON entries in a single Redis pipeline
+// with downward-only jitter up to ttl, respecting the cache circuit breaker and failing open.
+func SetJSONBatch(ctx context.Context, c *Client, entries map[string]any, ttl time.Duration) {
+	if len(entries) == 0 || !c.allowCacheOp() {
+		return
+	}
+	cctx, cancel := opCtx(ctx)
+	defer cancel()
+
+	pipe := c.Raw().Pipeline()
+	queued := 0
+	for k, v := range entries {
+		if k == "" {
+			continue
+		}
+		data, err := json.Marshal(v)
+		if err != nil {
+			warnRedisErr("MARSHAL", k, err)
+			continue
+		}
+		pipe.Set(cctx, k, data, withJitter(ttl))
+		queued++
+	}
+	if queued == 0 {
+		return
+	}
+	if _, err := pipe.Exec(cctx); err != nil {
+		c.recordCacheFailure()
+		warnRedisErr("SET_JSON_BATCH", "", err)
+		return
+	}
+	c.recordCacheSuccess()
+}
+
 // GetVersion reads an integer cache version epoch (returns 0 on nil client, miss, or error).
 func GetVersion(ctx context.Context, c *Client, key string) uint64 {
 	v, ok := GetUint64(ctx, c, key)
@@ -406,20 +469,92 @@ func SetNX(ctx context.Context, c *Client, key, val string, ttl time.Duration) (
 	return acquired, true
 }
 
-// Exists checks whether key exists in Redis, returning false on nil client or error (fail-open).
+// Exists checks whether key exists in Redis with a tight 250ms read timeout and circuit breaker,
+// returning false on nil client, open circuit, or error (fail-open).
 func Exists(ctx context.Context, c *Client, key string) bool {
-	if c == nil || c.Raw() == nil || key == "" {
+	if key == "" || !c.allowCacheOp() {
 		return false
 	}
-	cctx, cancel := opCtx(ctx)
+	cctx, cancel := cacheReadCtx(ctx)
 	defer cancel()
 
 	n, err := c.Raw().Exists(cctx, key).Result()
 	if err != nil {
+		c.recordCacheFailure()
 		warnRedisErr("EXISTS", key, err)
 		return false
 	}
+	c.recordCacheSuccess()
 	return n > 0
+}
+
+// ScanKeysWithTTL scans keys matching pattern and returns their remaining positive TTLs using pipelined PTTL.
+// Intended for bounded startup/reconnect synchronization (e.g. revoked JWT JTIs).
+func ScanKeysWithTTL(ctx context.Context, c *Client, pattern string, maxKeys int) (map[string]time.Duration, bool) {
+	if pattern == "" || !c.allowCacheOp() {
+		return nil, false
+	}
+	if maxKeys <= 0 {
+		maxKeys = 10000
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	raw := c.Raw()
+	var (
+		cursor uint64
+		keys   []string
+	)
+	for {
+		batch, nextCursor, err := raw.Scan(ctx, cursor, pattern, 250).Result()
+		if err != nil {
+			c.recordCacheFailure()
+			warnRedisErr("SCAN", pattern, err)
+			return nil, false
+		}
+		if len(batch) > 0 {
+			remaining := maxKeys - len(keys)
+			if len(batch) > remaining {
+				batch = batch[:remaining]
+			}
+			keys = append(keys, batch...)
+		}
+		cursor = nextCursor
+		if cursor == 0 || len(keys) >= maxKeys {
+			break
+		}
+	}
+	c.recordCacheSuccess()
+	if len(keys) == 0 {
+		return map[string]time.Duration{}, true
+	}
+
+	out := make(map[string]time.Duration, len(keys))
+	const pttlChunk = 256
+	for start := 0; start < len(keys); start += pttlChunk {
+		end := start + pttlChunk
+		if end > len(keys) {
+			end = len(keys)
+		}
+		chunk := keys[start:end]
+		pipe := raw.Pipeline()
+		cmds := make([]*goredis.DurationCmd, len(chunk))
+		for i, k := range chunk {
+			cmds[i] = pipe.PTTL(ctx, k)
+		}
+		if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+			c.recordCacheFailure()
+			warnRedisErr("PTTL_PIPE", pattern, err)
+			return nil, false
+		}
+		for i, k := range chunk {
+			ttl, err := cmds[i].Result()
+			if err == nil && ttl > 0 {
+				out[k] = ttl
+			}
+		}
+	}
+	return out, true
 }
 
 // MGetStrings batch-fetches raw string entries by key, returning nil elements on individual misses.

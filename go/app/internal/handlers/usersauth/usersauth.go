@@ -21,6 +21,7 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/middleware"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 )
@@ -493,12 +494,19 @@ func profile(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 	}
 	if st != nil && st.DB != nil {
 		ctx := r.Context()
-		if cached, ok := redisclient.GetJSON[redisclient.CachedUserProfile](ctx, st.Redis, redisclient.KeyUserProfile(authUser.ID)); ok && cached.EmailVerified != nil {
+		if cached, ok := st.PostCache.GetUserProfile(authUser.ID); ok && cached.EmailVerified != nil {
 			resp.Username = cached.Username
 			resp.Email = cached.Email
 			resp.FullName = strings.TrimSpace(cached.FullName)
 			resp.AvatarImageURL = user.SanitizeImageURL(cached.AvatarImageURL)
 			resp.EmailVerified = *cached.EmailVerified
+		} else if cached, ok := redisclient.GetJSON[redisclient.CachedUserProfile](ctx, st.Redis, redisclient.KeyUserProfile(authUser.ID)); ok && cached.EmailVerified != nil {
+			resp.Username = cached.Username
+			resp.Email = cached.Email
+			resp.FullName = strings.TrimSpace(cached.FullName)
+			resp.AvatarImageURL = user.SanitizeImageURL(cached.AvatarImageURL)
+			resp.EmailVerified = *cached.EmailVerified
+			st.PostCache.PutUserProfile(cached)
 		} else if u, findErr := user.FindByID(ctx, st.DB, authUser.ID); findErr == nil && u != nil {
 			resp.Username = u.Username
 			resp.Email = u.Email
@@ -508,14 +516,16 @@ func profile(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 			}
 			resp.EmailVerified = u.EmailVerified
 			verified := u.EmailVerified
-			redisclient.SetJSON(ctx, st.Redis, redisclient.KeyUserProfile(u.ID), redisclient.CachedUserProfile{
+			prof := redisclient.CachedUserProfile{
 				ID:             u.ID,
 				Username:       u.Username,
 				Email:          u.Email,
 				FullName:       resp.FullName,
 				AvatarImageURL: resp.AvatarImageURL,
 				EmailVerified:  &verified,
-			}, redisclient.TTLUserProfile)
+			}
+			st.PostCache.PutUserProfile(prof)
+			redisclient.SetJSONExactAsync(st.Redis, redisclient.KeyUserProfile(u.ID), prof, redisclient.TTLUserProfile)
 		}
 	}
 	apperr.WriteExpressJSON(w, http.StatusOK, resp)
@@ -523,12 +533,21 @@ func profile(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 
 // GET /auth/logout (src/routes/auth.js:65-73 & replay contract Set E / case 012-auth-logout).
 func logout(w http.ResponseWriter, r *http.Request, st *state.AppState) {
-	if st != nil && st.Redis != nil && st.Config != nil {
+	if st != nil && st.Config != nil {
 		if tok, ok := middleware.ExtractBearerToken(r.Header.Get("Authorization")); ok {
 			if claims, err := middleware.VerifyJWTClaims(tok, st.Config.AccessTokenSecret); err == nil &&
 				claims.Jti != "" && claims.Exp != nil {
 				if remaining := time.Until(time.Unix(*claims.Exp, 0)); remaining > 0 {
-					_ = redisclient.SetString(r.Context(), st.Redis, redisclient.KeyJWTRevoked(claims.Jti), "1", remaining)
+					middleware.MarkJTIRevoked(claims.Jti, *claims.Exp)
+					if st.Redis != nil {
+						_ = redisclient.SetString(r.Context(), st.Redis, redisclient.KeyJWTRevoked(claims.Jti), "1", remaining)
+					}
+					if st.Realtime != nil {
+						st.Realtime.PublishJWTRevocation(realtime.JWTRevocationEvent{
+							Jti:     claims.Jti,
+							ExpUnix: *claims.Exp,
+						})
+					}
 				}
 			}
 		}
