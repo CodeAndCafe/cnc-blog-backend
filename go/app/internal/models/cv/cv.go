@@ -46,6 +46,7 @@ var ReservedUsernames = []string{
 	"cv-studio",
 	"interviews",
 	"messenger",
+	"mini-game",
 	"profile",
 	"settings",
 	"api",

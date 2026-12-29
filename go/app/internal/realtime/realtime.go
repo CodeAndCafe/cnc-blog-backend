@@ -89,6 +89,14 @@ type JWTRevocationEvent struct {
 	ExpUnix int64  `json:"expUnix"`
 }
 
+// MinigameRoomEvent is the broadcast payload sent over GET /api/minigames/monopoly/rooms/{id}/stream.
+type MinigameRoomEvent struct {
+	RoomID  uuid.UUID `json:"roomId"`
+	Kind    string    `json:"kind"`
+	Version int64     `json:"version"`
+	Room    any       `json:"room,omitempty"`
+}
+
 // Subscription delivers broadcast events for a single subscriber and signals lag if
 // more than StreamChannelCapacity events are published before the subscriber drains them.
 type Subscription[T any] struct {
@@ -305,6 +313,7 @@ type RealtimeHub struct {
 	notifications *topic[NotificationStreamEvent]
 	chat          *topic[ChatStreamEvent]
 	presence      *topic[PresenceStreamEvent]
+	minigame      *topic[MinigameRoomEvent]
 
 	redis           *redisclient.Client
 	bridgeActive    atomic.Bool
@@ -342,6 +351,7 @@ func NewRealtimeHub() *RealtimeHub {
 		notifications: newTopic[NotificationStreamEvent](StreamChannelCapacity),
 		chat:          newTopic[ChatStreamEvent](StreamChannelCapacity),
 		presence:      newTopic[PresenceStreamEvent](StreamChannelCapacity),
+		minigame:      newTopic[MinigameRoomEvent](StreamChannelCapacity),
 		shutdownCh:    make(chan struct{}),
 	}
 }
@@ -475,6 +485,22 @@ func (h *RealtimeHub) SubscribePresenceForUser(userID uuid.UUID) *Subscription[P
 // or cross-instance Pub/Sub bridging is active.
 func (h *RealtimeHub) HasPresenceSubscribers() bool {
 	return h.bridgeActive.Load() || h.presence.count() > 0
+}
+
+// PublishMinigameRoom broadcasts a Monopoly room state update to subscribers of event.RoomID.
+func (h *RealtimeHub) PublishMinigameRoom(event MinigameRoomEvent) {
+	if h == nil {
+		return
+	}
+	h.minigame.publishKey(event.RoomID, event)
+	if h.bridgeActive.Load() {
+		h.enqueuePubSub(ChannelMinigame, nil, event)
+	}
+}
+
+// SubscribeMinigameRoom subscribes to live Monopoly room events for roomID in O(1).
+func (h *RealtimeHub) SubscribeMinigameRoom(roomID uuid.UUID) *Subscription[MinigameRoomEvent] {
+	return h.minigame.subscribeKey(roomID)
 }
 
 // RegisterCacheInvalidator registers a callback invoked when a peer instance publishes a cache invalidation.
