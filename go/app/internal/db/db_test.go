@@ -76,80 +76,6 @@ func TestCreateLazyPoolValidatesURIsAndConfig(t *testing.T) {
 	if strings.ContainsAny(UUIDv7MigrationSQL, "\u2014\u2013") {
 		t.Fatal("UUIDv7MigrationSQL contains em/en dash")
 	}
-	if strings.ContainsAny(MinigameSchemaSQL, "\u2014\u2013") {
-		t.Fatal("MinigameSchemaSQL contains em/en dash")
-	}
-	if strings.ContainsAny(MinigameGunnySchemaSQL, "\u2014\u2013") {
-		t.Fatal("MinigameGunnySchemaSQL contains em/en dash")
-	}
-	if strings.ContainsAny(MinigameUnoSchemaSQL, "\u2014\u2013") {
-		t.Fatal("MinigameUnoSchemaSQL contains em/en dash")
-	}
-	if strings.ContainsAny(MinigameKittensSchemaSQL, "\u2014\u2013") {
-		t.Fatal("MinigameKittensSchemaSQL contains em/en dash")
-	}
-	for _, tbl := range []string{
-		"minigame_guest_profiles",
-		"minigame_monopoly_matches",
-		"minigame_monopoly_match_players",
-		"minigame_monopoly_leaderboard",
-	} {
-		if !strings.Contains(MinigameSchemaSQL, "CREATE TABLE IF NOT EXISTS "+tbl) {
-			t.Errorf("missing table %s in MinigameSchemaSQL", tbl)
-		}
-	}
-	if strings.Contains(MinigameSchemaSQL, "DEFAULT gen_random_uuid()") {
-		t.Fatal("MinigameSchemaSQL must use cnc_uuidv7(), not gen_random_uuid()")
-	}
-	for _, tbl := range []string{
-		"minigame_gunny_matches",
-		"minigame_gunny_match_players",
-		"minigame_gunny_leaderboard",
-	} {
-		if !strings.Contains(MinigameGunnySchemaSQL, "CREATE TABLE IF NOT EXISTS "+tbl) {
-			t.Errorf("missing table %s in MinigameGunnySchemaSQL", tbl)
-		}
-	}
-	if strings.Contains(MinigameGunnySchemaSQL, "DEFAULT gen_random_uuid()") {
-		t.Fatal("MinigameGunnySchemaSQL must use cnc_uuidv7(), not gen_random_uuid()")
-	}
-	for _, tbl := range []string{
-		"minigame_gunny_matches",
-		"minigame_gunny_match_players",
-	} {
-		wantAlter := fmt.Sprintf("ALTER TABLE %s ALTER COLUMN id SET DEFAULT cnc_uuidv7();", tbl)
-		if !strings.Contains(MinigameGunnySchemaSQL, wantAlter) {
-			t.Errorf("MinigameGunnySchemaSQL missing %q", wantAlter)
-		}
-	}
-	for _, tbl := range []string{"minigame_uno_matches", "minigame_uno_match_players", "minigame_uno_leaderboard"} {
-		if !strings.Contains(MinigameUnoSchemaSQL, "CREATE TABLE IF NOT EXISTS "+tbl) {
-			t.Errorf("missing table %s in MinigameUnoSchemaSQL", tbl)
-		}
-	}
-	if strings.Contains(MinigameUnoSchemaSQL, "DEFAULT gen_random_uuid()") {
-		t.Fatal("MinigameUnoSchemaSQL must use cnc_uuidv7(), not gen_random_uuid()")
-	}
-	for _, tbl := range []string{"minigame_uno_matches", "minigame_uno_match_players"} {
-		wantAlter := fmt.Sprintf("ALTER TABLE %s ALTER COLUMN id SET DEFAULT cnc_uuidv7();", tbl)
-		if !strings.Contains(MinigameUnoSchemaSQL, wantAlter) {
-			t.Errorf("MinigameUnoSchemaSQL missing %q", wantAlter)
-		}
-	}
-	for _, tbl := range []string{"minigame_kittens_matches", "minigame_kittens_match_players", "minigame_kittens_leaderboard"} {
-		if !strings.Contains(MinigameKittensSchemaSQL, "CREATE TABLE IF NOT EXISTS "+tbl) {
-			t.Errorf("missing table %s in MinigameKittensSchemaSQL", tbl)
-		}
-	}
-	if strings.Contains(MinigameKittensSchemaSQL, "DEFAULT gen_random_uuid()") {
-		t.Fatal("MinigameKittensSchemaSQL must use cnc_uuidv7(), not gen_random_uuid()")
-	}
-	for _, tbl := range []string{"minigame_kittens_matches", "minigame_kittens_match_players"} {
-		wantAlter := fmt.Sprintf("ALTER TABLE %s ALTER COLUMN id SET DEFAULT cnc_uuidv7();", tbl)
-		if !strings.Contains(MinigameKittensSchemaSQL, wantAlter) {
-			t.Errorf("MinigameKittensSchemaSQL missing %q", wantAlter)
-		}
-	}
 	if !strings.Contains(SchemaSQL, "CREATE OR REPLACE FUNCTION cnc_uuidv7(") {
 		t.Fatal("SchemaSQL missing cnc_uuidv7 function")
 	}
@@ -558,10 +484,10 @@ func TestEnsureSchemaMigratesUUIDv4ToV7Idempotently(t *testing.T) {
 		t.Fatalf("email_verification_tokens.user_id = %s, want %s", evtUser, newU2)
 	}
 
-	// Verify all 38 FKs are restored cleanly in temp schema (33 core + 2 monopoly + 1 gunny + 1 uno + 1 kittens).
+	// Verify all 33 core FKs are restored cleanly in temp schema.
 	var fkCount int
-	if err := conn.QueryRow(ctx, `SELECT count(*) FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND con.contype = 'f'`).Scan(&fkCount); err != nil || fkCount != 38 {
-		t.Fatalf("FK count = %d (err=%v), want 38", fkCount, err)
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND con.contype = 'f'`).Scan(&fkCount); err != nil || fkCount != 33 {
+		t.Fatalf("FK count = %d (err=%v), want 33", fkCount, err)
 	}
 
 	// Verify column default cnc_uuidv7() produces a v7 UUID when inserting without explicit id.
@@ -770,26 +696,6 @@ func TestEnsureSchemaWarmBootZeroTableScansAndCoveringIndexes(t *testing.T) {
 		"idx_interviews_tags_gin",
 		"idx_users_verified_directory_order",
 		"idx_cvs_user_published",
-		"idx_minigame_lb_elo",
-		"idx_minigame_lb_best_score",
-		"idx_minigame_lb_wins",
-		"idx_minigame_lb_peak_net_worth",
-		"idx_minigame_lb_type_elo",
-		"idx_minigame_gunny_lb_elo",
-		"idx_minigame_gunny_lb_wins",
-		"idx_minigame_gunny_lb_boss_clears",
-		"idx_minigame_gunny_lb_pit_kos",
-		"idx_minigame_gunny_lb_type_elo",
-		"idx_minigame_uno_lb_elo",
-		"idx_minigame_uno_lb_wins",
-		"idx_minigame_uno_lb_no_mercy_wins",
-		"idx_minigame_uno_lb_uno_catches",
-		"idx_minigame_uno_lb_type_elo",
-		"idx_minigame_kittens_lb_elo",
-		"idx_minigame_kittens_lb_wins",
-		"idx_minigame_kittens_lb_chaos_wins",
-		"idx_minigame_kittens_lb_defuses_used",
-		"idx_minigame_kittens_lb_type_elo",
 	}
 	for _, idxName := range wantIndexes {
 		var exists bool
@@ -861,7 +767,7 @@ func TestEnsureSchemaWarmBootZeroTableScansAndCoveringIndexes(t *testing.T) {
 	}
 	assertPostCount(1)
 
-	// Run #2 completes and records all 7 migrations in schema_migrations.
+	// Run #2 completes and records all 3 migrations in schema_migrations.
 	if err := EnsureSchema(ctx, conn); err != nil {
 		t.Fatalf("EnsureSchema #2: %v", err)
 	}
@@ -870,12 +776,8 @@ func TestEnsureSchemaWarmBootZeroTableScansAndCoveringIndexes(t *testing.T) {
 		MigrationSchemaDDL,
 		MigrationUUIDv7Backfill,
 		MigrationProfileBackfill,
-		MigrationMinigameSchema,
-		MigrationMinigameGunnySchema,
-		MigrationMinigameUnoSchema,
-		MigrationMinigameKittensSchema,
-	}).Scan(&migCount); err != nil || migCount != 7 {
-		t.Fatalf("schema_migrations count = %d (err=%v), want 7", migCount, err)
+	}).Scan(&migCount); err != nil || migCount != 3 {
+		t.Fatalf("schema_migrations count = %d (err=%v), want 3", migCount, err)
 	}
 
 	// Flush backend-local cumulative stats from Run #2 before snapshotting baseline counts

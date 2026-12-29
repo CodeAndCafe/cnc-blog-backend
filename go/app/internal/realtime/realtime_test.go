@@ -391,23 +391,6 @@ func TestPartitionedSubscriptionsIsolateDeliveryAndCleanup(t *testing.T) {
 		t.Fatalf("expected empty partitioned maps after Close, got chat=%d pres=%d notif=%d comm=%d",
 			len(hub.chat.byKey), len(hub.presence.byKey), len(hub.notifications.byKey), len(hub.comments.byKey))
 	}
-
-	roomA := uuid.Must(uuid.NewV7())
-	roomB := uuid.Must(uuid.NewV7())
-	mgA := hub.SubscribeMinigameRoom(roomA)
-	mgB := hub.SubscribeMinigameRoom(roomB)
-	hub.PublishMinigameRoom(MinigameRoomEvent{RoomID: roomA, Kind: "state_update", Version: 7})
-	if ev, _, ok := mgA.TryRecv(); !ok || ev.RoomID != roomA || ev.Version != 7 {
-		t.Fatalf("mgA recv = (%+v, %v)", ev, ok)
-	}
-	if _, _, ok := mgB.TryRecv(); ok {
-		t.Fatal("mgB must not receive events for roomA")
-	}
-	mgA.Close()
-	mgB.Close()
-	if len(hub.minigame.byKey) != 0 {
-		t.Fatalf("expected empty minigame map after Close, got %d", len(hub.minigame.byKey))
-	}
 }
 
 func TestHandlePubSubJWTRevocationSyncAndEchoSuppression(t *testing.T) {

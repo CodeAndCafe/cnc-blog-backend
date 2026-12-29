@@ -35,10 +35,6 @@ const (
 	MigrationSchemaDDL       = "20261229_01_schema_ddl_v2"
 	MigrationUUIDv7Backfill  = "20261229_02_uuid_v4_to_v7"
 	MigrationProfileBackfill = "20261229_03_profile_avatar_backfill"
-	MigrationMinigameSchema        = "20261229_04_minigame_monopoly"
-	MigrationMinigameGunnySchema   = "20261230_05_minigame_gunny"
-	MigrationMinigameUnoSchema     = "20261231_06_minigame_uno"
-	MigrationMinigameKittensSchema = "20261231_07_minigame_kittens"
 )
 
 //go:embed migrate_uuid_v4_to_v7.sql
@@ -217,10 +213,6 @@ func EnsureSchema(ctx context.Context, conn *pgxpool.Conn) error {
 		MigrationSchemaDDL,
 		MigrationUUIDv7Backfill,
 		MigrationProfileBackfill,
-		MigrationMinigameSchema,
-		MigrationMinigameGunnySchema,
-		MigrationMinigameUnoSchema,
-		MigrationMinigameKittensSchema,
 	}
 	applied, err := loadAppliedMigrations(ctx, tx, required)
 	if err != nil {
@@ -228,7 +220,7 @@ func EnsureSchema(ctx context.Context, conn *pgxpool.Conn) error {
 	}
 
 	// Warm boot fast path: all DDL and one-time data backfills are already recorded.
-	if applied[MigrationSchemaDDL] && applied[MigrationUUIDv7Backfill] && applied[MigrationProfileBackfill] && applied[MigrationMinigameSchema] && applied[MigrationMinigameGunnySchema] && applied[MigrationMinigameUnoSchema] && applied[MigrationMinigameKittensSchema] {
+	if applied[MigrationSchemaDDL] && applied[MigrationUUIDv7Backfill] && applied[MigrationProfileBackfill] {
 		if err := tx.Commit(ctx); err != nil {
 			return fmt.Errorf("failed to commit PostgreSQL schema fast-path check: %w", err)
 		}
@@ -241,42 +233,6 @@ func EnsureSchema(ctx context.Context, conn *pgxpool.Conn) error {
 		}
 		if err := recordMigration(ctx, tx, MigrationSchemaDDL); err != nil {
 			return fmt.Errorf("failed to record schema DDL migration: %w", err)
-		}
-	}
-
-	if !applied[MigrationMinigameSchema] {
-		if _, err := tx.Exec(ctx, MinigameSchemaSQL); err != nil {
-			return fmt.Errorf("failed to initialize minigame PostgreSQL schema: %w", err)
-		}
-		if err := recordMigration(ctx, tx, MigrationMinigameSchema); err != nil {
-			return fmt.Errorf("failed to record minigame schema migration: %w", err)
-		}
-	}
-
-	if !applied[MigrationMinigameGunnySchema] {
-		if _, err := tx.Exec(ctx, MinigameGunnySchemaSQL); err != nil {
-			return fmt.Errorf("failed to initialize gunny minigame PostgreSQL schema: %w", err)
-		}
-		if err := recordMigration(ctx, tx, MigrationMinigameGunnySchema); err != nil {
-			return fmt.Errorf("failed to record gunny minigame schema migration: %w", err)
-		}
-	}
-
-	if !applied[MigrationMinigameUnoSchema] {
-		if _, err := tx.Exec(ctx, MinigameUnoSchemaSQL); err != nil {
-			return fmt.Errorf("failed to initialize uno minigame PostgreSQL schema: %w", err)
-		}
-		if err := recordMigration(ctx, tx, MigrationMinigameUnoSchema); err != nil {
-			return fmt.Errorf("failed to record uno minigame schema migration: %w", err)
-		}
-	}
-
-	if !applied[MigrationMinigameKittensSchema] {
-		if _, err := tx.Exec(ctx, MinigameKittensSchemaSQL); err != nil {
-			return fmt.Errorf("failed to initialize kittens minigame PostgreSQL schema: %w", err)
-		}
-		if err := recordMigration(ctx, tx, MigrationMinigameKittensSchema); err != nil {
-			return fmt.Errorf("failed to record kittens minigame schema migration: %w", err)
 		}
 	}
 

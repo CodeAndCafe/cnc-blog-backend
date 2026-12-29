@@ -19,7 +19,6 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/handlers/comments"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/handlers/cvhandler"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/handlers/interviews"
-	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/handlers/minigamehandler"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/handlers/notifications"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/handlers/postscategories"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/handlers/systemupload"
@@ -131,12 +130,10 @@ func buildAppHandlerWithGroups(st *state.AppState) ([]routeGroup, http.Handler) 
 		chathandler.RegisterJSONRoutes(jsonMux, st)
 		callshandler.RegisterJSONRoutes(jsonMux, st, bridge)
 		systemupload.RegisterJSONRoutes(jsonMux, st)
-		minigamehandler.RegisterJSONRoutes(jsonMux, st)
 
 		comments.RegisterSSERoutes(sseMux, st)
 		notifications.RegisterSSERoutes(sseMux, st)
 		chathandler.RegisterSSERoutes(sseMux, st)
-		minigamehandler.RegisterSSERoutes(sseMux, st)
 
 		chathandler.RegisterDownloadRoutes(downloadMux, st)
 		systemupload.RegisterMediaRoutes(downloadMux, st)
@@ -415,7 +412,6 @@ func InitExpressApp(ctx context.Context) (*middleware.ExpressApp, *state.AppStat
 	callshandler.SpawnCallReaper(ctx, st, bridge)
 	chathandler.SpawnPresenceSweeper(ctx, st)
 	postscategories.SpawnPostCacheWarmer(ctx, st)
-	minigamehandler.SpawnRoomSweeper(ctx, st)
 	app := BuildExpressApp(st)
 	return app, st, st.Realtime, nil
 }

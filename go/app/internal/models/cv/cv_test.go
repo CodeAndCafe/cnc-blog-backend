@@ -35,7 +35,7 @@ func TestReservedUsernames(t *testing.T) {
 		"manifest.webmanifest", "MANIFEST.WEBMANIFEST", "manifest.json", "Manifest.Json",
 		"icon.png", "ICON.PNG", "apple-icon.png", "Apple-Icon.Png",
 		"opengraph-image", "OPENGRAPH-IMAGE", "twitter-image", "Twitter-Image",
-		"messenger", "  MESSENGER  ", "mini-game", "MINI-GAME", "runtime-env.js", "RUNTIME-ENV.JS",
+		"messenger", "  MESSENGER  ", "runtime-env.js", "RUNTIME-ENV.JS",
 		"brand", "BRAND", "icons", "Icons",
 	} {
 		if !IsReservedUsername(slug) {

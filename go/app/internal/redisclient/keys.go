@@ -76,21 +76,6 @@ const (
 
 	// TTLCallsActiveHint bounds the cross-instance active-call hint key.
 	TTLCallsActiveHint = 10 * time.Minute
-
-	// TTLMinigameLeaderboard caps cached public minigame leaderboard query pages.
-	TTLMinigameLeaderboard = 60 * time.Second
-
-	// KeyMinigameLeaderboardVersion tracks Monopoly leaderboard cache epoch.
-	KeyMinigameLeaderboardVersion = "cnc:v1:minigame:lb:ver"
-
-	// KeyMinigameGunnyLeaderboardVersion tracks Gunny II leaderboard cache epoch.
-	KeyMinigameGunnyLeaderboardVersion = "cnc:v1:minigame:gunny:lb:ver"
-
-	// KeyMinigameUnoLeaderboardVersion tracks UNO Studio-HD leaderboard cache epoch.
-	KeyMinigameUnoLeaderboardVersion = "cnc:v1:minigame:uno:lb:ver"
-
-	// KeyMinigameKittensLeaderboardVersion tracks Exploding Kittens Studio-HD leaderboard cache epoch.
-	KeyMinigameKittensLeaderboardVersion = "cnc:v1:minigame:kittens:lb:ver"
 )
 
 // CachedUserProfile stores non-sensitive user profile and avatar fields in Valkey (never password hashes).
@@ -196,24 +181,4 @@ func KeyOIDCState(csrfState string) string {
 // KeyMediaVariant builds the cache key for a transformed media image variant.
 func KeyMediaVariant(variantID string) string {
 	return "cnc:v1:media:img:" + hashSegment(variantID)
-}
-
-// KeyMinigameLeaderboard builds the versioned cache key for Monopoly leaderboard queries.
-func KeyMinigameLeaderboard(ver uint64, querySignature string) string {
-	return fmt.Sprintf("cnc:v1:minigame:lb:v%d:%s", ver, hashSegment(querySignature))
-}
-
-// KeyMinigameGunnyLeaderboard builds the versioned cache key for Gunny II leaderboard queries.
-func KeyMinigameGunnyLeaderboard(ver uint64, querySignature string) string {
-	return fmt.Sprintf("cnc:v1:minigame:gunny:lb:v%d:%s", ver, hashSegment(querySignature))
-}
-
-// KeyMinigameUnoLeaderboard builds the versioned cache key for UNO Studio-HD leaderboard queries.
-func KeyMinigameUnoLeaderboard(ver uint64, querySignature string) string {
-	return fmt.Sprintf("cnc:v1:minigame:uno:lb:v%d:%s", ver, hashSegment(querySignature))
-}
-
-// KeyMinigameKittensLeaderboard builds the versioned cache key for Exploding Kittens Studio-HD leaderboard queries.
-func KeyMinigameKittensLeaderboard(ver uint64, querySignature string) string {
-	return fmt.Sprintf("cnc:v1:minigame:kittens:lb:v%d:%s", ver, hashSegment(querySignature))
 }

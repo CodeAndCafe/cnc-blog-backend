@@ -118,9 +118,7 @@ BEGIN
           'chat_calls',
           'chat_call_participants',
           'chat_attachments',
-          'chat_message_reactions',
-          'minigame_guest_profiles',
-          'minigame_monopoly_match_players'
+          'chat_message_reactions'
       ])
     ORDER BY c.relname, con.conname;
 
@@ -526,14 +524,6 @@ BEGIN
     WHERE r.message_id = s.orig_msg_id
       AND r.user_id = s.orig_user_id
       AND r.emoji = s.orig_emoji;
-
-    -- 15. minigame_guest_profiles claimed_by_user_id FK reference
-    IF to_regclass('minigame_guest_profiles') IS NOT NULL THEN
-        UPDATE minigame_guest_profiles AS g
-        SET claimed_by_user_id = m.new_id
-        FROM _cnc_uuidv7_map m
-        WHERE m.tbl = 'users' AND m.old_id = g.claimed_by_user_id;
-    END IF;
 
     -- Restore and validate all foreign key constraints
     FOR v_fk IN SELECT rel, conname, condef FROM _cnc_uuidv7_saved_fks LOOP

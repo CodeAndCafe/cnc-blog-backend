@@ -24,8 +24,6 @@ const (
 	ChannelCacheInvalidate = "cnc:v1:pubsub:cache"
 	// ChannelJWTRevoked is the Redis Pub/Sub channel for cross-instance JWT jti revocation sync.
 	ChannelJWTRevoked = "cnc:v1:pubsub:jwt_revoked"
-	// ChannelMinigame is the Redis Pub/Sub channel for live minigame room state updates.
-	ChannelMinigame = "cnc:v1:pubsub:minigame"
 
 	pubsubOutboxCapacity   = 2048
 	pubsubPublishBatchMax  = 64
@@ -159,7 +157,6 @@ func (h *RealtimeHub) runPubSubSubscriber(ctx context.Context, _ context.CancelF
 		ChannelPresence,
 		ChannelCacheInvalidate,
 		ChannelJWTRevoked,
-		ChannelMinigame,
 	}
 
 	defer h.pubsubConnected.Store(false)
@@ -292,13 +289,5 @@ func (h *RealtimeHub) handlePubSubMessage(channel, data string) {
 			return
 		}
 		h.dispatchJWTRevocation(ev)
-
-	case ChannelMinigame:
-		var ev MinigameRoomEvent
-		if err := json.Unmarshal(env.Payload, &ev); err != nil {
-			slog.Warn("Invalid Pub/Sub minigame payload", "error", err)
-			return
-		}
-		h.minigame.publishKey(ev.RoomID, ev)
 	}
 }
