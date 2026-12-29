@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
 )
@@ -157,5 +159,53 @@ func TestNilCacheReceiverIsSafe(t *testing.T) {
 	})
 	if err != nil || string(p.Body) != `{"ok":true}` {
 		t.Fatalf("nil DoDetail = (%+v, %v)", p, err)
+	}
+}
+
+func TestPrecompressedPayloadAndCVCacheAndRemoteInvalidation(t *testing.T) {
+	c := New()
+	ownerA := uuid.MustParse("01960101-0000-7000-8000-000000000001")
+	ownerB := uuid.MustParse("01960101-0000-7000-8000-000000000002")
+
+	raw := []byte(`{"posts":[{"id":"1","title":"Precompressed L1 Cache Payload Test"}]}`)
+	p := NewOwnedCachedPayload(raw, "", []uuid.UUID{ownerA, ownerA})
+	if !p.HasKnownOwners() || !p.ContainsOwner(ownerA) || p.ContainsOwner(ownerB) {
+		t.Fatalf("owner metadata mismatch: %+v", p.OwnerIDs)
+	}
+	gz := p.GzipBytes()
+	br := p.BrotliBytes()
+	if len(gz) == 0 || len(br) == 0 {
+		t.Fatalf("expected non-empty precompressed buffers: gz=%d br=%d", len(gz), len(br))
+	}
+	// Repeat calls return the exact same cached byte slice.
+	if &gz[0] != &p.GzipBytes()[0] || &br[0] != &p.BrotliBytes()[0] {
+		t.Fatal("expected lazy compressed buffers to be reused across calls")
+	}
+
+	c.PutCVIndex(NewCachedPayload([]byte(`{"cvs":[{"username":"hieulm"}]}`), ""))
+	c.PutCVDetail("HieuLM", true, NewOwnedCachedPayload([]byte(`{"user":{"username":"hieulm"},"posts":[]}`), "", []uuid.UUID{ownerA}))
+	c.PutCVDetail("HieuLM", false, NewOwnedCachedPayload([]byte(`{"user":{"username":"hieulm"},"posts":[]}`), "", []uuid.UUID{ownerA}))
+
+	if idx, ok := c.GetCVIndex(); !ok || idx.ETag == "" {
+		t.Fatalf("GetCVIndex = (%+v, %v)", idx, ok)
+	}
+	if cvd, ok := c.GetCVDetail("hieulm", true); !ok || !cvd.ContainsOwner(ownerA) {
+		t.Fatalf("GetCVDetail(hieulm, true) = (%+v, %v)", cvd, ok)
+	}
+
+	c.ApplyRemoteInvalidation(realtime.CacheInvalidationEvent{Scope: ScopeCVDetail, Keys: []string{"hieulm"}})
+	if _, ok := c.GetCVDetail("hieulm", true); ok {
+		t.Fatal("expected hieulm CV detail (with posts) evicted")
+	}
+	if _, ok := c.GetCVDetail("hieulm", false); ok {
+		t.Fatal("expected hieulm CV detail (no posts) evicted")
+	}
+	if _, ok := c.GetCVIndex(); !ok {
+		t.Fatal("expected CV index preserved on ScopeCVDetail")
+	}
+
+	c.ApplyRemoteInvalidation(realtime.CacheInvalidationEvent{Scope: ScopeCVIndex})
+	if _, ok := c.GetCVIndex(); ok {
+		t.Fatal("expected CV index evicted on ScopeCVIndex")
 	}
 }

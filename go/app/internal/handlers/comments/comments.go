@@ -164,10 +164,12 @@ func buildCommentEntry(postID uuid.UUID, postSlug string, docs []comment.Comment
 		PostSlug: postSlug,
 		Comments: docs,
 	}
+	p := postcache.NewCachedPayload(anonBody, "")
 	return postcache.CachedCommentEntry{
-		AnonBody: anonBody,
-		AnonETag: apperr.ComputeWeakETag(anonBody),
-		RawValue: payload,
+		AnonBody:    anonBody,
+		AnonETag:    p.ETag,
+		RawValue:    payload,
+		AnonPayload: &p,
 	}, payload, nil
 }
 
@@ -193,8 +195,16 @@ func extractCachedCommentsPayload(raw any) (comment.PostCommentsLookup, bool) {
 	}
 }
 
-func writeCommentEntryResponse(w http.ResponseWriter, entry postcache.CachedCommentEntry, viewerID *uuid.UUID) {
+func writeCommentEntryResponse(w http.ResponseWriter, r *http.Request, entry postcache.CachedCommentEntry, viewerID *uuid.UUID) {
 	if viewerID == nil {
+		if entry.AnonPayload != nil {
+			middleware.WritePrecompressedJSON(
+				w, r, http.StatusOK,
+				entry.AnonPayload.Body, entry.AnonPayload.ETag,
+				entry.AnonPayload.GzipBytes, entry.AnonPayload.BrotliBytes,
+			)
+			return
+		}
 		apperr.WriteExpressJSONBytesWithETag(w, http.StatusOK, entry.AnonBody, entry.AnonETag)
 		return
 	}
@@ -250,12 +260,12 @@ func listPostComments(w http.ResponseWriter, r *http.Request, st *state.AppState
 	commentsVer := cache.CommentsVersion(ctx, st.Redis)
 
 	if entry, ok := cache.GetComments(trimmed); ok {
-		writeCommentEntryResponse(w, entry, viewerID)
+		writeCommentEntryResponse(w, r, entry, viewerID)
 		return
 	}
 	if formatted != "" && formatted != trimmed {
 		if entry, ok := cache.GetComments(formatted); ok {
-			writeCommentEntryResponse(w, entry, viewerID)
+			writeCommentEntryResponse(w, r, entry, viewerID)
 			return
 		}
 	}
@@ -267,7 +277,7 @@ func listPostComments(w http.ResponseWriter, r *http.Request, st *state.AppState
 			if err := json.Unmarshal(raw, &cached); err == nil && cached.PostID != uuid.Nil {
 				if entry, _, bErr := buildCommentEntry(cached.PostID, cached.PostSlug, cached.Comments); bErr == nil {
 					cache.PutComments(entry, cached.PostSlug, cached.PostID.String(), trimmed)
-					writeCommentEntryResponse(w, entry, viewerID)
+					writeCommentEntryResponse(w, r, entry, viewerID)
 					return
 				}
 			}
@@ -307,7 +317,7 @@ func listPostComments(w http.ResponseWriter, r *http.Request, st *state.AppState
 		appErr.WriteResponse(w)
 		return
 	}
-	writeCommentEntryResponse(w, entry, viewerID)
+	writeCommentEntryResponse(w, r, entry, viewerID)
 }
 
 func writePing(w http.ResponseWriter) error {

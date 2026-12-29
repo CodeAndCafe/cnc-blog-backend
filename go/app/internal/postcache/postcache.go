@@ -1,6 +1,6 @@
 // Package postcache provides a bounded in-process L1 LRU cache, singleflight stampede protection,
-// cached Valkey version epochs, and cross-instance Pub/Sub invalidation for public blog post feeds,
-// post details, categories, and comment threads.
+// cached Valkey version epochs, pre-compressed gzip/Brotli response buffers, and cross-instance
+// Pub/Sub invalidation for public blog post feeds, post details, categories, comment threads, and CVs.
 package postcache
 
 import (
@@ -8,8 +8,10 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
@@ -43,36 +45,54 @@ const (
 	categoriesMaxEntries  = 128
 	categoriesMaxItemSize = 128 * 1024
 
+	cvIndexMaxBytes    = 1 * 1024 * 1024
+	cvIndexMaxEntries  = 4
+	cvIndexMaxItemSize = 512 * 1024
+
+	cvDetailsMaxBytes    = 8 * 1024 * 1024
+	cvDetailsMaxEntries  = 256
+	cvDetailsMaxItemSize = 512 * 1024
+
+	cvIndexCacheKey = "index"
+
 	ScopePostsLists   = "posts_lists"
 	ScopePostDetail   = "post_detail"
 	ScopePostsAll     = "posts_all"
 	ScopeCommentsPost = "comments_post"
 	ScopeCommentsAll  = "comments_all"
+	ScopeCVIndex      = "cv_index"
+	ScopeCVDetail     = "cv_detail"
+	ScopeCVAll        = "cv_all"
 )
 
-// CachedPayload holds pre-serialized public anonymous JSON bytes and a pre-computed weak ETag.
+// CachedPayload holds pre-serialized public anonymous JSON bytes, a pre-computed weak ETag,
+// lazy pre-compressed gzip/Brotli byte slices, and optional owner UUID metadata.
 type CachedPayload struct {
-	Body []byte
-	ETag string
+	Body         []byte
+	ETag         string
+	OwnerIDs     []uuid.UUID
+	HasOwnerMeta bool
+	variants     *compressedVariants
 }
 
 // CachedCommentEntry holds pre-serialized anonymous comments JSON plus an optional raw value
 // (e.g. cached comment docs) so authenticated viewers can compute hasLiked/isOwner without DB hits.
 type CachedCommentEntry struct {
-	AnonBody []byte
-	AnonETag string
-	RawValue any
+	AnonBody    []byte
+	AnonETag    string
+	RawValue    any
+	AnonPayload *CachedPayload
 }
 
 type lruItem struct {
 	key       string
 	value     any
 	size      int
-	expiresAt time.Time
+	expiresAt int64 // unix nanos; 0 means no expiry
 }
 
 type boundedLRU struct {
-	mu          sync.Mutex
+	mu          sync.RWMutex
 	maxBytes    int
 	maxEntries  int
 	maxItemSize int
@@ -97,30 +117,48 @@ func (c *boundedLRU) get(key string) (any, bool) {
 	if c == nil || key == "" {
 		return nil, false
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	nowNano := time.Now().UnixNano()
+	c.mu.RLock()
 	elem, ok := c.items[key]
 	if !ok {
+		c.mu.RUnlock()
 		return nil, false
 	}
 	item := elem.Value.(*lruItem)
-	if !item.expiresAt.IsZero() && time.Now().After(item.expiresAt) {
-		delete(c.items, key)
-		c.ll.Remove(elem)
-		c.totalBytes -= item.size
+	if item.expiresAt != 0 && nowNano > item.expiresAt {
+		c.mu.RUnlock()
+		c.mu.Lock()
+		if curElem, stillThere := c.items[key]; stillThere {
+			curItem := curElem.Value.(*lruItem)
+			if curItem.expiresAt != 0 && time.Now().UnixNano() > curItem.expiresAt {
+				delete(c.items, key)
+				c.ll.Remove(curElem)
+				c.totalBytes -= curItem.size
+			}
+		}
+		c.mu.Unlock()
 		return nil, false
 	}
-	c.ll.MoveToFront(elem)
-	return item.value, true
+	val := item.value
+	needPromote := c.ll.Len() >= c.maxEntries/2 && elem != c.ll.Front()
+	c.mu.RUnlock()
+
+	if needPromote && c.mu.TryLock() {
+		if curElem, stillThere := c.items[key]; stillThere {
+			c.ll.MoveToFront(curElem)
+		}
+		c.mu.Unlock()
+	}
+	return val, true
 }
 
 func (c *boundedLRU) put(key string, value any, size int) {
 	if c == nil || key == "" || size <= 0 || size > c.maxItemSize || size > c.maxBytes {
 		return
 	}
-	var exp time.Time
+	var exp int64
 	if c.ttl > 0 {
-		exp = time.Now().Add(c.ttl)
+		exp = time.Now().Add(c.ttl).UnixNano()
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -181,9 +219,10 @@ func (c *boundedLRU) len() int {
 	if c == nil {
 		return 0
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.ll.Len()
+	c.mu.RLock()
+	n := c.ll.Len()
+	c.mu.RUnlock()
+	return n
 }
 
 func (c *boundedLRU) evictLocked() {
@@ -200,25 +239,28 @@ func (c *boundedLRU) evictLocked() {
 }
 
 type cachedEpoch struct {
+	val         atomic.Uint64
+	expiresNano atomic.Int64 // 0 means uninitialized
 	mu          sync.Mutex
-	val         uint64
-	initialized bool
-	expiresAt   time.Time
 }
 
 func (e *cachedEpoch) get(ctx context.Context, rc *redisclient.Client, key string, ttl time.Duration, onEpochChange func()) uint64 {
 	if rc == nil {
 		return 0
 	}
-	now := time.Now()
+	nowNano := time.Now().UnixNano()
+	if exp := e.expiresNano.Load(); exp > 0 && nowNano < exp {
+		return e.val.Load()
+	}
+
 	e.mu.Lock()
-	if e.initialized && now.Before(e.expiresAt) {
-		v := e.val
+	if exp := e.expiresNano.Load(); exp > 0 && time.Now().UnixNano() < exp {
+		v := e.val.Load()
 		e.mu.Unlock()
 		return v
 	}
-	prev := e.val
-	wasInit := e.initialized
+	prev := e.val.Load()
+	wasInit := e.expiresNano.Load() != 0
 	e.mu.Unlock()
 
 	fresh, ok := redisclient.GetVersionFast(ctx, rc, key)
@@ -228,12 +270,11 @@ func (e *cachedEpoch) get(ctx context.Context, rc *redisclient.Client, key strin
 
 	changed := false
 	e.mu.Lock()
-	if wasInit && fresh != e.val {
+	if wasInit && fresh != e.val.Load() {
 		changed = true
 	}
-	e.val = fresh
-	e.initialized = true
-	e.expiresAt = time.Now().Add(ttl)
+	e.val.Store(fresh)
+	e.expiresNano.Store(time.Now().Add(ttl).UnixNano())
 	e.mu.Unlock()
 
 	if changed && onEpochChange != nil {
@@ -244,16 +285,14 @@ func (e *cachedEpoch) get(ctx context.Context, rc *redisclient.Client, key strin
 
 func (e *cachedEpoch) set(ver uint64, ttl time.Duration) {
 	e.mu.Lock()
-	e.val = ver
-	e.initialized = true
-	e.expiresAt = time.Now().Add(ttl)
+	e.val.Store(ver)
+	e.expiresNano.Store(time.Now().Add(ttl).UnixNano())
 	e.mu.Unlock()
 }
 
 func (e *cachedEpoch) reset() {
 	e.mu.Lock()
-	e.initialized = false
-	e.expiresAt = time.Time{}
+	e.expiresNano.Store(0)
 	e.mu.Unlock()
 }
 
@@ -263,6 +302,8 @@ type Cache struct {
 	details    *boundedLRU
 	comments   *boundedLRU
 	categories *boundedLRU
+	cvIndex    *boundedLRU
+	cvDetails  *boundedLRU
 
 	listEpoch     cachedEpoch
 	detailEpoch   cachedEpoch
@@ -273,6 +314,8 @@ type Cache struct {
 	detailSF   singleflight.Group
 	commentsSF singleflight.Group
 	catSF      singleflight.Group
+	cvIndexSF  singleflight.Group
+	cvDetailSF singleflight.Group
 }
 
 // New constructs a bounded Cache with production-safe memory limits and TTLs.
@@ -293,6 +336,8 @@ func NewWithTTL(l1TTL, versionTTL time.Duration) *Cache {
 		details:    newBoundedLRU(detailsMaxBytes, detailsMaxEntries, detailsMaxItemSize, l1TTL),
 		comments:   newBoundedLRU(commentsMaxBytes, commentsMaxEntries, commentsMaxItemSize, l1TTL),
 		categories: newBoundedLRU(categoriesMaxBytes, categoriesMaxEntries, categoriesMaxItemSize, l1TTL),
+		cvIndex:    newBoundedLRU(cvIndexMaxBytes, cvIndexMaxEntries, cvIndexMaxItemSize, l1TTL),
+		cvDetails:  newBoundedLRU(cvDetailsMaxBytes, cvDetailsMaxEntries, cvDetailsMaxItemSize, l1TTL),
 		versionTTL: versionTTL,
 	}
 }
@@ -365,6 +410,15 @@ func normalizeDetailKey(ref string) string {
 	return strings.TrimSpace(ref)
 }
 
+func payloadAccountedSize(p CachedPayload) int {
+	sz := len(p.Body) + len(p.ETag)
+	if len(p.Body) >= minPrecompressBytes {
+		// Reserve budget for lazily compressed gzip + Brotli variants (~1.5x-2x raw JSON max).
+		sz += len(p.Body)
+	}
+	return sz
+}
+
 // GetList retrieves a cached anonymous post list payload from L1.
 func (c *Cache) GetList(key string) (CachedPayload, bool) {
 	if c == nil {
@@ -383,10 +437,8 @@ func (c *Cache) PutList(key string, p CachedPayload) {
 	if c == nil || len(p.Body) == 0 {
 		return
 	}
-	if p.ETag == "" {
-		p.ETag = apperr.ComputeWeakETag(p.Body)
-	}
-	c.lists.put(key, p, len(p.Body)+len(p.ETag))
+	p.ensureReady()
+	c.lists.put(key, p, payloadAccountedSize(p))
 }
 
 // GetDetail retrieves a cached anonymous post detail payload from L1.
@@ -407,10 +459,8 @@ func (c *Cache) PutDetail(p CachedPayload, refs ...string) {
 	if c == nil || len(p.Body) == 0 {
 		return
 	}
-	if p.ETag == "" {
-		p.ETag = apperr.ComputeWeakETag(p.Body)
-	}
-	sz := len(p.Body) + len(p.ETag)
+	p.ensureReady()
+	sz := payloadAccountedSize(p)
 	seen := make(map[string]struct{}, len(refs))
 	for _, ref := range refs {
 		norm := normalizeDetailKey(ref)
@@ -446,6 +496,12 @@ func (c *Cache) PutComments(entry CachedCommentEntry, refs ...string) {
 	if entry.AnonETag == "" {
 		entry.AnonETag = apperr.ComputeWeakETag(entry.AnonBody)
 	}
+	if entry.AnonPayload == nil {
+		p := NewCachedPayload(entry.AnonBody, entry.AnonETag)
+		entry.AnonPayload = &p
+	} else {
+		entry.AnonPayload.ensureReady()
+	}
 	sz := len(entry.AnonBody)*2 + len(entry.AnonETag)
 	seen := make(map[string]struct{}, len(refs))
 	for _, ref := range refs {
@@ -479,10 +535,102 @@ func (c *Cache) PutCategories(pattern string, p CachedPayload) {
 	if c == nil || len(p.Body) == 0 {
 		return
 	}
-	if p.ETag == "" {
-		p.ETag = apperr.ComputeWeakETag(p.Body)
+	p.ensureReady()
+	c.categories.put(pattern, p, payloadAccountedSize(p))
+}
+
+func cvDetailKey(username string, includePosts bool) string {
+	norm := strings.ToLower(strings.TrimSpace(username))
+	if norm == "" {
+		return ""
 	}
-	c.categories.put(pattern, p, len(p.Body)+len(p.ETag))
+	if includePosts {
+		return norm + ":p1"
+	}
+	return norm + ":p0"
+}
+
+// GetCVIndex retrieves cached GET /api/cv payload from L1.
+func (c *Cache) GetCVIndex() (CachedPayload, bool) {
+	if c == nil {
+		return CachedPayload{}, false
+	}
+	v, ok := c.cvIndex.get(cvIndexCacheKey)
+	if !ok {
+		return CachedPayload{}, false
+	}
+	p, ok := v.(CachedPayload)
+	return p, ok
+}
+
+// PutCVIndex stores a pre-serialized GET /api/cv payload in L1.
+func (c *Cache) PutCVIndex(p CachedPayload) {
+	if c == nil || len(p.Body) == 0 {
+		return
+	}
+	p.ensureReady()
+	c.cvIndex.put(cvIndexCacheKey, p, payloadAccountedSize(p))
+}
+
+// GetCVDetail retrieves a cached public GET /api/cv/{username} payload from L1.
+func (c *Cache) GetCVDetail(username string, includePosts bool) (CachedPayload, bool) {
+	if c == nil {
+		return CachedPayload{}, false
+	}
+	key := cvDetailKey(username, includePosts)
+	if key == "" {
+		return CachedPayload{}, false
+	}
+	v, ok := c.cvDetails.get(key)
+	if !ok {
+		return CachedPayload{}, false
+	}
+	p, ok := v.(CachedPayload)
+	return p, ok
+}
+
+// PutCVDetail stores a pre-serialized public GET /api/cv/{username} payload in L1.
+func (c *Cache) PutCVDetail(username string, includePosts bool, p CachedPayload) {
+	if c == nil || len(p.Body) == 0 {
+		return
+	}
+	key := cvDetailKey(username, includePosts)
+	if key == "" {
+		return
+	}
+	p.ensureReady()
+	c.cvDetails.put(key, p, payloadAccountedSize(p))
+}
+
+// InvalidateCVIndex clears the cached public CV index from L1.
+func (c *Cache) InvalidateCVIndex() {
+	if c == nil {
+		return
+	}
+	c.cvIndex.clear()
+}
+
+// InvalidateCVDetail evicts both includePosts=true and includePosts=false L1 entries for each username.
+func (c *Cache) InvalidateCVDetail(usernames ...string) {
+	if c == nil || len(usernames) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(usernames)*2)
+	for _, u := range usernames {
+		if k1 := cvDetailKey(u, true); k1 != "" {
+			keys = append(keys, k1, cvDetailKey(u, false))
+		}
+	}
+	c.cvDetails.delete(keys...)
+}
+
+// InvalidateCVAll clears both public CV index and all public CV detail entries from L1.
+func (c *Cache) InvalidateCVAll() {
+	if c == nil {
+		return
+	}
+	c.cvIndex.clear()
+	c.cvDetails.clear()
 }
 
 // InvalidateLists clears all cached post lists and category autocomplete entries in L1.
@@ -531,6 +679,8 @@ func (c *Cache) InvalidateAll() {
 	c.details.clear()
 	c.comments.clear()
 	c.categories.clear()
+	c.cvIndex.clear()
+	c.cvDetails.clear()
 	c.listEpoch.reset()
 	c.detailEpoch.reset()
 	c.commentsEpoch.reset()
@@ -558,6 +708,12 @@ func (c *Cache) ApplyRemoteInvalidation(ev realtime.CacheInvalidationEvent) {
 	case ScopeCommentsAll:
 		c.comments.clear()
 		c.commentsEpoch.reset()
+	case ScopeCVIndex:
+		c.InvalidateCVIndex()
+	case ScopeCVDetail:
+		c.InvalidateCVDetail(ev.Keys...)
+	case ScopeCVAll:
+		c.InvalidateCVAll()
 	}
 }
 
@@ -591,6 +747,23 @@ func (c *Cache) DoCategories(ctx context.Context, key string, fn func(context.Co
 		return fn(ctx)
 	}
 	return doCoalesced(ctx, &c.catSF, key, fn)
+}
+
+// DoCVIndex coalesces concurrent uncached public CV index queries using singleflight.
+func (c *Cache) DoCVIndex(ctx context.Context, fn func(context.Context) (CachedPayload, *apperr.AppError)) (CachedPayload, *apperr.AppError) {
+	if c == nil {
+		return fn(ctx)
+	}
+	return doCoalesced(ctx, &c.cvIndexSF, cvIndexCacheKey, fn)
+}
+
+// DoCVDetail coalesces concurrent uncached public CV detail queries using singleflight.
+func (c *Cache) DoCVDetail(ctx context.Context, username string, includePosts bool, fn func(context.Context) (CachedPayload, *apperr.AppError)) (CachedPayload, *apperr.AppError) {
+	if c == nil {
+		return fn(ctx)
+	}
+	key := cvDetailKey(username, includePosts)
+	return doCoalesced(ctx, &c.cvDetailSF, key, fn)
 }
 
 func doCoalesced[T any](

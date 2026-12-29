@@ -18,10 +18,10 @@ import (
 )
 
 const (
-	startupWarmupLimit   int64 = 30
-	startupWarmupTimeout       = 15 * time.Second
-	mutationWarmupLimit  int64 = 12
-	mutationWarmupTimeout      = 5 * time.Second
+	startupWarmupLimit    int64 = 30
+	startupWarmupTimeout        = 15 * time.Second
+	mutationWarmupLimit   int64 = 12
+	mutationWarmupTimeout       = 5 * time.Second
 )
 
 type warmupPageSpec struct {
@@ -106,6 +106,7 @@ func WarmRecentPostsCache(ctx context.Context, st *state.AppState, limit int64, 
 		}
 		sliceCopy := make([]enrichedPostListJSON, endIdx-startIdx)
 		copy(sliceCopy, allListItems[startIdx:endIdx])
+		sliceOwners := collectPostRowOwners(items[startIdx:endIdx])
 
 		resp := paginatedPostsResponse{
 			Posts:       sliceCopy,
@@ -117,12 +118,13 @@ func WarmRecentPostsCache(ctx context.Context, st *state.AppState, limit int64, 
 		if mErr != nil {
 			continue
 		}
-		etag := apperr.ComputeWeakETag(body)
+		p := postcache.NewOwnedCachedPayload(body, "", sliceOwners)
+		p.Precompress()
 		canonKey := canonicalPostsQueryKey(
 			jsQueryParam{kind: jsQuerySingle, value: itoaFast(spec.pageNumber)},
 			jsQueryParam{kind: jsQuerySingle, value: itoaFast(spec.pageSize)},
 		)
-		cache.PutList(canonKey, postcache.CachedPayload{Body: body, ETag: etag})
+		cache.PutList(canonKey, p)
 		if st.Redis != nil {
 			redisclient.SetBytesAsync(st.Redis, redisclient.KeyPostsList(listVer, canonKey), body, redisclient.TTLPosts)
 		}
@@ -132,9 +134,10 @@ func WarmRecentPostsCache(ctx context.Context, st *state.AppState, limit int64, 
 	if int64(len(allListItems)) == totalPosts {
 		resp := postsListResponse{Posts: allListItems}
 		if body, mErr := apperr.MarshalJSONNoEscape(resp); mErr == nil {
-			etag := apperr.ComputeWeakETag(body)
+			p := postcache.NewOwnedCachedPayload(body, "", collectPostRowOwners(items))
+			p.Precompress()
 			canonKey := canonicalPostsQueryKey(jsQueryParam{}, jsQueryParam{})
-			cache.PutList(canonKey, postcache.CachedPayload{Body: body, ETag: etag})
+			cache.PutList(canonKey, p)
 			if st.Redis != nil {
 				redisclient.SetBytesAsync(st.Redis, redisclient.KeyPostsList(listVer, canonKey), body, redisclient.TTLPosts)
 			}
@@ -155,10 +158,15 @@ func WarmRecentPostsCache(ctx context.Context, st *state.AppState, limit int64, 
 		if mErr != nil {
 			continue
 		}
-		etag := apperr.ComputeWeakETag(body)
+		var owners []uuid.UUID
+		if items[i].Doc.UserID != nil {
+			owners = []uuid.UUID{*items[i].Doc.UserID}
+		}
+		p := postcache.NewOwnedCachedPayload(body, "", owners)
+		p.Precompress()
 		slugRef := items[i].Doc.Slug
 		idRef := items[i].Doc.ID.String()
-		cache.PutDetail(postcache.CachedPayload{Body: body, ETag: etag}, slugRef, idRef)
+		cache.PutDetail(p, slugRef, idRef)
 		if st.Redis != nil {
 			redisclient.SetBytesAsync(st.Redis, redisclient.KeyPostDetail(detailVer, slugRef), body, redisclient.TTLPosts)
 			redisclient.SetBytesAsync(st.Redis, redisclient.KeyPostDetail(detailVer, idRef), body, redisclient.TTLPosts)

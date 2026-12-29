@@ -17,6 +17,7 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/base"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/cv"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/postcache"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/presence"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
@@ -218,6 +219,7 @@ func TestPublicCVExcludesUnverifiedAccounts(t *testing.T) {
 		Realtime:           realtime.NewRealtimeHub(),
 		Presence:           presence.NewPresenceHub(),
 		StickerRateLimiter: stickers.NewStickerRateLimiter(),
+		PostCache:          postcache.New(),
 	}
 
 	mux := http.NewServeMux()
@@ -230,23 +232,55 @@ func TestPublicCVExcludesUnverifiedAccounts(t *testing.T) {
 		t.Fatalf("GET /api/cv/hidden_unverified = %d, want 404 (body=%s)", recHidden.Code, recHidden.Body.String())
 	}
 
-	// Verified user CV must return 200.
+	// Verified user CV must return 200 and populate L1 precompressed cache.
 	recPublic := httptest.NewRecorder()
 	mux.ServeHTTP(recPublic, httptest.NewRequest(http.MethodGet, "/api/cv/public_verified", nil))
 	if recPublic.Code != http.StatusOK {
 		t.Fatalf("GET /api/cv/public_verified = %d, want 200 (body=%s)", recPublic.Code, recPublic.Body.String())
 	}
+	if _, ok := st.PostCache.GetCVDetail("public_verified", true); !ok {
+		t.Fatal("expected GET /api/cv/public_verified to populate L1 CV detail cache")
+	}
 
-	// Public CV index must include only verified users.
+	// Public CV index must include only verified users and populate L1 index cache.
 	recIndex := httptest.NewRecorder()
 	mux.ServeHTTP(recIndex, httptest.NewRequest(http.MethodGet, "/api/cv", nil))
 	if recIndex.Code != http.StatusOK {
 		t.Fatalf("GET /api/cv = %d, want 200 (body=%s)", recIndex.Code, recIndex.Body.String())
+	}
+	if _, ok := st.PostCache.GetCVIndex(); !ok {
+		t.Fatal("expected GET /api/cv to populate L1 CV index cache")
 	}
 	if strings.Contains(recIndex.Body.String(), "hidden_unverified") {
 		t.Fatalf("GET /api/cv leaked unverified user: %s", recIndex.Body.String())
 	}
 	if !strings.Contains(recIndex.Body.String(), "public_verified") {
 		t.Fatalf("GET /api/cv missing verified user: %s", recIndex.Body.String())
+	}
+
+	// Updating CV to private immediately evicts public L1 CV detail and index caches.
+	ownerTok, _ := middleware.SignJWT(middleware.JwtUser{
+		ID:       verifiedUser.ID,
+		Username: verifiedUser.Username,
+		Email:    verifiedUser.Email,
+	}, st.Config.AccessTokenSecret)
+	putReq := httptest.NewRequest(http.MethodPut, "/api/me/cv", strings.NewReader(`{"isPublished":false,"fullName":"Public Verified","headline":"Private Now"}`))
+	putReq.Header.Set("Content-Type", "application/json")
+	putReq.Header.Set("Authorization", "Bearer "+ownerTok)
+	recPut := httptest.NewRecorder()
+	mux.ServeHTTP(recPut, putReq)
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("PUT /api/me/cv = %d (%s)", recPut.Code, recPut.Body.String())
+	}
+	if _, ok := st.PostCache.GetCVDetail("public_verified", true); ok {
+		t.Fatal("expected unpublishing CV to evict L1 CV detail cache")
+	}
+	if _, ok := st.PostCache.GetCVIndex(); ok {
+		t.Fatal("expected PUT /api/me/cv to evict L1 CV index cache")
+	}
+	recAfterPrivate := httptest.NewRecorder()
+	mux.ServeHTTP(recAfterPrivate, httptest.NewRequest(http.MethodGet, "/api/cv/public_verified", nil))
+	if recAfterPrivate.Code != http.StatusNotFound {
+		t.Fatalf("GET /api/cv/public_verified after unpublish = %d, want 404", recAfterPrivate.Code)
 	}
 }

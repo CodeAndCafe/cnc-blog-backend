@@ -917,6 +917,19 @@ func TestCanonicalPostsQueryKeyAndLegacyEnvelopeCompatibility(t *testing.T) {
 	if got, ok := decodeCachedPostsListBytes(legacy); !ok || string(got) != `{"posts":[],"totalPosts":5,"totalPage":1,"currentPage":1}` {
 		t.Fatalf("legacy decode = (%q, %v)", string(got), ok)
 	}
+
+	// page & limit aliases fall back cleanly and share the exact canonical key with pageNumber & pageSize.
+	pnAlias, psAlias := parsePaginationQuery("page=1&limit=10")
+	pnCanon, psCanon := parsePaginationQuery("pageNumber=1&pageSize=10")
+	if canonicalPostsQueryKey(pnAlias, psAlias) != canonicalPostsQueryKey(pnCanon, psCanon) {
+		t.Fatalf("alias key %q != canonical key %q",
+			canonicalPostsQueryKey(pnAlias, psAlias), canonicalPostsQueryKey(pnCanon, psCanon))
+	}
+	// Primary pageNumber/pageSize take strict precedence over page/limit when both are supplied.
+	pnMix, psMix := parsePaginationQuery("page=9&limit=99&pageNumber=2&pageSize=6")
+	if pnMix.value != "2" || psMix.value != "6" {
+		t.Fatalf("primary precedence failed: pn=%+v ps=%+v", pnMix, psMix)
+	}
 }
 
 func TestPostsListDetailWarmupSingleflightAndTargetedInvalidationLiveDB(t *testing.T) {

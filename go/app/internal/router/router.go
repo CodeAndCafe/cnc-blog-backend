@@ -209,14 +209,22 @@ func matchGroup(groups []routeGroup, r *http.Request) *routeGroup {
 }
 
 // hasServeMuxRedirectPath detects paths that Go's http.ServeMux would automatically 301-redirect
-// (double slashes or dot path segments) so Express 404 HTML is returned instead.
+// (double slashes or dot path segments) without allocating a slice on every request.
 func hasServeMuxRedirectPath(p string) bool {
 	if strings.Contains(p, "//") {
 		return true
 	}
-	for _, seg := range strings.Split(p, "/") {
-		if seg == "." || seg == ".." {
-			return true
+	start := 0
+	for i := 0; i <= len(p); i++ {
+		if i == len(p) || p[i] == '/' {
+			segLen := i - start
+			if segLen == 1 && p[start] == '.' {
+				return true
+			}
+			if segLen == 2 && p[start] == '.' && p[start+1] == '.' {
+				return true
+			}
+			start = i + 1
 		}
 	}
 	return false

@@ -265,3 +265,25 @@ func TestStickerRateLimiterDistributedHookAndFallback(t *testing.T) {
 		t.Fatalf("fallback #2 cooldown = (%d, %v), want (300, false)", retry, ok)
 	}
 }
+
+func TestGetCachedStickerCatalogCachesBytesAndPrecompressedVariants(t *testing.T) {
+	c1 := GetCachedStickerCatalog("")
+	c2 := GetCachedStickerCatalog("   ")
+	if c1 == nil || c2 == nil || c1 != c2 {
+		t.Fatalf("expected identical cached catalog pointer for default base URL")
+	}
+	if len(c1.Body) == 0 || c1.ETag == "" || len(c1.GzipBody) == 0 || len(c1.BrotliBody) == 0 {
+		t.Fatalf("incomplete cached catalog: body=%d etag=%q gz=%d br=%d", len(c1.Body), c1.ETag, len(c1.GzipBody), len(c1.BrotliBody))
+	}
+	var parsed StickerCatalogResponse
+	if err := json.Unmarshal(c1.Body, &parsed); err != nil {
+		t.Fatalf("unmarshal cached catalog: %v", err)
+	}
+	total := 0
+	for _, p := range parsed.Packs {
+		total += len(p.Stickers)
+	}
+	if len(parsed.Packs) != 5 || total != 92 {
+		t.Fatalf("cached catalog packs=%d stickers=%d, want 5/92", len(parsed.Packs), total)
+	}
+}

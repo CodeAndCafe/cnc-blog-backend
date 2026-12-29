@@ -14,6 +14,8 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/mailer"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/cv"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/models/user"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/postcache"
+	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/realtime"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/redisclient"
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 )
@@ -241,6 +243,8 @@ func verifyEmail(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 		return
 	}
 
+	st.PostCache.InvalidateCVIndex()
+	st.PostCache.InvalidateCVDetail(activated.Username)
 	if st.Redis != nil {
 		redisclient.Delete(
 			r.Context(),
@@ -250,6 +254,10 @@ func verifyEmail(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 			redisclient.KeyCVDetail(activated.Username, false),
 			redisclient.KeyCVDetail(activated.Username, true),
 		)
+	}
+	if st.Realtime != nil {
+		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCVIndex})
+		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCVDetail, Keys: []string{activated.Username}})
 	}
 
 	sendWelcomeEmailAsync(st, resolveRequestLocale(body, r), activated.Email, activated.FullName, activated.Username)

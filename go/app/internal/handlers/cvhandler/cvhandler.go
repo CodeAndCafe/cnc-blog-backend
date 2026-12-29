@@ -3,6 +3,7 @@
 package cvhandler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -22,7 +23,10 @@ import (
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/state"
 )
 
-const maxCVPosts int64 = 12
+const (
+	maxCVPosts        int64 = 12
+	cacheControlCVIdx       = "public, max-age=60"
+)
 
 // RegisterRoutes registers /api/me/cv, /api/cv, and /api/cv/{username} on mux (lowercase post-normalization).
 func RegisterRoutes(mux *http.ServeMux, st *state.AppState) {
@@ -231,36 +235,57 @@ func upsertMyCV(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 		UpdatedAt:    base.FormatJSISO(updatedAt),
 	}
 
-	if st.Redis != nil {
-		redisclient.Delete(ctx, st.Redis, redisclient.KeyCVIndex)
-		if cleanCV.IsPublished {
-			publicPosts := make([]any, 0, len(posts))
-			if cleanCV.Theme.ShowPosts {
-				for _, item := range posts {
-					if pItem, ok := item.(cvPostListItem); ok {
-						pItem.IsOwner = false
-						pItem.CanEdit = false
-						publicPosts = append(publicPosts, pItem)
-					} else {
-						publicPosts = append(publicPosts, item)
-					}
+	st.PostCache.InvalidateCVIndex()
+	if cleanCV.IsPublished {
+		publicPosts := make([]any, 0, len(posts))
+		if cleanCV.Theme.ShowPosts {
+			for _, item := range posts {
+				if pItem, ok := item.(cvPostListItem); ok {
+					pItem.IsOwner = false
+					pItem.CanEdit = false
+					publicPosts = append(publicPosts, pItem)
+				} else {
+					publicPosts = append(publicPosts, item)
 				}
 			}
-			pubEnvWithPosts := cv.CVEnvelopeResponse{
-				User:         resp.User,
-				CV:           cleanCV,
-				Posts:        publicPosts,
-				IsCustomized: true,
-				IsOwner:      false,
-				UpdatedAt:    resp.UpdatedAt,
+		}
+		pubEnvWithPosts := cv.CVEnvelopeResponse{
+			User:         resp.User,
+			CV:           cleanCV,
+			Posts:        publicPosts,
+			IsCustomized: true,
+			IsOwner:      false,
+			UpdatedAt:    resp.UpdatedAt,
+		}
+		pubEnvNoPosts := pubEnvWithPosts
+		pubEnvNoPosts.Posts = []any{}
+
+		ownerIDs := []uuid.UUID{u.ID}
+		if withPostsBytes, mErr := apperr.MarshalJSONNoEscape(pubEnvWithPosts); mErr == nil {
+			st.PostCache.PutCVDetail(u.Username, true, postcache.NewOwnedCachedPayload(withPostsBytes, "", ownerIDs))
+			if st.Redis != nil {
+				redisclient.SetBytes(ctx, st.Redis, redisclient.KeyCVDetail(u.Username, true), withPostsBytes, redisclient.TTLCV)
 			}
-			pubEnvNoPosts := pubEnvWithPosts
-			pubEnvNoPosts.Posts = []any{}
-			redisclient.SetJSONExact(ctx, st.Redis, redisclient.KeyCVDetail(u.Username, true), pubEnvWithPosts, redisclient.TTLCV)
-			redisclient.SetJSONExact(ctx, st.Redis, redisclient.KeyCVDetail(u.Username, false), pubEnvNoPosts, redisclient.TTLCV)
 		} else {
+			st.PostCache.InvalidateCVDetail(u.Username)
+		}
+		if noPostsBytes, mErr := apperr.MarshalJSONNoEscape(pubEnvNoPosts); mErr == nil {
+			st.PostCache.PutCVDetail(u.Username, false, postcache.NewOwnedCachedPayload(noPostsBytes, "", ownerIDs))
+			if st.Redis != nil {
+				redisclient.SetBytes(ctx, st.Redis, redisclient.KeyCVDetail(u.Username, false), noPostsBytes, redisclient.TTLCV)
+			}
+		} else {
+			st.PostCache.InvalidateCVDetail(u.Username)
+		}
+	} else {
+		st.PostCache.InvalidateCVDetail(u.Username)
+		if st.Redis != nil {
 			redisclient.Delete(ctx, st.Redis, redisclient.KeyCVDetail(u.Username, false), redisclient.KeyCVDetail(u.Username, true))
 		}
+	}
+
+	if st.Redis != nil {
+		redisclient.Delete(ctx, st.Redis, redisclient.KeyCVIndex)
 		if syncProfile {
 			redisclient.Delete(ctx, st.Redis, redisclient.KeyUserProfile(u.ID))
 			if newListVer, ok := redisclient.BumpVersionReturn(ctx, st.Redis, redisclient.KeyPostsVersion); ok {
@@ -279,7 +304,11 @@ func upsertMyCV(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 		if st.Realtime != nil {
 			st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopePostsAll})
 			st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCommentsAll})
+			st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCVAll})
 		}
+	} else if st.Realtime != nil {
+		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCVIndex})
+		st.Realtime.PublishCacheInvalidation(realtime.CacheInvalidationEvent{Scope: postcache.ScopeCVDetail, Keys: []string{u.Username}})
 	}
 
 	apperr.WriteExpressJSON(w, http.StatusOK, resp)
@@ -289,28 +318,87 @@ func writePublicCVIndexResponse(w http.ResponseWriter, cvs []cv.PublicCVIndexEnt
 	if cvs == nil {
 		cvs = []cv.PublicCVIndexEntry{}
 	}
-	apperr.SetCacheControl(w, "public, max-age=60")
+	apperr.SetCacheControl(w, cacheControlCVIdx)
 	apperr.WriteExpressJSON(w, http.StatusOK, publicCVIndexResponse{CVs: cvs})
+}
+
+func writeCachedCVPayload(w http.ResponseWriter, r *http.Request, cacheControl string, payload postcache.CachedPayload) {
+	apperr.SetCacheControl(w, cacheControl)
+	middleware.WritePrecompressedJSON(w, r, http.StatusOK, payload.Body, payload.ETag, payload.GzipBytes, payload.BrotliBytes)
 }
 
 func listPublicCVs(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 	ctx := r.Context()
+	cache := st.PostCache
+	if payload, ok := cache.GetCVIndex(); ok {
+		writeCachedCVPayload(w, r, cacheControlCVIdx, payload)
+		return
+	}
+
 	if st.Redis != nil {
-		if cached, ok := redisclient.GetJSON[[]cv.PublicCVIndexEntry](ctx, st.Redis, redisclient.KeyCVIndex); ok {
-			writePublicCVIndexResponse(w, cached)
-			return
+		if raw, ok := redisclient.GetBytesFast(ctx, st.Redis, redisclient.KeyCVIndex); ok {
+			trimmed := bytes.TrimSpace(raw)
+			if bytes.HasPrefix(trimmed, []byte(`{"cvs":`)) {
+				payload := postcache.NewCachedPayload(trimmed, "")
+				cache.PutCVIndex(payload)
+				writeCachedCVPayload(w, r, cacheControlCVIdx, payload)
+				return
+			}
+			// Rolling-deploy compatibility for legacy cached []cv.PublicCVIndexEntry arrays.
+			var legacy []cv.PublicCVIndexEntry
+			if err := json.Unmarshal(trimmed, &legacy); err == nil {
+				if legacy == nil {
+					legacy = []cv.PublicCVIndexEntry{}
+				}
+				if body, mErr := apperr.MarshalJSONNoEscape(publicCVIndexResponse{CVs: legacy}); mErr == nil {
+					payload := postcache.NewCachedPayload(body, "")
+					cache.PutCVIndex(payload)
+					writeCachedCVPayload(w, r, cacheControlCVIdx, payload)
+					return
+				}
+			}
 		}
 	}
-	cvs, appErr := cv.ListPublishedCVIndex(ctx, st.DB)
+
+	payload, appErr := cache.DoCVIndex(ctx, func(sfCtx context.Context) (postcache.CachedPayload, *apperr.AppError) {
+		if existing, ok := cache.GetCVIndex(); ok {
+			return existing, nil
+		}
+		cvs, qErr := cv.ListPublishedCVIndex(sfCtx, st.DB)
+		if qErr != nil {
+			return postcache.CachedPayload{}, qErr
+		}
+		if cvs == nil {
+			cvs = []cv.PublicCVIndexEntry{}
+		}
+		body, mErr := apperr.MarshalJSONNoEscape(publicCVIndexResponse{CVs: cvs})
+		if mErr != nil {
+			return postcache.CachedPayload{}, apperr.Internal(mErr.Error())
+		}
+		p := postcache.NewCachedPayload(body, "")
+		cache.PutCVIndex(p)
+		if st.Redis != nil {
+			redisclient.SetBytesAsync(st.Redis, redisclient.KeyCVIndex, body, redisclient.TTLCV)
+		}
+		return p, nil
+	})
 	if appErr != nil {
 		appErr.WriteResponse(w)
 		return
 	}
-	if cvs == nil {
-		cvs = []cv.PublicCVIndexEntry{}
+	writeCachedCVPayload(w, r, cacheControlCVIdx, payload)
+}
+
+func extractCVOwnerID(raw []byte) (uuid.UUID, bool) {
+	var head struct {
+		User struct {
+			ID uuid.UUID `json:"id"`
+		} `json:"user"`
 	}
-	redisclient.SetJSONExact(ctx, st.Redis, redisclient.KeyCVIndex, cvs, redisclient.TTLCV)
-	writePublicCVIndexResponse(w, cvs)
+	if err := json.Unmarshal(raw, &head); err != nil || head.User.ID == uuid.Nil {
+		return uuid.Nil, false
+	}
+	return head.User.ID, true
 }
 
 func getPublicCV(w http.ResponseWriter, r *http.Request, st *state.AppState) {
@@ -338,22 +426,90 @@ func getPublicCV(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 	}
 	includePosts := shouldIncludePosts(incVal, hasInc)
 
+	cacheControl := apperr.CacheControlPublicSWR
+	if viewerID != nil || len(r.Header.Values("Authorization")) > 0 {
+		cacheControl = apperr.CacheControlPrivateNoStore
+	}
+
+	cache := st.PostCache
+	if payload, ok := cache.GetCVDetail(username, includePosts); ok {
+		if viewerID == nil || (payload.HasKnownOwners() && !payload.ContainsOwner(*viewerID)) {
+			writeCachedCVPayload(w, r, cacheControl, payload)
+			return
+		}
+	}
+
+	redisKey := redisclient.KeyCVDetail(username, includePosts)
 	if st.Redis != nil {
-		if cached, ok := redisclient.GetJSON[cv.CVEnvelopeResponse](ctx, st.Redis, redisclient.KeyCVDetail(username, includePosts)); ok {
-			if viewerID == nil || cached.User.ID != *viewerID {
-				if cached.Posts == nil {
-					cached.Posts = []any{}
+		if raw, ok := redisclient.GetBytesFast(ctx, st.Redis, redisKey); ok {
+			trimmed := bytes.TrimSpace(raw)
+			if ownerID, valid := extractCVOwnerID(trimmed); valid {
+				payload := postcache.NewOwnedCachedPayload(trimmed, "", []uuid.UUID{ownerID})
+				cache.PutCVDetail(username, includePosts, payload)
+				if viewerID == nil || ownerID != *viewerID {
+					writeCachedCVPayload(w, r, cacheControl, payload)
+					return
 				}
-				cached.IsOwner = false
-				cacheControl := apperr.CacheControlPublicSWR
-				if viewerID != nil || len(r.Header.Values("Authorization")) > 0 {
-					cacheControl = apperr.CacheControlPrivateNoStore
-				}
-				apperr.SetCacheControl(w, cacheControl)
-				apperr.WriteExpressJSON(w, http.StatusOK, cached)
-				return
 			}
 		}
+	}
+
+	// Unauthenticated requests coalesce cleanly via singleflight; authenticated requests check owner access directly.
+	if viewerID == nil {
+		payload, appErr := cache.DoCVDetail(ctx, username, includePosts, func(sfCtx context.Context) (postcache.CachedPayload, *apperr.AppError) {
+			if existing, ok := cache.GetCVDetail(username, includePosts); ok {
+				return existing, nil
+			}
+			u, qErr := user.FindByUsernameCaseInsensitive(sfCtx, st.DB, username)
+			if qErr != nil {
+				return postcache.CachedPayload{}, qErr
+			}
+			if u == nil || !u.EmailVerified {
+				return postcache.CachedPayload{}, apperr.StatusMessage(http.StatusNotFound, "User CV not found")
+			}
+			profile, isCustomized, updatedAt, cErr := cv.LoadCVForUser(sfCtx, st.DB, u)
+			if cErr != nil {
+				return postcache.CachedPayload{}, cErr
+			}
+			if !profile.IsPublished {
+				return postcache.CachedPayload{}, apperr.StatusMessage(http.StatusNotFound, "This CV is currently private")
+			}
+			posts := []any{}
+			if includePosts && profile.Theme.ShowPosts {
+				fetched, fErr := fetchUserPosts(sfCtx, st, u.ID, false)
+				if fErr != nil {
+					return postcache.CachedPayload{}, fErr
+				}
+				posts = fetched
+			}
+			resp := cv.CVEnvelopeResponse{
+				User:         cv.PublicUserSummaryFromUser(u),
+				CV:           profile,
+				Posts:        posts,
+				IsCustomized: isCustomized,
+				IsOwner:      false,
+				UpdatedAt:    updatedAt,
+			}
+			body, mErr := apperr.MarshalJSONNoEscape(resp)
+			if mErr != nil {
+				return postcache.CachedPayload{}, apperr.Internal(mErr.Error())
+			}
+			p := postcache.NewOwnedCachedPayload(body, "", []uuid.UUID{u.ID})
+			cache.PutCVDetail(u.Username, includePosts, p)
+			if !strings.EqualFold(username, u.Username) {
+				cache.PutCVDetail(username, includePosts, p)
+			}
+			if st.Redis != nil {
+				redisclient.SetBytesAsync(st.Redis, redisclient.KeyCVDetail(u.Username, includePosts), body, redisclient.TTLCV)
+			}
+			return p, nil
+		})
+		if appErr != nil {
+			appErr.WriteResponse(w)
+			return
+		}
+		writeCachedCVPayload(w, r, cacheControl, payload)
+		return
 	}
 
 	u, appErr := user.FindByUsernameCaseInsensitive(ctx, st.DB, username)
@@ -365,7 +521,7 @@ func getPublicCV(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 		apperr.StatusMessage(http.StatusNotFound, "User CV not found").WriteResponse(w)
 		return
 	}
-	isOwner := viewerID != nil && *viewerID == u.ID
+	isOwner := *viewerID == u.ID
 
 	profile, isCustomized, updatedAt, appErr := cv.LoadCVForUser(ctx, st.DB, u)
 	if appErr != nil {
@@ -396,11 +552,15 @@ func getPublicCV(w http.ResponseWriter, r *http.Request, st *state.AppState) {
 		UpdatedAt:    updatedAt,
 	}
 	if profile.IsPublished && !isOwner {
-		redisclient.SetJSONExact(ctx, st.Redis, redisclient.KeyCVDetail(u.Username, includePosts), resp, redisclient.TTLCV)
-	}
-	cacheControl := apperr.CacheControlPublicSWR
-	if viewerID != nil || len(r.Header.Values("Authorization")) > 0 {
-		cacheControl = apperr.CacheControlPrivateNoStore
+		if body, mErr := apperr.MarshalJSONNoEscape(resp); mErr == nil {
+			p := postcache.NewOwnedCachedPayload(body, "", []uuid.UUID{u.ID})
+			cache.PutCVDetail(u.Username, includePosts, p)
+			if st.Redis != nil {
+				redisclient.SetBytesAsync(st.Redis, redisclient.KeyCVDetail(u.Username, includePosts), body, redisclient.TTLCV)
+			}
+			writeCachedCVPayload(w, r, cacheControl, p)
+			return
+		}
 	}
 	apperr.SetCacheControl(w, cacheControl)
 	apperr.WriteExpressJSON(w, http.StatusOK, resp)

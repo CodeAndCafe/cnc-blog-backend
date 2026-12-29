@@ -2,25 +2,16 @@ package middleware
 
 import (
 	"bufio"
-	"compress/gzip"
-	"compress/zlib"
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
-	"mime"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"path"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/andybalholm/brotli"
 
 	"github.com/CodeAndCafe/cnc-blog-backend/go/app/internal/apperr"
 )
@@ -42,19 +33,27 @@ const (
 	StrictTransportSecurityValue = "max-age=63072000; includeSubDomains; preload"
 )
 
-type ctxKeyOriginalPath struct{}
-type ctxKeyOriginalRawURI struct{}
+type ctxKeyOriginalReq struct{}
+
+type originalReqMeta struct {
+	path   string
+	rawURI string
+}
 
 // OriginalPathFromContext returns the unnormalized request path captured before URI rewriting.
 func OriginalPathFromContext(ctx context.Context) (string, bool) {
-	v, ok := ctx.Value(ctxKeyOriginalPath{}).(string)
-	return v, ok
+	if v, ok := ctx.Value(ctxKeyOriginalReq{}).(originalReqMeta); ok {
+		return v.path, true
+	}
+	return "", false
 }
 
 // OriginalRawURIFromContext returns the original raw request URI (path + query) captured before rewriting.
 func OriginalRawURIFromContext(ctx context.Context) (string, bool) {
-	v, ok := ctx.Value(ctxKeyOriginalRawURI{}).(string)
-	return v, ok
+	if v, ok := ctx.Value(ctxKeyOriginalReq{}).(originalReqMeta); ok {
+		return v.rawURI, true
+	}
+	return "", false
 }
 
 func makeASCIILower(s string) string {
@@ -72,6 +71,18 @@ func makeASCIILower(s string) string {
 	return s
 }
 
+func isAlreadyNormalizedPath(rawPath string) bool {
+	if rawPath[len(rawPath)-1] == '/' {
+		return false
+	}
+	for i := 0; i < len(rawPath); i++ {
+		if rawPath[i] >= 'A' && rawPath[i] <= 'Z' {
+			return false
+		}
+	}
+	return true
+}
+
 // NormalizeExpressPath selectively normalizes an Express path (ASCII-only) before route matching:
 //   - /images/*: lowercases only segment 0 ("images"), preserving filename case & trailing '/'.
 //   - Other routes: strips at most ONE trailing '/', lowercases static route segments, and
@@ -79,6 +90,10 @@ func makeASCIILower(s string) string {
 func NormalizeExpressPath(rawPath string) string {
 	if rawPath == "" || rawPath == "/" {
 		return "/"
+	}
+	// Zero-allocation fast path for canonical lowercase routes without a trailing slash.
+	if isAlreadyNormalizedPath(rawPath) {
+		return rawPath
 	}
 
 	trimmedLead := strings.TrimPrefix(rawPath, "/")
@@ -283,13 +298,34 @@ func AttachCORSHeaders(h http.Header, corsOrigin string) {
 		h.Set("Vary", "Origin")
 		return
 	}
-	for _, tok := range strings.Split(existing, ",") {
+	rest := existing
+	for rest != "" {
+		var tok string
+		tok, rest, _ = strings.Cut(rest, ",")
 		if strings.EqualFold(strings.TrimSpace(tok), "Origin") {
 			return
 		}
 	}
 	h.Set("Vary", existing+", Origin")
 }
+
+var (
+	corsWriterPool = sync.Pool{
+		New: func() any {
+			return &corsResponseWriter{}
+		},
+	}
+	notFound405WriterPool = sync.Pool{
+		New: func() any {
+			return &notFound405Writer{}
+		},
+	}
+	statusLenWriterPool = sync.Pool{
+		New: func() any {
+			return &statusLenWriter{}
+		},
+	}
+)
 
 // corsResponseWriter ensures CORS and baseline security headers are attached before WriteHeader/Write (including SSE streams).
 type corsResponseWriter struct {
@@ -342,16 +378,42 @@ func (w *corsResponseWriter) Unwrap() http.ResponseWriter {
 //   - Double-trailing-slash / ServeMux 405 normalization to Express 404 HTML
 //   - Unconditional CORS response headers
 type ExpressApp struct {
-	handler    http.Handler
-	corsOrigin string
+	handler        http.Handler
+	corsOrigin     string
+	allowedOrigins []string
 }
 
 // NewExpressApp constructs an ExpressApp wrapper around handler.
 func NewExpressApp(handler http.Handler, corsOrigin string) *ExpressApp {
-	return &ExpressApp{
-		handler:    handler,
-		corsOrigin: corsOrigin,
+	parts := strings.Split(corsOrigin, ",")
+	allowed := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			allowed = append(allowed, t)
+		}
 	}
+	return &ExpressApp{
+		handler:        handler,
+		corsOrigin:     corsOrigin,
+		allowedOrigins: allowed,
+	}
+}
+
+func (a *ExpressApp) resolveOrigin(requestOrigin string) string {
+	if len(a.allowedOrigins) == 0 {
+		return a.corsOrigin
+	}
+	if len(a.allowedOrigins) == 1 {
+		return a.allowedOrigins[0]
+	}
+	if reqTrimmed := strings.TrimSpace(requestOrigin); reqTrimmed != "" {
+		for _, candidate := range a.allowedOrigins {
+			if candidate == reqTrimmed {
+				return candidate
+			}
+		}
+	}
+	return a.allowedOrigins[0]
 }
 
 func extractRawPathAndURI(r *http.Request) (string, string) {
@@ -379,35 +441,42 @@ func (a *ExpressApp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		WriteCORSPreflightResponse(w, r, a.corsOrigin)
 		return
 	}
-	effectiveOrigin := ResolveAllowedOrigin(a.corsOrigin, r.Header.Get("Origin"))
+	effectiveOrigin := a.resolveOrigin(r.Header.Get("Origin"))
 	origPath, origURI := extractRawPathAndURI(r)
 
-	ctx := context.WithValue(r.Context(), ctxKeyOriginalPath{}, origPath)
-	ctx = context.WithValue(ctx, ctxKeyOriginalRawURI{}, origURI)
-	r2 := r.Clone(ctx)
+	ctx := context.WithValue(r.Context(), ctxKeyOriginalReq{}, originalReqMeta{
+		path:   origPath,
+		rawURI: origURI,
+	})
+	// Shallow copy avoids deep-cloning r.Header on every request; only copy *r.URL when path changes.
+	r2 := r.WithContext(ctx)
 	r2.RequestURI = ""
-	// Normalize based on raw original path (so /api/Posts// does NOT get collapsed before check).
 	if rawNorm := NormalizeExpressPath(origPath); rawNorm != origPath {
+		u := *r.URL
 		if unescaped, err := url.PathUnescape(rawNorm); err == nil {
-			r2.URL.Path = unescaped
-			if r2.URL.EscapedPath() != rawNorm {
-				r2.URL.RawPath = rawNorm
+			u.Path = unescaped
+			if u.EscapedPath() != rawNorm {
+				u.RawPath = rawNorm
 			} else {
-				r2.URL.RawPath = ""
+				u.RawPath = ""
 			}
 		} else {
-			r2.URL.Path = rawNorm
+			u.Path = rawNorm
 		}
+		r2.URL = &u
 	}
-	// Track whether the normalized raw path contains a double slash or /images/ segment.
-	// Note: Go's http.ServeMux issues a 301 for paths containing "//" or "."/"..".
-	// WrapServeMux intercepts "//" as 404.
 
-	cw := &corsResponseWriter{
+	cw := corsWriterPool.Get().(*corsResponseWriter)
+	*cw = corsResponseWriter{
 		ResponseWriter: w,
 		origin:         effectiveOrigin,
 		isHTTPS:        IsHTTPSRequest(r),
 	}
+	defer func() {
+		cw.ResponseWriter = nil
+		cw.origin = ""
+		corsWriterPool.Put(cw)
+	}()
 	a.handler.ServeHTTP(cw, r2)
 	cw.ensureCORS()
 }
@@ -435,12 +504,17 @@ func WrapServeMux(mux *http.ServeMux) http.Handler {
 			ExpressNotFoundHandler(w, r)
 			return
 		}
-		intercept := &notFound405Writer{
+		intercept := notFound405WriterPool.Get().(*notFound405Writer)
+		*intercept = notFound405Writer{
 			ResponseWriter: w,
 			req:            r,
 		}
 		mux.ServeHTTP(intercept, r)
-		if intercept.suppressed {
+		suppressed := intercept.suppressed
+		intercept.ResponseWriter = nil
+		intercept.req = nil
+		notFound405WriterPool.Put(intercept)
+		if suppressed {
 			ExpressNotFoundHandler(w, r)
 		}
 	})
@@ -567,9 +641,22 @@ func extractRemoteIP(remoteAddr string) string {
 }
 
 // MorganCombinedMiddleware emits Morgan "combined"-style access logs via slog (with ?token= redacted).
-// Apply ONLY to non-/images routes (matching src/server.js:70 and rust util.rs).
+// Apply ONLY to non-/images routes.
 func MorganCombinedMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sw := statusLenWriterPool.Get().(*statusLenWriter)
+		*sw = statusLenWriter{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(sw, r)
+		status := sw.status
+		writtenBytes := sw.bytes
+		wroteHeader := sw.wroteHeader
+		header := sw.Header()
+		sw.ResponseWriter = nil
+		statusLenWriterPool.Put(sw)
+
+		if !slog.Default().Enabled(r.Context(), slog.LevelInfo) {
+			return
+		}
 		rawURI, ok := OriginalRawURIFromContext(r.Context())
 		if !ok || rawURI == "" {
 			rawURI = r.URL.RequestURI()
@@ -585,13 +672,10 @@ func MorganCombinedMiddleware(next http.Handler) http.Handler {
 			userAgent = "-"
 		}
 
-		sw := &statusLenWriter{ResponseWriter: w, status: http.StatusOK}
-		next.ServeHTTP(sw, r)
-
-		contentLen := sw.Header().Get("Content-Length")
+		contentLen := header.Get("Content-Length")
 		if contentLen == "" {
-			if sw.wroteHeader {
-				contentLen = strconv.FormatInt(sw.bytes, 10)
+			if wroteHeader {
+				contentLen = strconv.FormatInt(writtenBytes, 10)
 			} else {
 				contentLen = "-"
 			}
@@ -599,616 +683,7 @@ func MorganCombinedMiddleware(next http.Handler) http.Handler {
 		ts := time.Now().UTC().Format("02/Jan/2006:15:04:05 +0000")
 		slog.Info(fmt.Sprintf(
 			`%s - - [%s] "%s %s %s" %d %s "%s" "%s"`,
-			remoteIP, ts, r.Method, uri, r.Proto, sw.status, contentLen, referer, userAgent,
+			remoteIP, ts, r.Method, uri, r.Proto, status, contentLen, referer, userAgent,
 		))
 	})
-}
-
-type multiCloserReader struct {
-	io.Reader
-	closers []io.Closer
-}
-
-func (m *multiCloserReader) Close() error {
-	var firstErr error
-	for _, c := range m.closers {
-		if err := c.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
-}
-
-// RequestDecompressionMiddleware decompresses incoming gzip, deflate, and br request bodies
-// and rejects unsupported Content-Encoding values with 415 Unsupported Media Type
-// (matching tower-http RequestDecompressionLayer::new().gzip(true).deflate(true).br(true).pass_through_unaccepted(false)).
-func RequestDecompressionMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		encHeader := strings.TrimSpace(r.Header.Get("Content-Encoding"))
-		if encHeader == "" || strings.EqualFold(encHeader, "identity") {
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		encodings := strings.Split(encHeader, ",")
-		reader := io.Reader(r.Body)
-		var closers []io.Closer
-		if r.Body != nil {
-			closers = append(closers, r.Body)
-		} else {
-			reader = strings.NewReader("")
-		}
-
-		// Decode in reverse order of application (RFC 9110 §8.4).
-		for i := len(encodings) - 1; i >= 0; i-- {
-			enc := strings.ToLower(strings.TrimSpace(encodings[i]))
-			switch enc {
-			case "", "identity":
-				continue
-			case "gzip", "x-gzip":
-				gr, err := gzip.NewReader(reader)
-				if err != nil {
-					for _, c := range closers {
-						_ = c.Close()
-					}
-					apperr.StatusMessage(http.StatusBadRequest, "Invalid gzip request body").WriteResponse(w)
-					return
-				}
-				reader = gr
-				closers = append([]io.Closer{gr}, closers...)
-			case "deflate":
-				// RFC 1950 zlib-wrapped deflate (matching tower-http decompression-deflate ZlibDecoder).
-				zr, err := zlib.NewReader(reader)
-				if err != nil {
-					for _, c := range closers {
-						_ = c.Close()
-					}
-					apperr.StatusMessage(http.StatusBadRequest, "Invalid deflate request body").WriteResponse(w)
-					return
-				}
-				reader = zr
-				closers = append([]io.Closer{zr}, closers...)
-			case "br":
-				reader = brotli.NewReader(reader)
-			default:
-				for _, c := range closers {
-					_ = c.Close()
-				}
-				// Match tower-http RequestDecompressionLayer::pass_through_unaccepted(false):
-				// 415 Unsupported Media Type with empty body and Accept-Encoding: gzip,deflate,br.
-				w.Header().Set("Accept-Encoding", "gzip,deflate,br")
-				w.WriteHeader(http.StatusUnsupportedMediaType)
-				return
-			}
-		}
-
-		r2 := r.Clone(r.Context())
-		r2.Body = &multiCloserReader{Reader: reader, closers: closers}
-		r2.Header.Del("Content-Encoding")
-		r2.Header.Del("Content-Length")
-		r2.ContentLength = -1
-		next.ServeHTTP(w, r2)
-	})
-}
-
-// BodyLimitMiddleware wraps r.Body with http.MaxBytesReader(w, r.Body, maxBytes).
-func BodyLimitMiddleware(maxBytes int64) func(http.Handler) http.Handler {
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if maxBytes > 0 && r.Body != nil {
-				r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
-}
-
-func negotiateEncoding(acceptEncoding string) string {
-	if acceptEncoding == "" {
-		return ""
-	}
-	brQ, gzipQ := -1.0, -1.0
-	for _, item := range strings.Split(acceptEncoding, ",") {
-		item = strings.TrimSpace(item)
-		if item == "" {
-			continue
-		}
-		name, params, _ := strings.Cut(item, ";")
-		name = strings.ToLower(strings.TrimSpace(name))
-		q := 1.0
-		if params != "" {
-			for _, p := range strings.Split(params, ";") {
-				pk, pv, ok := strings.Cut(strings.TrimSpace(p), "=")
-				if ok && strings.EqualFold(strings.TrimSpace(pk), "q") {
-					if parsed, err := strconv.ParseFloat(strings.TrimSpace(pv), 64); err == nil {
-						q = parsed
-					}
-				}
-			}
-		}
-		switch name {
-		case "br":
-			brQ = q
-		case "gzip":
-			gzipQ = q
-		}
-	}
-	// Match tower-http preference: br when q >= gzipQ (and > 0), else gzip if > 0.
-	if brQ > 0 && brQ >= gzipQ {
-		return "br"
-	}
-	if gzipQ > 0 {
-		return "gzip"
-	}
-	return ""
-}
-
-func addVaryToken(h http.Header, token string) {
-	existing := h.Get("Vary")
-	if existing == "" {
-		h.Set("Vary", token)
-		return
-	}
-	for _, tok := range strings.Split(existing, ",") {
-		if strings.EqualFold(strings.TrimSpace(tok), token) {
-			return
-		}
-	}
-	h.Set("Vary", existing+", "+token)
-}
-
-const (
-	brotliCompressionLevel = 4
-	gzipCompressionLevel   = 4
-)
-
-var (
-	brotliWriterPool = sync.Pool{
-		New: func() any {
-			return brotli.NewWriterLevel(io.Discard, brotliCompressionLevel)
-		},
-	}
-	gzipWriterPool = sync.Pool{
-		New: func() any {
-			w, _ := gzip.NewWriterLevel(io.Discard, gzipCompressionLevel)
-			return w
-		},
-	}
-)
-
-func stripWeakETagPrefix(tag string) string {
-	tag = strings.TrimSpace(tag)
-	if strings.HasPrefix(tag, "W/") {
-		return strings.TrimSpace(tag[2:])
-	}
-	return tag
-}
-
-// WeakETagMatches implements RFC 9110 weak ETag comparison for If-None-Match.
-func WeakETagMatches(ifNoneMatch, etag string) bool {
-	return weakETagMatches(ifNoneMatch, etag)
-}
-
-// weakETagMatches implements RFC 9110 §8.8.3.2 / §13.1.2 weak ETag comparison.
-func weakETagMatches(ifNoneMatch, etag string) bool {
-	target := stripWeakETagPrefix(etag)
-	if target == "" {
-		return false
-	}
-	ifNoneMatch = strings.TrimSpace(ifNoneMatch)
-	if ifNoneMatch == "" {
-		return false
-	}
-	inQuotes := false
-	escaped := false
-	start := 0
-	for i := 0; i <= len(ifNoneMatch); i++ {
-		if i < len(ifNoneMatch) {
-			c := ifNoneMatch[i]
-			if escaped {
-				escaped = false
-				continue
-			}
-			if c == '\\' && inQuotes {
-				escaped = true
-				continue
-			}
-			if c == '"' {
-				inQuotes = !inQuotes
-				continue
-			}
-			if c != ',' || inQuotes {
-				continue
-			}
-		}
-		tok := strings.TrimSpace(ifNoneMatch[start:i])
-		start = i + 1
-		if tok == "*" {
-			return true
-		}
-		if tok != "" && stripWeakETagPrefix(tok) == target {
-			return true
-		}
-	}
-	return false
-}
-
-type compressResponseWriter struct {
-	http.ResponseWriter
-	reqMethod   string
-	ifNoneMatch string
-	encoding    string
-	status      int
-	wroteHeader bool
-	decided     bool
-	notModified bool
-	compress    bool
-	sniffBuf    [minCompressBytes]byte
-	sniffLen    int
-	brw         *brotli.Writer
-	gzw         *gzip.Writer
-}
-
-func (w *compressResponseWriter) writeCompressed(p []byte) (int, error) {
-	if w.brw != nil {
-		return w.brw.Write(p)
-	}
-	return w.gzw.Write(p)
-}
-
-func (w *compressResponseWriter) shouldSkipCompression() bool {
-	if w.status == http.StatusNoContent || w.status == http.StatusNotModified || (w.status >= 100 && w.status < 200) {
-		return true
-	}
-	if w.Header().Get("Content-Encoding") != "" {
-		return true
-	}
-	ct := strings.ToLower(w.Header().Get("Content-Type"))
-	if strings.HasPrefix(ct, "text/event-stream") ||
-		strings.HasPrefix(ct, "image/") ||
-		strings.HasPrefix(ct, "video/") ||
-		strings.HasPrefix(ct, "audio/") {
-		return true
-	}
-	return false
-}
-
-func (w *compressResponseWriter) startDirect(addAcceptEncodingVary bool) {
-	w.decided = true
-	w.compress = false
-	if !w.wroteHeader {
-		w.status = http.StatusOK
-		w.wroteHeader = true
-	}
-	if addAcceptEncodingVary {
-		addVaryToken(w.Header(), "accept-encoding")
-	}
-	w.ResponseWriter.WriteHeader(w.status)
-	if w.sniffLen > 0 {
-		_, _ = w.ResponseWriter.Write(w.sniffBuf[:w.sniffLen])
-		w.sniffLen = 0
-	}
-}
-
-func (w *compressResponseWriter) startCompressed() {
-	if w.encoding == "" {
-		// tower-http emits lowercase `Vary: accept-encoding` even for identity responses >= 32 bytes.
-		w.startDirect(true)
-		return
-	}
-	w.decided = true
-	w.compress = true
-	if !w.wroteHeader {
-		w.status = http.StatusOK
-		w.wroteHeader = true
-	}
-	h := w.Header()
-	h.Set("Content-Encoding", w.encoding)
-	h.Del("Content-Length")
-	h.Del("Accept-Ranges")
-	addVaryToken(h, "accept-encoding")
-	w.ResponseWriter.WriteHeader(w.status)
-	if w.encoding == "br" {
-		bw := brotliWriterPool.Get().(*brotli.Writer)
-		bw.Reset(w.ResponseWriter)
-		w.brw = bw
-	} else {
-		gw := gzipWriterPool.Get().(*gzip.Writer)
-		gw.Reset(w.ResponseWriter)
-		w.gzw = gw
-	}
-	if w.sniffLen > 0 {
-		_, _ = w.writeCompressed(w.sniffBuf[:w.sniffLen])
-		w.sniffLen = 0
-	}
-}
-
-func (w *compressResponseWriter) WriteHeader(code int) {
-	if w.wroteHeader {
-		return
-	}
-	w.status = code
-	w.wroteHeader = true
-	if (w.reqMethod == http.MethodGet || w.reqMethod == http.MethodHead) &&
-		code == http.StatusOK &&
-		w.ifNoneMatch != "" &&
-		weakETagMatches(w.ifNoneMatch, w.Header().Get("ETag")) {
-		w.decided = true
-		w.notModified = true
-		w.compress = false
-		w.status = http.StatusNotModified
-		h := w.Header()
-		h.Del("Content-Type")
-		h.Del("Content-Length")
-		h.Del("Content-Encoding")
-		h.Del("Accept-Ranges")
-		w.ResponseWriter.WriteHeader(http.StatusNotModified)
-		return
-	}
-	if w.shouldSkipCompression() {
-		w.startDirect(false)
-		return
-	}
-	// If the handler already announced Content-Length >= 32 (e.g. HEAD /health), honor it immediately.
-	if clStr := w.Header().Get("Content-Length"); clStr != "" {
-		if cl, err := strconv.Atoi(strings.TrimSpace(clStr)); err == nil && cl >= minCompressBytes {
-			w.startCompressed()
-		}
-	}
-}
-
-func (w *compressResponseWriter) Write(p []byte) (int, error) {
-	if !w.wroteHeader {
-		if w.Header().Get("Content-Type") == "" {
-			w.Header().Set("Content-Type", http.DetectContentType(p))
-		}
-		w.WriteHeader(http.StatusOK)
-	}
-	if w.notModified {
-		return len(p), nil
-	}
-	if !w.decided {
-		if w.sniffLen == 0 && len(p) >= minCompressBytes {
-			w.startCompressed()
-			if w.compress {
-				return w.writeCompressed(p)
-			}
-			return w.ResponseWriter.Write(p)
-		}
-		n := copy(w.sniffBuf[w.sniffLen:], p)
-		w.sniffLen += n
-		if w.sniffLen >= minCompressBytes {
-			w.startCompressed()
-			if n < len(p) {
-				if w.compress {
-					nw, err := w.writeCompressed(p[n:])
-					return n + nw, err
-				}
-				nw, err := w.ResponseWriter.Write(p[n:])
-				return n + nw, err
-			}
-		}
-		return len(p), nil
-	}
-	if w.compress {
-		return w.writeCompressed(p)
-	}
-	return w.ResponseWriter.Write(p)
-}
-
-func (w *compressResponseWriter) finish() {
-	if w.notModified {
-		return
-	}
-	if !w.decided {
-		if !w.wroteHeader {
-			return
-		}
-		// Under 32 bytes (e.g. `{"configured":false}`): omit `Vary: accept-encoding`.
-		w.startDirect(false)
-		return
-	}
-	if w.compress {
-		if w.brw != nil {
-			_ = w.brw.Close()
-			w.brw.Reset(io.Discard)
-			brotliWriterPool.Put(w.brw)
-			w.brw = nil
-		}
-		if w.gzw != nil {
-			_ = w.gzw.Close()
-			w.gzw.Reset(io.Discard)
-			gzipWriterPool.Put(w.gzw)
-			w.gzw = nil
-		}
-	}
-}
-
-func (w *compressResponseWriter) Flush() {
-	if w.notModified {
-		if f, ok := w.ResponseWriter.(http.Flusher); ok {
-			f.Flush()
-		}
-		return
-	}
-	if !w.decided {
-		w.startDirect(false)
-	}
-	if w.compress {
-		if w.brw != nil {
-			_ = w.brw.Flush()
-		}
-		if w.gzw != nil {
-			_ = w.gzw.Flush()
-		}
-	}
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-func (w *compressResponseWriter) Unwrap() http.ResponseWriter {
-	return w.ResponseWriter
-}
-
-// CompressionMiddleware negotiates Brotli (br) or gzip response compression matching tower-http CompressionLayer.
-// Emits lowercase `Vary: accept-encoding` whenever the response is eligible and >= 32 bytes (even when the
-// client omits Accept-Encoding / requests identity), skips < 32B payloads, SSE, already-encoded bodies, and media,
-// and short-circuits matching GET/HEAD If-None-Match weak ETags with 304 Not Modified.
-func CompressionMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		enc := negotiateEncoding(r.Header.Get("Accept-Encoding"))
-		if r.Method == http.MethodHead {
-			enc = ""
-		}
-		cw := &compressResponseWriter{
-			ResponseWriter: w,
-			reqMethod:      r.Method,
-			ifNoneMatch:    strings.Join(r.Header.Values("If-None-Match"), ", "),
-			encoding:       enc,
-			status:         http.StatusOK,
-		}
-		defer cw.finish()
-		next.ServeHTTP(cw, r)
-	})
-}
-
-// StaticImagesMiddleware wraps a static file handler mounted under /images, enforcing:
-//   - GET/HEAD only (other methods -> Express 404 HTML)
-//   - dotfile rejection (any segment starting with '.' and len > 1 -> Express 404 HTML)
-//   - path traversal prevention
-//   - 404/405 -> Express 404 HTML
-//   - 2xx headers: Cache-Control: public, max-age=31536000, immutable; Accept-Ranges: bytes;
-//     text/* upgraded with ; charset=utf-8; deterministic weak ETag.
-func StaticImagesMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origPath, ok := OriginalPathFromContext(r.Context())
-		if !ok || origPath == "" {
-			origPath = r.URL.Path
-		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			apperr.WriteExpressNotFoundHTML(w, r.Method, origPath)
-			return
-		}
-		for _, seg := range strings.Split(r.URL.Path, "/") {
-			if len(seg) > 1 && strings.HasPrefix(seg, ".") {
-				apperr.WriteExpressNotFoundHTML(w, r.Method, origPath)
-				return
-			}
-		}
-		sw := &staticImagesWriter{
-			ResponseWriter: w,
-			origPath:       origPath,
-		}
-		next.ServeHTTP(sw, r)
-		if sw.notFound {
-			apperr.WriteExpressNotFoundHTML(w, r.Method, origPath)
-		}
-	})
-}
-
-type staticImagesWriter struct {
-	http.ResponseWriter
-	origPath    string
-	wroteHeader bool
-	notFound    bool
-}
-
-func (w *staticImagesWriter) WriteHeader(code int) {
-	if w.wroteHeader {
-		return
-	}
-	w.wroteHeader = true
-	if code == http.StatusNotFound || code == http.StatusMethodNotAllowed {
-		h := w.Header()
-		for k := range h {
-			delete(h, k)
-		}
-		w.notFound = true
-		return
-	}
-	if (code >= 200 && code < 300) || code == http.StatusNotModified {
-		h := w.Header()
-		h.Set("Cache-Control", "public, max-age=31536000, immutable")
-		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("Cross-Origin-Resource-Policy", "cross-origin")
-		if code >= 200 && code < 300 {
-			if h.Get("Accept-Ranges") == "" {
-				h.Set("Accept-Ranges", "bytes")
-			}
-			if ct := h.Get("Content-Type"); strings.HasPrefix(ct, "text/") && !strings.Contains(ct, "charset=") {
-				h.Set("Content-Type", ct+"; charset=utf-8")
-			}
-			if h.Get("ETag") == "" {
-				lenStr := h.Get("Content-Length")
-				if lenStr == "" {
-					lenStr = "0"
-				}
-				lmStr := h.Get("Last-Modified")
-				seed := fmt.Sprintf("%s:%s:%s", w.origPath, lenStr, lmStr)
-				h.Set("ETag", apperr.ComputeWeakETag([]byte(seed)))
-			}
-		}
-	}
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *staticImagesWriter) Write(p []byte) (int, error) {
-	if !w.wroteHeader {
-		w.WriteHeader(http.StatusOK)
-	}
-	if w.notFound {
-		return len(p), nil
-	}
-	return w.ResponseWriter.Write(p)
-}
-
-func (w *staticImagesWriter) Unwrap() http.ResponseWriter {
-	return w.ResponseWriter
-}
-
-// NewStaticImagesHandler serves files safely from imagesDir (expecting "/images" prefix stripped
-// or full "/images/..." path) wrapped with StaticImagesMiddleware.
-func NewStaticImagesHandler(imagesDir string) http.Handler {
-	absRoot, _ := filepath.Abs(imagesDir)
-	fsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rel := strings.TrimPrefix(r.URL.Path, "/images")
-		if rel == "" || rel == "/" {
-			http.NotFound(w, r)
-			return
-		}
-		cleaned := path.Clean("/" + rel)
-		if strings.HasSuffix(rel, "/") && cleaned != "/" {
-			http.NotFound(w, r)
-			return
-		}
-		relFS := strings.TrimPrefix(cleaned, "/")
-		fullPath := filepath.Join(absRoot, filepath.FromSlash(relFS))
-		absTarget, err := filepath.Abs(fullPath)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		relCheck, err := filepath.Rel(absRoot, absTarget)
-		if err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
-			http.NotFound(w, r)
-			return
-		}
-		info, err := os.Stat(absTarget)
-		if err != nil || info.IsDir() {
-			http.NotFound(w, r)
-			return
-		}
-		f, err := os.Open(absTarget)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		defer f.Close()
-		if ct := mime.TypeByExtension(strings.ToLower(filepath.Ext(info.Name()))); ct != "" {
-			w.Header().Set("Content-Type", ct)
-		}
-		http.ServeContent(w, r, info.Name(), info.ModTime(), f)
-	})
-	return StaticImagesMiddleware(fsHandler)
 }

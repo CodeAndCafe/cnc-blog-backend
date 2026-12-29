@@ -604,3 +604,79 @@ func TestExpressAppSecurityHeadersHSTSAndNosniff(t *testing.T) {
 		t.Fatalf("OPTIONS HTTPS headers = %d %v", recOpt.Code, recOpt.Header())
 	}
 }
+
+func TestWritePrecompressedJSONBypassesRecompressionAndPreserves304AndVary(t *testing.T) {
+	raw := []byte(strings.Repeat(`{"slug":"cnc-blog-fast-cache"},`, 10))
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write(raw)
+	_ = gw.Close()
+	gzBytes := gzBuf.Bytes()
+
+	var brBuf bytes.Buffer
+	bw := brotli.NewWriterLevel(&brBuf, 4)
+	_, _ = bw.Write(raw)
+	_ = bw.Close()
+	brBytes := brBuf.Bytes()
+
+	etag := `W/"136-precomp"`
+	h := NewExpressApp(CompressionMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		WritePrecompressedJSON(w, r, http.StatusOK, raw, etag, func() []byte { return gzBytes }, func() []byte { return brBytes })
+	})), "http://localhost:3000")
+
+	// br served directly with exact pre-compressed bytes and Content-Length.
+	reqBr := httptest.NewRequest(http.MethodGet, "/api/posts", nil)
+	reqBr.Header.Set("Accept-Encoding", "gzip, br")
+	recBr := httptest.NewRecorder()
+	h.ServeHTTP(recBr, reqBr)
+	if recBr.Code != http.StatusOK || recBr.Header().Get("Content-Encoding") != "br" ||
+		recBr.Header().Get("Vary") != "accept-encoding, Origin" || !bytes.Equal(recBr.Body.Bytes(), brBytes) {
+		t.Fatalf("br precompressed = %d hdr=%v len=%d", recBr.Code, recBr.Header(), recBr.Body.Len())
+	}
+
+	// gzip served directly with exact pre-compressed bytes.
+	reqGz := httptest.NewRequest(http.MethodGet, "/api/posts", nil)
+	reqGz.Header.Set("Accept-Encoding", "gzip")
+	recGz := httptest.NewRecorder()
+	h.ServeHTTP(recGz, reqGz)
+	if recGz.Code != http.StatusOK || recGz.Header().Get("Content-Encoding") != "gzip" ||
+		recGz.Header().Get("Vary") != "accept-encoding, Origin" || !bytes.Equal(recGz.Body.Bytes(), gzBytes) {
+		t.Fatalf("gzip precompressed = %d hdr=%v len=%d", recGz.Code, recGz.Header(), recGz.Body.Len())
+	}
+
+	// Matching If-None-Match short-circuits to 304 without body or Content-Encoding.
+	req304 := httptest.NewRequest(http.MethodGet, "/api/posts", nil)
+	req304.Header.Set("Accept-Encoding", "br")
+	req304.Header.Set("If-None-Match", etag)
+	rec304 := httptest.NewRecorder()
+	h.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified || rec304.Body.Len() != 0 || rec304.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("304 precompressed = %d len=%d hdr=%v", rec304.Code, rec304.Body.Len(), rec304.Header())
+	}
+}
+
+func BenchmarkPrecompressedJSONBrotli(b *testing.B) {
+	raw := bytes.Repeat([]byte(`{"id":"200dd765-e50c-4fc8-8b40-d7c8a2a9ad07","title":"Code and Cafe Benchmark","categories":["Go","Rust"]},`), 25)
+	var brBuf bytes.Buffer
+	bw := brotli.NewWriterLevel(&brBuf, 4)
+	_, _ = bw.Write(raw)
+	_ = bw.Close()
+	brBytes := brBuf.Bytes()
+	etag := `W/"bench-br"`
+
+	h := NewExpressApp(CompressionMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		WritePrecompressedJSON(w, r, http.StatusOK, raw, etag, nil, func() []byte { return brBytes })
+	})), "http://localhost:3000")
+	req := httptest.NewRequest(http.MethodGet, "/api/posts", nil)
+	req.Header.Set("Accept-Encoding", "br")
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("status=%d", rec.Code)
+		}
+	}
+}
