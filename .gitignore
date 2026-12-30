@@ -20,12 +20,16 @@ jspm_packages/
 # Yarn Integrity file
 .yarn-integrity
 
-# dotenv environment variable files
+# dotenv environment variable files & secrets (NEVER commit or push!)
 .env
-.env.development.local
-.env.test.local
-.env.production.local
-.env.local
+.env.*
+*.env
+!.env.example
+.secrets/
+keystore.pass
+*.p12
+*.jks
+*.keystore
 
 # yarn v2
 .yarn/cache
