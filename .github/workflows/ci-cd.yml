@@ -23,10 +23,10 @@ jobs:
       - name: Checkout cnc-blog-backend
         uses: actions/checkout@v4
 
-      - name: Setup Go 1.26 toolchain
+      - name: Setup Go 1.27 toolchain
         uses: actions/setup-go@v5
         with:
-          go-version: "1.26"
+          go-version: "1.27"
           cache-dependency-path: go/app/go.sum
 
       - name: Verify Go formatting
